@@ -992,6 +992,27 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_to_responses_preserves_max_for_supported_models() {
+        for (model, expected) in [
+            ("gpt-5.6", "max"),
+            ("gpt-5.6-sol", "max"),
+            ("GPT-6.1-Terra", "max"),
+            ("gpt-5.5", "xhigh"),
+            ("gpt-6.1-codex", "xhigh"),
+            ("gpt-6.1-sol-2026-10-01", "xhigh"),
+        ] {
+            let input = json!({
+                "model": model,
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "max"},
+                "messages": [{"role": "user", "content": "Hello"}]
+            });
+            let result = anthropic_to_responses(input, None, false, false).unwrap();
+            assert_eq!(result["reasoning"]["effort"], expected, "model {model}");
+        }
+    }
+
+    #[test]
     fn anthropic_to_responses_codex_oauth_fast_mode_can_be_disabled() {
         let input = json!({
             "model": "gpt-5-codex",
