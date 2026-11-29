@@ -19,8 +19,8 @@ use super::super::{
         claude_api_format_needs_transform, copilot_auth, get_adapter,
         normalize_anthropic_tool_thinking_history_for_provider,
         resolve_codex_chat_reasoning_config, should_convert_codex_responses_to_anthropic,
-        should_convert_codex_responses_to_chat, transform_codex_anthropic, transform_codex_chat,
-        AuthStrategy, ProviderAdapter,
+        should_convert_codex_responses_to_chat, transform::max_reasoning_effort_for_model,
+        transform_codex_anthropic, transform_codex_chat, AuthStrategy, ProviderAdapter,
     },
     session,
 };
@@ -280,6 +280,12 @@ impl RequestForwarder {
             upstream_endpoint = rewrite_codex_responses_endpoint_to_anthropic(endpoint);
         }
 
+        let claude_requested_max = is_claude_request
+            && needs_transform
+            && mapped_body
+                .pointer("/output_config/effort")
+                .and_then(Value::as_str)
+                == Some("max");
         let mut codex_anthropic_one_m = false;
         let request_body = if codex_responses_to_chat {
             let explicit_prompt_cache_key = mapped_body
@@ -364,6 +370,13 @@ impl RequestForwarder {
                 .and_then(|meta| meta.local_proxy_request_overrides.as_ref())
             {
                 if apply_local_proxy_body_overrides(&mut filtered_body, overrides) {
+                    if claude_requested_max {
+                        reconcile_claude_max_effort_after_override(
+                            &mut filtered_body,
+                            overrides,
+                            claude_api_format.as_deref(),
+                        );
+                    }
                     filtered_body = prepare_upstream_request_body(filtered_body);
                 }
             }
@@ -998,6 +1011,28 @@ fn apply_local_proxy_body_overrides(
     }
 
     merge_json_override_inner(body, override_body, true)
+}
+
+fn reconcile_claude_max_effort_after_override(
+    body: &mut Value,
+    overrides: &LocalProxyRequestOverrides,
+    api_format: Option<&str>,
+) {
+    let effort_path = match api_format {
+        Some("openai_responses") => "/reasoning/effort",
+        Some("openai_chat") => "/reasoning_effort",
+        _ => return,
+    };
+    let Some(patch) = overrides.body.as_ref() else {
+        return;
+    };
+    if patch.get("model").is_none() || patch.pointer(effort_path).is_some() {
+        return;
+    }
+    let effort = max_reasoning_effort_for_model(body.get("model").and_then(Value::as_str));
+    if let Some(translated) = body.pointer_mut(effort_path) {
+        *translated = Value::from(effort);
+    }
 }
 
 fn merge_json_override_inner(target: &mut Value, patch: &Value, is_top_level: bool) -> bool {

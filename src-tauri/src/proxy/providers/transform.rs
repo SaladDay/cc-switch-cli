@@ -31,14 +31,30 @@ fn supports_max_reasoning_effort(model: &str) -> bool {
     let Some(rest) = normalized.strip_prefix("gpt-") else {
         return false;
     };
-    let (version, variant) = rest.split_once('-').unwrap_or((rest, ""));
-    if !matches!(variant, "" | "sol" | "terra" | "luna" | "astra") {
+    let version = match rest.split_once('-') {
+        Some((version, "sol" | "terra" | "luna" | "astra")) => version,
+        Some(_) => return false,
+        None => rest,
+    };
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    if !major
+        .bytes()
+        .chain(minor.bytes())
+        .all(|byte| byte.is_ascii_digit())
+    {
         return false;
     }
-    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
     match (major.parse::<u32>(), minor.parse::<u32>()) {
         (Ok(major), Ok(minor)) => major > 5 || (major == 5 && minor >= 6),
         _ => false,
+    }
+}
+
+pub(crate) fn max_reasoning_effort_for_model(model: Option<&str>) -> &'static str {
+    if model.is_some_and(supports_max_reasoning_effort) {
+        "max"
+    } else {
+        "xhigh"
     }
 }
 
@@ -47,13 +63,13 @@ pub fn resolve_reasoning_effort(body: &Value) -> Option<&'static str> {
         .pointer("/output_config/effort")
         .and_then(|value| value.as_str())
     {
-        let model = body.get("model").and_then(Value::as_str);
         return match effort {
             "low" => Some("low"),
             "medium" => Some("medium"),
             "high" => Some("high"),
-            "max" if model.is_some_and(supports_max_reasoning_effort) => Some("max"),
-            "max" => Some("xhigh"),
+            "max" => Some(max_reasoning_effort_for_model(
+                body.get("model").and_then(Value::as_str),
+            )),
             _ => None,
         };
     }

@@ -590,6 +590,67 @@ async fn local_body_overrides_apply_after_protocol_conversion() {
 }
 
 #[tokio::test]
+async fn claude_max_effort_uses_the_overridden_model() {
+    let (_db, router) = test_router().await;
+    let forwarder = RequestForwarder::new(router).expect("create forwarder");
+
+    for (format, effort_path) in [
+        ("openai_chat", "/reasoning_effort"),
+        ("openai_responses", "/reasoning/effort"),
+    ] {
+        for (model, overridden_model, explicit_effort, expected) in [
+            ("gpt-5.6-sol", "gpt-5.5", false, "xhigh"),
+            ("gpt-5.5", "gpt-5.6-sol", false, "max"),
+            ("gpt-5.6-sol", "gpt-5.5", true, "high"),
+        ] {
+            let mut overrides = json!({"model": overridden_model});
+            if explicit_effort && format == "openai_chat" {
+                overrides["reasoning_effort"] = json!("high");
+            } else if explicit_effort {
+                overrides["reasoning"] = json!({"effort": "high"});
+            }
+            let provider = provider_with_request_overrides(
+                claude_provider("p1", "https://example.com", Some(format)),
+                None,
+                &[],
+                Some(overrides),
+            );
+            let body = json!({
+                "model": model,
+                "max_tokens": 32,
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "max"},
+                "messages": [{"role": "user", "content": "hello"}]
+            });
+            let request = forwarder
+                .prepare_request(
+                    &AppType::Claude,
+                    &provider,
+                    "/v1/messages",
+                    &body,
+                    &HeaderMap::new(),
+                    ForwardOptions {
+                        max_retries: 0,
+                        request_timeout: Some(Duration::from_secs(2)),
+                        bypass_circuit_breaker: true,
+                    },
+                )
+                .await
+                .unwrap()
+                .build()
+                .unwrap();
+            let body = request_body_json(&request);
+            assert_eq!(body["model"], overridden_model);
+            assert_eq!(
+                body.pointer(effort_path).and_then(Value::as_str),
+                Some(expected),
+                "{format}, {model} overridden by {overridden_model}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn claude_opencode_go_openai_chat_sends_only_bearer_no_x_api_key() {
     // Issue #330: legacy/editor paths may retain ANTHROPIC_API_KEY, but the
     // OpenAI Chat endpoint still requires Authorization: Bearer.
