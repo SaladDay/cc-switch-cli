@@ -37,10 +37,12 @@ fn supports_max_reasoning_effort(model: &str) -> bool {
         None => rest,
     };
     let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
-    if !major
-        .bytes()
-        .chain(minor.bytes())
-        .all(|byte| byte.is_ascii_digit())
+    if major.starts_with('0')
+        || (minor.len() > 1 && minor.starts_with('0'))
+        || !major
+            .bytes()
+            .chain(minor.bytes())
+            .all(|byte| byte.is_ascii_digit())
     {
         return false;
     }

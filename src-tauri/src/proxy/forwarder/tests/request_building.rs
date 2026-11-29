@@ -604,11 +604,14 @@ async fn claude_max_effort_uses_the_overridden_model() {
             ("claude-sonnet-4-6", "gpt-5.6-sol", false, "max"),
             ("gpt-5.6-sol", "gpt-5.5", true, "high"),
         ] {
-            let mut overrides = json!({"model": overridden_model});
+            let mut overrides = json!({"model": overridden_model, "metadata": {"tag": "local"}});
+            if format == "openai_responses" {
+                overrides["reasoning"] = json!({"summary": "auto"});
+            }
             if explicit_effort && format == "openai_chat" {
                 overrides["reasoning_effort"] = json!("high");
             } else if explicit_effort {
-                overrides["reasoning"] = json!({"effort": "high"});
+                overrides["reasoning"]["effort"] = json!("high");
             }
             let provider = provider_with_request_overrides(
                 claude_provider("p1", "https://example.com", Some(format)),
@@ -642,6 +645,10 @@ async fn claude_max_effort_uses_the_overridden_model() {
                 .unwrap();
             let body = request_body_json(&request);
             assert_eq!(body["model"], overridden_model);
+            assert_eq!(body["metadata"]["tag"], "local");
+            if format == "openai_responses" {
+                assert_eq!(body["reasoning"]["summary"], "auto");
+            }
             assert_eq!(
                 body.pointer(effort_path).and_then(Value::as_str),
                 Some(expected),

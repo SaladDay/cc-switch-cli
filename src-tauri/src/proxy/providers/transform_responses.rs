@@ -1002,6 +1002,7 @@ mod tests {
             ("gpt-6.1-sol-2026-10-01", "xhigh"),
             ("gpt-5.6-", "xhigh"),
             ("gpt-5.+6-sol", "xhigh"),
+            ("gpt-5.06-sol", "xhigh"),
         ] {
             let input = json!({
                 "model": model,
