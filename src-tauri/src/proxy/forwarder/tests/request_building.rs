@@ -601,6 +601,7 @@ async fn claude_max_effort_uses_the_overridden_model() {
         for (model, overridden_model, explicit_effort, expected) in [
             ("gpt-5.6-sol", "gpt-5.5", false, "xhigh"),
             ("gpt-5.5", "gpt-5.6-sol", false, "max"),
+            ("claude-sonnet-4-6", "gpt-5.6-sol", false, "max"),
             ("gpt-5.6-sol", "gpt-5.5", true, "high"),
         ] {
             let mut overrides = json!({"model": overridden_model});

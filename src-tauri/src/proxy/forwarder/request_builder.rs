@@ -19,7 +19,8 @@ use super::super::{
         claude_api_format_needs_transform, copilot_auth, get_adapter,
         normalize_anthropic_tool_thinking_history_for_provider,
         resolve_codex_chat_reasoning_config, should_convert_codex_responses_to_anthropic,
-        should_convert_codex_responses_to_chat, transform::max_reasoning_effort_for_model,
+        should_convert_codex_responses_to_chat,
+        transform::{max_reasoning_effort_for_model, supports_reasoning_effort},
         transform_codex_anthropic, transform_codex_chat, AuthStrategy, ProviderAdapter,
     },
     session,
@@ -1029,9 +1030,17 @@ fn reconcile_claude_max_effort_after_override(
     if patch.get("model").is_none() || patch.pointer(effort_path).is_some() {
         return;
     }
-    let effort = max_reasoning_effort_for_model(body.get("model").and_then(Value::as_str));
+    let model = body.get("model").and_then(Value::as_str);
+    let effort = max_reasoning_effort_for_model(model);
+    let supports_effort = model.is_some_and(supports_reasoning_effort);
     if let Some(translated) = body.pointer_mut(effort_path) {
         *translated = Value::from(effort);
+    } else if supports_effort {
+        if api_format == Some("openai_chat") {
+            body["reasoning_effort"] = Value::from(effort);
+        } else if body.get("reasoning").is_none_or(Value::is_object) {
+            body["reasoning"]["effort"] = Value::from(effort);
+        }
     }
 }
 
