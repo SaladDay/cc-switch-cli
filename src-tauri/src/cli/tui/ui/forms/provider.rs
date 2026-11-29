@@ -768,9 +768,16 @@ fn render_provider_preview(
         let provider_json_value = provider
             .to_provider_json_value_with_common_config(&data.config.common_snippet)
             .unwrap_or_else(|_| provider.to_provider_json_value());
+        // #482: the settings preview sits next to the form on open, so
+        // secret values are masked before rendering. The stored value is
+        // untouched; only this display copy is sanitized.
         let json_value = provider_json_value
             .get("settingsConfig")
-            .map(bounded_json_preview)
+            .map(|settings| {
+                let mut settings = settings.clone();
+                crate::secrets::mask_secrets_in_json(&mut settings);
+                bounded_json_preview(&settings)
+            })
             .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
         let json_text =
             serde_json::to_string_pretty(&json_value).unwrap_or_else(|_| "{}".to_string());
@@ -813,6 +820,10 @@ pub(crate) fn codex_auth_preview_text(provider: &super::form::ProviderAddFormSta
             }
         }
     }
+
+    // #482: the auth preview is shown next to the form on open, so secret
+    // values must not appear in it in full.
+    crate::secrets::mask_secrets_in_json(&mut auth_value);
 
     serde_json::to_string_pretty(&auth_value).unwrap_or_else(|_| "{}".to_string())
 }
@@ -1903,6 +1914,15 @@ pub(crate) fn usage_query_field_label_and_value(
         }
         super::form::UsageQueryField::Template => provider.usage_query_template_label().to_string(),
         super::form::UsageQueryField::Script => texts::tui_key_open().to_string(),
+        // #482: same masking as provider API keys; the stored credential is
+        // only revealed while the field is explicitly being edited.
+        super::form::UsageQueryField::ApiKey | super::form::UsageQueryField::AccessToken => {
+            provider
+                .usage_query_input(field)
+                .map(|input| crate::secrets::mask_secret(&input.value))
+                .unwrap_or_default()
+                .to_string()
+        }
         _ => provider
             .usage_query_input(field)
             .map(|input| bounded_trimmed_text_for_display(&input.value))
@@ -2038,6 +2058,24 @@ pub(crate) fn provider_field_label_and_value(
 
     let value = match field {
         ProviderAddField::ClaudeApiFormat => provider_api_format_label(provider),
+        // #482: an API key must not be fully visible as soon as the form is
+        // opened. Show `***` in the row; the stored value is only revealed
+        // while the field is explicitly being edited.
+        ProviderAddField::ClaudeApiKey => {
+            crate::secrets::mask_secret(&provider.claude_api_key.value).to_string()
+        }
+        ProviderAddField::CodexApiKey => {
+            crate::secrets::mask_secret(&provider.codex_api_key.value).to_string()
+        }
+        ProviderAddField::GeminiApiKey => {
+            crate::secrets::mask_secret(&provider.gemini_api_key.value).to_string()
+        }
+        ProviderAddField::OpenCodeApiKey => {
+            crate::secrets::mask_secret(&provider.opencode_api_key.value).to_string()
+        }
+        ProviderAddField::HermesApiKey => {
+            crate::secrets::mask_secret(&provider.hermes_api_key.value).to_string()
+        }
         ProviderAddField::CodexAnthropicApiKeyField => {
             texts::tui_codex_anthropic_auth_field_value(provider.claude_api_key_field.as_env_key())
                 .to_string()
