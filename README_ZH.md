@@ -288,7 +288,8 @@ brew upgrade cc-switch-cli
 ### 方法 3：从源码构建
 
 **前提条件：**
-- Rust 1.85+（[通过 rustup 安装](https://rustup.rs/)）
+- [rustup](https://rustup.rs/) 会使用 [`src-tauri/rust-toolchain.toml`](src-tauri/rust-toolchain.toml) 中指定的 Rust 版本。
+- Windows 上请使用 MSVC Rust 工具链，并安装 Visual Studio C++ 生成工具。
 
 **构建：**
 ```bash
@@ -299,13 +300,16 @@ cargo build --release
 # 二进制位置：./target/release/cc-switch
 ```
 
-**安装到系统：**
-```bash
-# macOS/Linux
-sudo cp target/release/cc-switch /usr/local/bin/
+在 macOS/Linux 上，将可执行文件安装到系统目录：
 
-# Windows
-copy target\release\cc-switch.exe C:\Windows\System32\
+```bash
+sudo cp target/release/cc-switch /usr/local/bin/
+```
+
+在 Windows 上，可直接在 PowerShell 中运行构建产物：
+
+```powershell
+.\target\release\cc-switch.exe --version
 ```
 
 ---
@@ -710,7 +714,7 @@ cc-switch --app codex provider list
 
 ### 环境要求
 
-- **Rust**：1.85+（[rustup](https://rustup.rs/)）
+- **Rust**：[当前检出的版本要求](src-tauri/rust-toolchain.toml)（[rustup](https://rustup.rs/)）
 - **Cargo**：与 Rust 捆绑
 
 ### 开发命令

@@ -286,7 +286,8 @@ If you installed cc-switch via Homebrew, please use Homebrew to upgrade cc-switc
 ### Method 3: Build from Source
 
 **Prerequisites:**
-- Rust 1.85+ ([install via rustup](https://rustup.rs/))
+- [Rustup](https://rustup.rs/) selects the Rust version pinned in [`src-tauri/rust-toolchain.toml`](src-tauri/rust-toolchain.toml).
+- On Windows, use the MSVC Rust toolchain with the Visual Studio C++ Build Tools.
 
 **Build:**
 ```bash
@@ -297,13 +298,16 @@ cargo build --release
 # Binary location: ./target/release/cc-switch
 ```
 
-**Install to System:**
-```bash
-# macOS/Linux
-sudo cp target/release/cc-switch /usr/local/bin/
+On macOS/Linux, install the binary to a system bin directory:
 
-# Windows
-copy target\release\cc-switch.exe C:\Windows\System32\
+```bash
+sudo cp target/release/cc-switch /usr/local/bin/
+```
+
+On Windows, run the built executable directly from PowerShell:
+
+```powershell
+.\target\release\cc-switch.exe --version
 ```
 
 ---
@@ -709,7 +713,7 @@ Please open an issue on our [GitHub Issues](https://github.com/saladday/cc-switc
 
 ### Requirements
 
-- **Rust**: 1.85+ ([rustup](https://rustup.rs/))
+- **Rust**: [Version pinned for this checkout](src-tauri/rust-toolchain.toml) ([rustup](https://rustup.rs/))
 - **Cargo**: Bundled with Rust
 
 ### Commands
