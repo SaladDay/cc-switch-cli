@@ -297,7 +297,8 @@ Homebrew でインストールした場合は、更新も Homebrew で行って�
 
 **前提条件：**
 
-- Rust 1.85 以降（[rustup でインストール](https://rustup.rs/)）
+- [rustup](https://rustup.rs/) は [`src-tauri/rust-toolchain.toml`](src-tauri/rust-toolchain.toml) で指定された Rust バージョンを使用します。
+- Windows では MSVC 版の Rust ツールチェーンと Visual Studio C++ Build Tools を使用します。
 
 **ビルド：**
 
@@ -309,14 +310,16 @@ cargo build --release
 # バイナリの場所：./target/release/cc-switch
 ```
 
-**システムにインストール：**
+macOS/Linux では、システムの bin ディレクトリにインストールします。
 
 ```bash
-# macOS/Linux
 sudo cp target/release/cc-switch /usr/local/bin/
+```
 
-# Windows
-copy target\release\cc-switch.exe C:\Windows\System32\
+Windows では、ビルドした実行ファイルを PowerShell から直接起動できます。
+
+```powershell
+.\target\release\cc-switch.exe --version
 ```
 
 ---
@@ -728,7 +731,7 @@ cc-switch --app codex provider list
 
 ### 必要なもの
 
-- **Rust**：1.85 以降（[rustup](https://rustup.rs/)）
+- **Rust**：[このチェックアウトで指定されたバージョン](src-tauri/rust-toolchain.toml)（[rustup](https://rustup.rs/)）
 - **Cargo**：Rust に同梱
 
 ### コマンド
