@@ -483,6 +483,8 @@ cc-switch config webdav migrate-v1-to-v2
 cc-switch config reset               # 重置为默认配置
 ```
 
+WebDAV 同步会恢复 CC-Switch 数据库和已安装技能的源文件。Pi 从自己的 `models.json` 读取正在使用的供应商和模型设置，WebDAV 恢复不会覆盖该文件。将 Pi 迁移到另一台设备时，请单独备份和恢复此文件。查找文件时，请先检查 CC-Switch 中的 Pi 目录覆盖设置或 `PI_CODING_AGENT_DIR`，默认位置为 `~/.pi/agent/models.json`。文件可能包含 API 凭据，请妥善保管备份。
+
 ### 🌉 代理管理与模型接入
 
 查看并控制由守护进程管理的按应用代理路由。

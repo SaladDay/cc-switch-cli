@@ -482,6 +482,8 @@ cc-switch config webdav migrate-v1-to-v2
 cc-switch config reset               # Reset to default configuration
 ```
 
+WebDAV sync restores the CC-Switch database and installed skill sources. Pi reads active provider and model settings from its own `models.json`, which WebDAV restore leaves in place. If you are moving Pi to another machine, back up and restore that file separately. Check the Pi directory override in CC-Switch or `PI_CODING_AGENT_DIR` before falling back to `~/.pi/agent/models.json`. Store the backup securely because it can contain API credentials.
+
 ### 🌉 Proxy Management & Model Relay
 
 Inspect and control daemon-managed per-app proxy routes for supported apps.
