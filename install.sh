@@ -51,7 +51,7 @@ installed_version() {
 confirm_overwrite_if_needed() {
   local target_version reply
 
-  if [[ ! -e "${TARGET}" ]]; then
+  if [[ ! -e "${TARGET}" && ! -L "${TARGET}" ]]; then
     return 0
   fi
 

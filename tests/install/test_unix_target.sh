@@ -30,25 +30,35 @@ run_installer() {
     bash "$repo_root/install.sh"
 }
 
+assert_refuses_target() {
+  if run_installer > "$test_root/output" 2>&1; then
+    cat "$test_root/output"
+    echo 'Installer incorrectly succeeded with a non-file executable target' >&2
+    exit 1
+  fi
+  grep -q 'not a regular file' "$test_root/output"
+  test ! -e "$test_root/download-attempt"
+}
+
 # A directory occupies the filename where the executable should be installed.
 mkdir -p "$test_root/install/cc-switch"
 touch "$test_root/install/cc-switch/keep"
-if run_installer > "$test_root/output" 2>&1; then
-  cat "$test_root/output"
-  echo 'Installer incorrectly succeeded with a directory at the binary path' >&2
-  exit 1
-fi
-grep -q 'not a regular file' "$test_root/output"
+assert_refuses_target
 test -e "$test_root/install/cc-switch/keep"
 test ! -e "$test_root/install/cc-switch/cc-switch.new"
-test ! -e "$test_root/download-attempt"
-
-# Ordinary existing executables can still be forcibly replaced.
 rm "$test_root/install/cc-switch/keep"
 rmdir "$test_root/install/cc-switch"
+
+# A symlink to a missing executable is also an occupied path.
+ln -s "$test_root/missing" "$test_root/install/cc-switch"
+assert_refuses_target
+test "$(readlink "$test_root/install/cc-switch")" = "$test_root/missing"
+rm "$test_root/install/cc-switch"
+
+# Ordinary existing executables can still be forcibly replaced.
 printf '#!/bin/sh\nprintf "old\\n"\n' > "$test_root/install/cc-switch"
 chmod +x "$test_root/install/cc-switch"
 run_installer > "$test_root/output" 2>&1
 test -e "$test_root/download-attempt"
 test "$("$test_root/install/cc-switch")" = 'cc-switch test'
-echo 'Installer rejects a directory target and replaces a regular executable'
+echo 'Installer rejects directory and broken-link targets and replaces a regular executable'
