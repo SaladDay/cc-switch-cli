@@ -1,5 +1,7 @@
 -- MCP/Skills/Skill-repos DDL from farion1231/cc-switch at
--- dbc7eb713b222b97f2a03fef76bd0abf86cdde76 (schema 27, desktop v4.0.34–v4.0.40).
+-- 80bbfbc0349b987f402a15364f3f2373c9970542 (schema 30, desktop v4.0.46).
+-- Columns introduced in v28 (enabled_codebuddy) and v29 (enabled_zcode)
+-- are present; tests drop them to reconstruct v18–v29 snapshots.
 CREATE TABLE IF NOT EXISTS mcp_servers (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, server_config TEXT NOT NULL,
             description TEXT, homepage TEXT, docs TEXT, tags TEXT NOT NULL DEFAULT '[]',
@@ -12,9 +14,11 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
             enabled_dsh BOOLEAN NOT NULL DEFAULT 0,
             enabled_copilot BOOLEAN NOT NULL DEFAULT 0,
             enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0,
+            enabled_codebuddy BOOLEAN NOT NULL DEFAULT 0,
             enabled_hermes BOOLEAN NOT NULL DEFAULT 0,
             enabled_pi BOOLEAN NOT NULL DEFAULT 0,
-            enabled_omp BOOLEAN NOT NULL DEFAULT 0
+            enabled_omp BOOLEAN NOT NULL DEFAULT 0,
+            enabled_zcode BOOLEAN NOT NULL DEFAULT 0
         );
 
 CREATE TABLE IF NOT EXISTS skills (
@@ -37,6 +41,8 @@ CREATE TABLE IF NOT EXISTS skills (
             enabled_dsh BOOLEAN NOT NULL DEFAULT 0,
             enabled_copilot BOOLEAN NOT NULL DEFAULT 0,
             enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0,
+            enabled_codebuddy BOOLEAN NOT NULL DEFAULT 0,
+            enabled_zcode BOOLEAN NOT NULL DEFAULT 0,
             enabled_hermes BOOLEAN NOT NULL DEFAULT 0,
             installed_at INTEGER NOT NULL DEFAULT 0,
             content_hash TEXT,
