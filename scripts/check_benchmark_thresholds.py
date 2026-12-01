@@ -173,11 +173,16 @@ def check_thresholds(result: object) -> tuple[list[dict], list[str]]:
                 f"{threshold.surface}/{threshold.app}/{threshold.operation} samples {sample_count} does not match expected {expected_samples}"
             )
 
+        messages = row.get("failure_messages", [])
+        if not isinstance(messages, list) or not all(isinstance(message, str) for message in messages):
+            checked["status"] = "fail"
+            failures.append(f"{threshold.surface}/{threshold.app}/{threshold.operation} failure_messages must be a list of strings")
+            messages = []
+
         failure_count = row.get("failures")
         if type(failure_count) is not int or failure_count != 0:
             checked["status"] = "fail"
-            messages = row.get("failure_messages")
-            suffix = f": {messages[:2]}" if isinstance(messages, list) and messages else ""
+            suffix = f": {messages[:2]}" if messages else ""
             failures.append(f"{threshold.surface}/{threshold.app}/{threshold.operation} recorded {failure_count} failures{suffix}")
 
         for field, limit in [("median_ms", threshold.median_ms), ("p95_ms", threshold.p95_ms)]:
@@ -210,7 +215,8 @@ def main() -> int:
     result = load_result(args.json_path)
     rows, failures = check_thresholds(result)
     markdown = summarize_rows(rows, failures)
-    print(markdown)
+    stdout_encoding = sys.stdout.encoding or "utf-8"
+    print(markdown.encode(stdout_encoding, errors="backslashreplace").decode(stdout_encoding))
     append_step_summary(markdown)
     if args.summary_output:
         args.summary_output.parent.mkdir(parents=True, exist_ok=True)
