@@ -590,7 +590,7 @@ async fn local_body_overrides_apply_after_protocol_conversion() {
 }
 
 #[tokio::test]
-async fn claude_max_effort_uses_the_overridden_model() {
+async fn claude_max_effort_follows_the_request_model_not_a_later_override() {
     let (_db, router) = test_router().await;
     let forwarder = RequestForwarder::new(router).expect("create forwarder");
 
@@ -599,10 +599,10 @@ async fn claude_max_effort_uses_the_overridden_model() {
         ("openai_responses", "/reasoning/effort"),
     ] {
         for (model, overridden_model, explicit_effort, expected) in [
-            ("gpt-5.6-sol", "gpt-5.5", false, "xhigh"),
-            ("gpt-5.5", "gpt-5.6-sol", false, "max"),
-            ("claude-sonnet-4-6", "gpt-5.6-sol", false, "max"),
-            ("gpt-5.6-sol", "gpt-5.5", true, "high"),
+            ("gpt-5.6-sol", "gpt-5.5", false, Some("max")),
+            ("gpt-5.5", "gpt-5.6-sol", false, Some("xhigh")),
+            ("claude-sonnet-4-6", "gpt-5.6-sol", false, None),
+            ("gpt-5.6-sol", "gpt-5.5", true, Some("high")),
         ] {
             let mut overrides = json!({"model": overridden_model, "metadata": {"tag": "local"}});
             if format == "openai_responses" {
@@ -651,7 +651,7 @@ async fn claude_max_effort_uses_the_overridden_model() {
             }
             assert_eq!(
                 body.pointer(effort_path).and_then(Value::as_str),
-                Some(expected),
+                expected,
                 "{format}, {model} overridden by {overridden_model}"
             );
         }

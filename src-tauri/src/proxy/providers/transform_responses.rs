@@ -1000,9 +1000,9 @@ mod tests {
             ("gpt-5.5", "xhigh"),
             ("gpt-6.1-codex", "xhigh"),
             ("gpt-6.1-sol-2026-10-01", "xhigh"),
-            ("gpt-5.6-", "xhigh"),
-            ("gpt-5.+6-sol", "xhigh"),
-            ("gpt-5.06-sol", "xhigh"),
+            ("gpt-5.6-", "max"),
+            ("gpt-5.+6-sol", "max"),
+            ("gpt-5.06-sol", "max"),
         ] {
             let input = json!({
                 "model": model,

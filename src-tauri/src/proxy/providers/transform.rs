@@ -26,26 +26,23 @@ pub fn supports_reasoning_effort(model: &str) -> bool {
             .is_some_and(|c| c.is_ascii_digit() && c >= '5')
 }
 
+/// Detect models whose OpenAI reasoning effort supports a distinct `max` tier.
+///
+/// Matched by family instead of by name, so new releases need no list update:
+/// GPT 5.6 and later, bare or as a Sol / Terra / Luna / Astra variant (every such
+/// model on the OpenAI model pages and in the Codex catalog accepts `max`, e.g.
+/// gpt-5.6-sol, gpt-6-astra, gpt-6.1-sol, gpt-6.1-terra). Other variants
+/// (`-pro`, `-codex`, `-mini`, dated snapshots, …) keep falling back to `xhigh`.
 fn supports_max_reasoning_effort(model: &str) -> bool {
     let normalized = model.to_ascii_lowercase();
     let Some(rest) = normalized.strip_prefix("gpt-") else {
         return false;
     };
-    let version = match rest.split_once('-') {
-        Some((version, "sol" | "terra" | "luna" | "astra")) => version,
-        Some(_) => return false,
-        None => rest,
-    };
-    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
-    if major.starts_with('0')
-        || (minor.len() > 1 && minor.starts_with('0'))
-        || !major
-            .bytes()
-            .chain(minor.bytes())
-            .all(|byte| byte.is_ascii_digit())
-    {
+    let (version, variant) = rest.split_once('-').unwrap_or((rest, ""));
+    if !matches!(variant, "" | "sol" | "terra" | "luna" | "astra") {
         return false;
     }
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
     match (major.parse::<u32>(), minor.parse::<u32>()) {
         (Ok(major), Ok(minor)) => major > 5 || (major == 5 && minor >= 6),
         _ => false,
