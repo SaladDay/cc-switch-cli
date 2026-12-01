@@ -1,4 +1,10 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from check_benchmark_thresholds import THRESHOLDS, check_thresholds
 
@@ -74,3 +80,25 @@ class ThresholdValidationTests(unittest.TestCase):
         rows, failures = check_thresholds(result)
         self.assertEqual(rows[0]["status"], "fail")
         self.assertTrue(failures)
+
+    def test_cli_writes_summaries_for_unpaired_unicode(self):
+        result = valid_result()
+        result["summaries"][0]["surface"] = "\ud800"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifact = root / "result.json"
+            output = root / "summary.md"
+            step_summary = root / "step-summary.md"
+            artifact.write_text(json.dumps(result), encoding="utf-8")
+            process = subprocess.run(
+                [
+                    sys.executable, str(Path(__file__).with_name("check_benchmark_thresholds.py")),
+                    str(artifact), "--summary-output", str(output),
+                ],
+                env={**os.environ, "GITHUB_STEP_SUMMARY": str(step_summary), "PYTHONIOENCODING": "utf-8:strict"},
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(process.returncode, 1)
+            self.assertNotIn("Traceback", process.stderr)
+            for summary in (process.stdout, output.read_text(), step_summary.read_text()):
+                self.assertIn(r"\ud800", summary)

@@ -83,7 +83,10 @@ def summarize_rows(rows: list[dict], failures: list[str]) -> str:
     if failures:
         lines.extend(["", "Failures:"])
         lines.extend(f"- {failure}" for failure in failures)
-    return "\n".join(lines) + "\n"
+    markdown = "\n".join(lines) + "\n"
+    # JSON strings may contain unpaired surrogates. Keep diagnostics writable
+    # as UTF-8 even when the input report contains such a string.
+    return markdown.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
 def append_step_summary(markdown: str) -> None:
