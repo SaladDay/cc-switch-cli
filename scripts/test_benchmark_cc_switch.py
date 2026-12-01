@@ -6,7 +6,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 SCRIPT = Path(__file__).with_name("benchmark_cc_switch.py")
@@ -111,6 +111,37 @@ class BenchmarkStartupTests(unittest.TestCase):
                             fail_fast=True,
                         )
                     session.close.assert_called_once_with()
+
+
+    def test_startup_error_remains_primary_when_cleanup_fails(self) -> None:
+        with (
+            patch.object(benchmark, "reset_provider_cli"),
+            patch.object(benchmark, "TuiSession") as sessions,
+            patch.object(benchmark, "log") as log,
+        ):
+            session = sessions.return_value
+            session.wait_for.side_effect = TimeoutError("home did not load")
+            session.close.side_effect = OSError("cleanup failed")
+            with self.assertRaisesRegex(benchmark.BenchmarkAbort, "home did not load"):
+                benchmark.benchmark_tui(
+                    benchmark.Metrics(), Path("fixture"), None,
+                    iterations=1, warmup=0, sessions_per_app=1,
+                    operation_set=benchmark.OPERATION_SET_CI_BLOCKING,
+                    fail_fast=True,
+                )
+            session.close.assert_called_once_with()
+            log.assert_any_call("  TUI claude startup cleanup failed: cleanup failed")
+
+    def test_close_releases_terminal_when_process_operation_fails(self) -> None:
+        session = benchmark.TuiSession.__new__(benchmark.TuiSession)
+        session.master = 42
+        session.send = Mock()
+        session.proc = Mock()
+        session.proc.poll.side_effect = OSError("process poll failed")
+        with patch.object(benchmark.os, "close") as close_fd:
+            with self.assertRaisesRegex(OSError, "process poll failed"):
+                session.close()
+            close_fd.assert_called_once_with(session.master)
 
 
 if __name__ == "__main__":

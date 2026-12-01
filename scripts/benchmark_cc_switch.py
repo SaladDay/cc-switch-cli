@@ -1237,22 +1237,24 @@ class TuiSession:
 
     def close(self) -> None:
         try:
-            self.send(b"\x03")
-        except OSError:
-            pass
-        if self.proc.poll() is None:
             try:
-                self.proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.proc.terminate()
+                self.send(b"\x03")
+            except OSError:
+                pass
+            if self.proc.poll() is None:
                 try:
                     self.proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
-                    self.proc.kill()
-        try:
-            os.close(self.master)
-        except OSError:
-            pass
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+        finally:
+            try:
+                os.close(self.master)
+            except OSError:
+                pass
 
 
 @dataclass
@@ -1779,7 +1781,10 @@ def benchmark_tui(
             )
         except BaseException:
             # Callers receive the session only after both readiness checks.
-            session.close()
+            try:
+                session.close()
+            except Exception as error:
+                log(f"  TUI {app} startup cleanup failed: {error}")
             raise
         return session, (time.perf_counter() - start) * 1000
 
