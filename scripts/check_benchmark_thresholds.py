@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from dataclasses import dataclass
@@ -56,7 +57,7 @@ THRESHOLDS = [
 THRESHOLD_KEYS = {(item.surface, item.app, item.operation) for item in THRESHOLDS}
 
 
-def load_result(path: Path) -> dict:
+def load_result(path: Path) -> object:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -94,15 +95,19 @@ def append_step_summary(markdown: str) -> None:
         handle.write(markdown)
 
 
-def check_thresholds(result: dict) -> tuple[list[dict], list[str]]:
+def check_thresholds(result: object) -> tuple[list[dict], list[str]]:
+    if not isinstance(result, dict):
+        return [], ["benchmark JSON must be an object"]
+
     failures: list[str] = []
-    env = result.get("environment", {})
-    if env.get("mode") != "sandbox":
-        failures.append(f"benchmark environment must be sandbox, got {env.get('mode')!r}")
+    env = result.get("environment")
+    mode = env.get("mode") if isinstance(env, dict) else None
+    if mode != "sandbox":
+        failures.append(f"benchmark environment must be sandbox, got {mode!r}")
     if result.get("operationSet") != "ci-blocking":
         failures.append(f"benchmark operationSet must be ci-blocking, got {result.get('operationSet')!r}")
     expected_samples = result.get("iterations")
-    if not isinstance(expected_samples, int) or expected_samples <= 0:
+    if type(expected_samples) is not int or expected_samples <= 0:
         failures.append(f"benchmark iterations must be a positive integer, got {expected_samples!r}")
         expected_samples = None
 
@@ -118,6 +123,9 @@ def check_thresholds(result: dict) -> tuple[list[dict], list[str]]:
             failures.append(f"benchmark summary row must be an object, got {type(row).__name__}")
             continue
         key = (row.get("surface"), row.get("app"), row.get("operation"))
+        if not all(isinstance(part, str) for part in key):
+            failures.append("benchmark row surface, app, and operation must be strings")
+            continue
         if key in seen_keys:
             failures.append(f"duplicate benchmark row: {key[0]}/{key[1]}/{key[2]}")
         seen_keys.add(key)
@@ -153,7 +161,7 @@ def check_thresholds(result: dict) -> tuple[list[dict], list[str]]:
         checked["status"] = "ok"
 
         sample_count = row.get("samples")
-        if not isinstance(sample_count, int):
+        if type(sample_count) is not int:
             checked["status"] = "fail"
             failures.append(f"{threshold.surface}/{threshold.app}/{threshold.operation} missing numeric samples")
         elif expected_samples is not None and sample_count != expected_samples:
@@ -163,22 +171,23 @@ def check_thresholds(result: dict) -> tuple[list[dict], list[str]]:
             )
 
         failure_count = row.get("failures")
-        if not isinstance(failure_count, int) or failure_count != 0:
+        if type(failure_count) is not int or failure_count != 0:
             checked["status"] = "fail"
-            messages = row.get("failure_messages") or []
-            suffix = f": {messages[:2]}" if messages else ""
+            messages = row.get("failure_messages")
+            suffix = f": {messages[:2]}" if isinstance(messages, list) and messages else ""
             failures.append(f"{threshold.surface}/{threshold.app}/{threshold.operation} recorded {failure_count} failures{suffix}")
 
         for field, limit in [("median_ms", threshold.median_ms), ("p95_ms", threshold.p95_ms)]:
             value = row.get(field)
-            if not isinstance(value, (int, float)):
+            if type(value) not in (int, float) or not 0 <= value < math.inf:
                 checked["status"] = "fail"
-                failures.append(f"{threshold.surface}/{threshold.app}/{threshold.operation} missing numeric {field}")
+                failures.append(f"{threshold.surface}/{threshold.app}/{threshold.operation} {field} must be a finite, nonnegative number")
                 continue
             if value > limit:
                 checked["status"] = "fail"
+                duration = f"{value:.2f}" if isinstance(value, float) else str(value)
                 failures.append(
-                    f"{threshold.surface}/{threshold.app}/{threshold.operation} {field} {value:.2f}ms exceeds {limit:.2f}ms"
+                    f"{threshold.surface}/{threshold.app}/{threshold.operation} {field} {duration}ms exceeds {limit:.2f}ms"
                 )
 
         checked_rows.append(checked)

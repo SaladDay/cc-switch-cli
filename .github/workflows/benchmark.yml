@@ -8,12 +8,14 @@ on:
       - "src-tauri/**"
       - "scripts/benchmark_cc_switch.py"
       - "scripts/check_benchmark_thresholds.py"
+      - "scripts/test_check_benchmark_thresholds.py"
       - ".github/workflows/benchmark.yml"
   pull_request:
     paths:
       - "src-tauri/**"
       - "scripts/benchmark_cc_switch.py"
       - "scripts/check_benchmark_thresholds.py"
+      - "scripts/test_check_benchmark_thresholds.py"
       - ".github/workflows/benchmark.yml"
   workflow_dispatch:
 
@@ -39,6 +41,10 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Test benchmark threshold validation
+        working-directory: src-tauri
+        run: python3 -m unittest discover -s ../scripts -p test_check_benchmark_thresholds.py
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master
