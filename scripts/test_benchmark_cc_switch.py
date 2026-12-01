@@ -189,5 +189,38 @@ class BenchmarkStartupTests(unittest.TestCase):
                 )
 
 
+    def test_post_start_cleanup_failure_enters_operation_failure_metrics(self) -> None:
+        for operation in ("startup_interactive", "open_usage"):
+            for fail_fast in (False, True):
+                with self.subTest(operation=operation, fail_fast=fail_fast):
+                    with (
+                        patch.object(benchmark, "reset_provider_cli"),
+                        patch.object(benchmark, "TuiSession") as sessions,
+                        patch.object(benchmark, "tui_goto", return_value=(0, 10.0)),
+                        patch.object(
+                            benchmark, "operation_enabled",
+                            side_effect=lambda operation_set, surface, name: name == operation,
+                        ),
+                    ):
+                        sessions.return_value.close.side_effect = benchmark.subprocess.TimeoutExpired("fixture", 2)
+                        metrics = benchmark.Metrics()
+                        if fail_fast:
+                            with self.assertRaisesRegex(benchmark.BenchmarkAbort, "timed out"):
+                                benchmark.benchmark_tui(
+                                    metrics, Path("fixture"), None, 1, 0, 1,
+                                    benchmark.OPERATION_SET_CI_BLOCKING, fail_fast,
+                                )
+                        else:
+                            benchmark.benchmark_tui(
+                                metrics, Path("fixture"), None, 1, 0, 1,
+                                benchmark.OPERATION_SET_CI_BLOCKING, fail_fast,
+                            )
+                        self.assertEqual(len(metrics.summaries()), 1 if fail_fast else 2)
+                        for row in metrics.summaries():
+                            self.assertEqual(row["operation"], operation)
+                            self.assertEqual(row["failures"], 1)
+                            self.assertEqual(row["samples"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

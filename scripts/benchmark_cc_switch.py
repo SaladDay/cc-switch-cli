@@ -1772,6 +1772,13 @@ def benchmark_tui(
     nav = {"providers": 1, "sessions": 4, "usage": 6}
     tui_enabled = lambda operation: operation_enabled(operation_set, "TUI", operation)
 
+    def close_failed_session(session: TuiSession, app: str, operation: str) -> None:
+        try:
+            session.close()
+        except Exception as error:
+            with suppress(OSError, UnicodeError):
+                log(f"  TUI {app} {operation} cleanup failed: {error}")
+
     def start_session(app: str, timeout: float = 12.0) -> tuple[TuiSession, float]:
         start = time.perf_counter()
         session = TuiSession([str(binary), "--app", app, "interactive"], timeout=timeout)
@@ -1789,20 +1796,20 @@ def benchmark_tui(
             )
         except BaseException:
             # Callers receive the session only after both readiness checks.
-            try:
-                session.close()
-            except Exception as error:
-                with suppress(OSError, UnicodeError):
-                    log(f"  TUI {app} startup cleanup failed: {error}")
+            close_failed_session(session, app, "startup")
             raise
         return session, (time.perf_counter() - start) * 1000
 
     def run_tui_op(app: str, operation: str, record: bool, body: Callable[[TuiSession], float | None]) -> None:
-        session: TuiSession | None = None
         try:
             log(f"  TUI {app} {operation}{' (warmup)' if not record else ''}...")
             session, _ = start_session(app)
-            ms = body(session)
+            try:
+                ms = body(session)
+            except BaseException:
+                close_failed_session(session, app, operation)
+                raise
+            session.close()
             if record and ms is not None:
                 metrics.add("TUI", app, operation, ms)
         except Exception as exc:
@@ -1811,9 +1818,6 @@ def benchmark_tui(
                 metrics.fail("TUI", app, operation, message)
                 if fail_fast:
                     raise BenchmarkAbort(f"TUI {app} {operation} failed: {message}") from exc
-        finally:
-            if session is not None:
-                session.close()
 
     for app in ["claude", "codex"]:
         a = f"{BENCH}-{app}-a"
@@ -1832,11 +1836,11 @@ def benchmark_tui(
                         raise BenchmarkAbort(f"TUI {app} provider_switch_a_to_b setup failed: {message}") from exc
                 continue
 
-            session: TuiSession | None = None
             if tui_enabled("startup_interactive"):
                 try:
                     log(f"  TUI {app} startup_interactive iteration {idx + 1}/{total}{' (warmup)' if not record else ''}...")
                     session, startup_ms = start_session(app)
+                    session.close()
                     if record:
                         metrics.add("TUI", app, "startup_interactive", startup_ms)
                 except Exception as exc:
@@ -1845,9 +1849,6 @@ def benchmark_tui(
                         metrics.fail("TUI", app, "startup_interactive", message)
                         if fail_fast:
                             raise BenchmarkAbort(f"TUI {app} startup_interactive failed: {message}") from exc
-                finally:
-                    if session is not None:
-                        session.close()
 
             if tui_enabled("open_usage"):
                 run_tui_op(
