@@ -1765,17 +1765,22 @@ def benchmark_tui(
     def start_session(app: str, timeout: float = 12.0) -> tuple[TuiSession, float]:
         start = time.perf_counter()
         session = TuiSession([str(binary), "--app", app, "interactive"], timeout=timeout)
-        session.wait_for(
-            lambda s: "CC-Switch交互模式" in s or "CC-Switch Interactive" in s or "首页" in s or "Home" in s,
-            timeout=timeout,
-        )
-        current_name = bench_provider_name(app, "a")
-        session.wait_for(
-            lambda s: current_name in s
-            or current_name.replace(" ", "") in s
-            or f"{BENCH}-{app}-a" in s,
-            timeout=timeout,
-        )
+        try:
+            session.wait_for(
+                lambda s: "CC-Switch交互模式" in s or "CC-Switch Interactive" in s or "首页" in s or "Home" in s,
+                timeout=timeout,
+            )
+            current_name = bench_provider_name(app, "a")
+            session.wait_for(
+                lambda s: current_name in s
+                or current_name.replace(" ", "") in s
+                or f"{BENCH}-{app}-a" in s,
+                timeout=timeout,
+            )
+        except BaseException:
+            # Callers receive the session only after both readiness checks.
+            session.close()
+            raise
         return session, (time.perf_counter() - start) * 1000
 
     def run_tui_op(app: str, operation: str, record: bool, body: Callable[[TuiSession], float | None]) -> None:

@@ -6,6 +6,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("benchmark_cc_switch.py")
@@ -88,6 +89,28 @@ class BenchmarkMarkerTests(unittest.TestCase):
                 benchmark.session_manifest_pointer_snapshot(paths, "codex"),
                 before,
             )
+
+
+class BenchmarkStartupTests(unittest.TestCase):
+    def test_failed_startup_closes_session(self) -> None:
+        for readiness in (("home did not load",), (None, "provider did not load")):
+            with self.subTest(readiness=readiness):
+                with (
+                    patch.object(benchmark, "reset_provider_cli"),
+                    patch.object(benchmark, "TuiSession") as sessions,
+                ):
+                    session = sessions.return_value
+                    session.wait_for.side_effect = [
+                        TimeoutError(message) if message else 0 for message in readiness
+                    ]
+                    with self.assertRaisesRegex(benchmark.BenchmarkAbort, readiness[-1]):
+                        benchmark.benchmark_tui(
+                            benchmark.Metrics(), Path("fixture"), None,
+                            iterations=1, warmup=0, sessions_per_app=1,
+                            operation_set=benchmark.OPERATION_SET_CI_BLOCKING,
+                            fail_fast=True,
+                        )
+                    session.close.assert_called_once_with()
 
 
 if __name__ == "__main__":
