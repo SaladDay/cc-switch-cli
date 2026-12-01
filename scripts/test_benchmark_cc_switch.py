@@ -144,5 +144,50 @@ class BenchmarkStartupTests(unittest.TestCase):
             close_fd.assert_called_once_with(session.master)
 
 
+    def test_tui_session_releases_both_descriptors_when_spawn_fails(self) -> None:
+        with (
+            patch.object(benchmark.pty, "openpty", return_value=(42, 43)),
+            patch.object(benchmark, "set_pty_size"),
+            patch.object(benchmark.termios, "tcgetattr", side_effect=OSError),
+            patch.object(benchmark.subprocess, "Popen", side_effect=FileNotFoundError("missing")),
+            patch.object(benchmark.os, "close") as close_fd,
+        ):
+            with self.assertRaisesRegex(FileNotFoundError, "missing"):
+                benchmark.TuiSession(["missing"])
+            self.assertEqual({call.args[0] for call in close_fd.call_args_list}, {42, 43})
+            self.assertEqual(close_fd.call_count, 2)
+
+    def test_close_reaps_child_after_kill(self) -> None:
+        session = benchmark.TuiSession.__new__(benchmark.TuiSession)
+        session.master = 42
+        session.send = Mock()
+        session.proc = Mock()
+        session.proc.poll.return_value = None
+        timeout = benchmark.subprocess.TimeoutExpired("fixture", 2)
+        session.proc.wait.side_effect = [timeout, timeout, -9]
+        with patch.object(benchmark.os, "close") as close_fd:
+            session.close()
+        session.proc.kill.assert_called_once_with()
+        self.assertEqual(session.proc.wait.call_count, 3)
+        close_fd.assert_called_once_with(session.master)
+
+    def test_readiness_error_survives_a_failed_cleanup_log_write(self) -> None:
+        with (
+            patch.object(benchmark, "reset_provider_cli"),
+            patch.object(benchmark, "TuiSession") as sessions,
+            patch.object(benchmark, "log", side_effect=[None, BrokenPipeError("closed stderr")]),
+        ):
+            session = sessions.return_value
+            session.wait_for.side_effect = TimeoutError("home did not load")
+            session.close.side_effect = OSError("cleanup failed")
+            with self.assertRaisesRegex(benchmark.BenchmarkAbort, "home did not load"):
+                benchmark.benchmark_tui(
+                    benchmark.Metrics(), Path("fixture"), None,
+                    iterations=1, warmup=0, sessions_per_app=1,
+                    operation_set=benchmark.OPERATION_SET_CI_BLOCKING,
+                    fail_fast=True,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

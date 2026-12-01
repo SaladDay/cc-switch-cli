@@ -28,7 +28,7 @@ import tempfile
 import termios
 import time
 import unicodedata
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1163,21 +1163,28 @@ class TuiScreen:
 
 class TuiSession:
     def __init__(self, args: list[str], timeout: float = 30.0) -> None:
-        self.master, self.slave = pty.openpty()
-        set_pty_size(self.slave)
-        try:
-            attrs = termios.tcgetattr(self.slave)
-            attrs[0] &= ~getattr(termios, "IXON", 0)
-            termios.tcsetattr(self.slave, termios.TCSANOW, attrs)
-        except Exception:
-            pass
-        env = os.environ.copy()
-        env.setdefault("TERM", "xterm-256color")
-        self.proc = subprocess.Popen(args, stdin=self.slave, stdout=self.slave, stderr=self.slave, env=env, close_fds=True)
-        os.close(self.slave)
         self.buffer = ""
         self.screen_state = TuiScreen()
         self.timeout = timeout
+        self.master, slave = pty.openpty()
+        try:
+            set_pty_size(slave)
+            try:
+                attrs = termios.tcgetattr(slave)
+                attrs[0] &= ~getattr(termios, "IXON", 0)
+                termios.tcsetattr(slave, termios.TCSANOW, attrs)
+            except Exception:
+                pass
+            env = os.environ.copy()
+            env.setdefault("TERM", "xterm-256color")
+            self.proc = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+        except BaseException:
+            with suppress(OSError):
+                os.close(self.master)
+            raise
+        finally:
+            with suppress(OSError):
+                os.close(slave)
 
     def send(self, data: bytes | str) -> None:
         if isinstance(data, str):
@@ -1250,6 +1257,7 @@ class TuiSession:
                         self.proc.wait(timeout=2)
                     except subprocess.TimeoutExpired:
                         self.proc.kill()
+                        self.proc.wait(timeout=2)
         finally:
             try:
                 os.close(self.master)
@@ -1784,7 +1792,8 @@ def benchmark_tui(
             try:
                 session.close()
             except Exception as error:
-                log(f"  TUI {app} startup cleanup failed: {error}")
+                with suppress(OSError, UnicodeError):
+                    log(f"  TUI {app} startup cleanup failed: {error}")
             raise
         return session, (time.perf_counter() - start) * 1000
 
