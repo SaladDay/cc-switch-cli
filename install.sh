@@ -55,6 +55,11 @@ confirm_overwrite_if_needed() {
     return 0
   fi
 
+  if [[ ! -f "${TARGET}" ]]; then
+    err "Installation target is not a regular file: ${TARGET}"
+    exit 1
+  fi
+
   target_version="$(installed_version "${TARGET}")"
 
   if [[ "${FORCE_OVERWRITE}" == "1" ]]; then
