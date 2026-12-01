@@ -31,8 +31,9 @@ scripts/*
 !scripts/test_benchmark_cc_switch.py
 
 .agent/
-.agents/
-/.agents/skills/review-pr/
+.agents/*
+!.agents/plugins/
+!.agents/plugins/**
 .worktrees/
 docs/superpowers/
 .omx/
