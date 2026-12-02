@@ -157,6 +157,22 @@ impl Database {
         Ok(())
     }
 
+    /// 来自非 GitHub 仓库（上游 v27 `repo_host`）的 Skill ID；CLI 不能更新它们。
+    pub fn non_github_skill_ids(&self) -> Result<std::collections::HashSet<String>, AppError> {
+        let conn = lock_conn!(self.conn);
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM skills WHERE COALESCE(repo_host, 'github.com') <> 'github.com'",
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let ids = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| AppError::Database(e.to_string()))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(ids)
+    }
+
     /// 删除 Skill
     pub fn delete_skill(&self, id: &str) -> Result<bool, AppError> {
         let conn = lock_conn!(self.conn);
@@ -207,12 +223,15 @@ impl Database {
 
     // ========== SkillRepo CRUD（保持原有） ==========
 
-    /// 获取所有 Skill 仓库
+    /// 获取所有 GitHub Skill 仓库
+    ///
+    /// CLI 只会访问 GitHub；桌面端同步来的 GitLab 等仓库留在库里但不在 CLI 中使用。
     pub fn get_skill_repos(&self) -> Result<Vec<SkillRepo>, AppError> {
         let conn = lock_conn!(self.conn);
         let mut stmt = conn
             .prepare(
-                "SELECT owner, name, branch, enabled FROM skill_repos ORDER BY owner ASC, name ASC",
+                "SELECT owner, name, branch, enabled FROM skill_repos
+                 WHERE host = 'github.com' ORDER BY owner ASC, name ASC",
             )
             .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -235,10 +254,34 @@ impl Database {
     }
 
     /// 保存 Skill 仓库
+    ///
+    /// 只写 CLI 管理的四列，冲突时保留库里的 `host`（上游 v27）。用于回写已加载的
+    /// 状态，不会改动已有行的主机；用户显式添加仓库请用 [`Self::add_github_skill_repo`]。
     pub fn save_skill_repo(&self, repo: &SkillRepo) -> Result<(), AppError> {
         let conn = lock_conn!(self.conn);
         conn.execute(
-            "INSERT OR REPLACE INTO skill_repos (owner, name, branch, enabled) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO skill_repos (owner, name, branch, enabled)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(owner, name) DO UPDATE SET
+                branch = excluded.branch,
+                enabled = excluded.enabled",
+            params![repo.owner, repo.name, repo.branch, repo.enabled],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// 用户显式添加的 GitHub 仓库：与上游一致，同 owner/name 的已有行（包括桌面端
+    /// 同步来的非 GitHub 仓库）会被改为 github.com，而不是静默保留成 CLI 看不到的行。
+    pub fn add_github_skill_repo(&self, repo: &SkillRepo) -> Result<(), AppError> {
+        let conn = lock_conn!(self.conn);
+        conn.execute(
+            "INSERT INTO skill_repos (owner, name, branch, enabled, host)
+             VALUES (?1, ?2, ?3, ?4, 'github.com')
+             ON CONFLICT(owner, name) DO UPDATE SET
+                branch = excluded.branch,
+                enabled = excluded.enabled,
+                host = excluded.host",
             params![repo.owner, repo.name, repo.branch, repo.enabled],
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -282,7 +325,15 @@ impl Database {
         }
 
         // 兼容升级前已经存在的用户选择，并记录初始化状态，避免以后删空后恢复默认值。
-        if !self.get_skill_repos()?.is_empty() {
+        // 与上游一致按全部行判断：只有桌面端同步来的非 GitHub 仓库时也不再补默认仓库。
+        let has_repos: bool = {
+            let conn = lock_conn!(self.conn);
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM skill_repos)", [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| AppError::Database(e.to_string()))?
+        };
+        if has_repos {
             self.set_setting(INITIALIZED_KEY, "true")?;
             return Ok(0);
         }

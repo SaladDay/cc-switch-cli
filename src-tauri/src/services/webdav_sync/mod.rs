@@ -863,7 +863,13 @@ mod tests {
             ("skills", "enabled_copilot"),
             ("mcp_servers", "enabled_workbuddy"),
             ("skills", "enabled_workbuddy"),
+            ("mcp_servers", "enabled_codebuddy"),
+            ("skills", "enabled_codebuddy"),
+            ("mcp_servers", "enabled_zcode"),
+            ("skills", "enabled_zcode"),
             ("session_log_sync", "parser_state"),
+            ("skills", "repo_host"),
+            ("skill_repos", "host"),
         ] {
             assert!(
                 Database::has_column(&conn, table, column).unwrap(),

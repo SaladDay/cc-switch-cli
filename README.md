@@ -53,6 +53,16 @@ This project is a **CLI fork** of [CC-Switch](https://github.com/farion1231/cc-s
   </tr>
   <tr>
     <td width="180">
+      <a href="https://proxy-seller.com/">
+        <img src="assets/partners/logos/proxy-seller.png" alt="Proxy-Seller" width="150">
+      </a>
+    </td>
+    <td>
+      <a href="https://proxy-seller.com/"><b>Proxy-Seller</b></a>: residential, ISP, datacenter (IPv4/IPv6) and mobile proxies with API access, for scraping, automation and geo-specific workflows. Use code <b><code>CCSCLI</code></b> at checkout for <b>15% off</b>.
+    </td>
+  </tr>
+  <tr>
+    <td width="180">
       <a href="https://www.openmodel.ai/?ref=JGDNqZl8">
         <img src="assets/partners/logos/openmodel.jpg" alt="OpenModel" width="150">
       </a>
@@ -160,7 +170,7 @@ cc-switch --app pi provider list        # Manage Pi providers
 # Supported apps: `claude` (default), `codex`, `gemini`, `grokbuild`, `opencode`, `hermes`, `openclaw`, `pi`
 ```
 
-Use `cc-switch start` when you want different providers in multiple terminals. It only affects the Claude or Codex session launched by that command; `provider switch` and `use` still change the global provider. In the TUI, select a provider on the Providers page and press `o` for the same behavior.
+Use `cc-switch start` when you want different providers in multiple terminals. It only affects the Claude or Codex session launched by that command; `provider switch` and `use` still change the global provider. On macOS/Linux, you can also select a provider on the TUI Providers page and press `o` for the same behavior.
 
 On macOS/Linux, add `--shared-sessions` to `start codex` to share the configured Codex home's sessions, archived sessions, and SQLite history index. Each provider uses a persistent, private directory under that home's `.cc-switch-launches/`; these directories must remain in place because Codex records session paths through them. Different providers can run concurrently; a second shared launch of the same provider is rejected while the first is running. Codex's per-thread writer locks are shared too, so close an active session before resuming it from another provider. Login changes are saved back to that provider, while launch-specific configuration is kept out of the saved provider settings. Native `--model`, `resume`, and `fork` arguments are supported; `--config`, `--profile`, and `--oss` overrides are not supported in shared mode.
 
@@ -172,9 +182,9 @@ See the "Features" section for full command list.
 
 ## 📥 Installation
 
-### Method 1: Quick Install (macOS / Linux)
+### Method 1: Quick Install
 
-> Windows users: see Manual Installation below.
+macOS / Linux:
 
 ```bash
 curl -fsSL https://github.com/SaladDay/cc-switch-cli/releases/latest/download/install.sh | bash
@@ -184,6 +194,23 @@ This installs `cc-switch` to `~/.local/bin`. Set `CC_SWITCH_INSTALL_DIR` to chan
 
 - If the target already exists, the installer prompts in TTY and refuses to overwrite in non-interactive shells unless `CC_SWITCH_FORCE=1` is set.
 - On Linux, auto mode uses the static musl build and never falls back to glibc. Set `CC_SWITCH_LINUX_LIBC=glibc` only when you explicitly need a compatible glibc build.
+
+Windows (PowerShell, no administrator rights needed):
+
+```powershell
+irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+```
+
+This installs `cc-switch.exe` to `%LOCALAPPDATA%\cc-switch` and adds that directory to your user PATH. `CC_SWITCH_INSTALL_DIR` and `CC_SWITCH_FORCE` work the same way as above, and `CC_SWITCH_VERSION` installs a specific release. Set them in PowerShell before running the command, for example to overwrite without prompting or to pin a version:
+
+```powershell
+$env:CC_SWITCH_FORCE = '1'; irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+$env:CC_SWITCH_VERSION = 'v5.11.4'; irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+```
+
+These variables stay set for the rest of the PowerShell session; close the window or run `Remove-Item Env:CC_SWITCH_FORCE` (or `Env:CC_SWITCH_VERSION`) to clear them.
+
+If you previously copied `cc-switch.exe` into `C:\Windows\System32`, delete that copy (from an administrator terminal); otherwise it takes precedence over the new install.
 
 <details>
 <summary>Manual Installation</summary>
@@ -239,10 +266,7 @@ sudo mv cc-switch /usr/local/bin/
 # Download the zip file
 # https://github.com/saladday/cc-switch-cli/releases/latest/download/cc-switch-cli-windows-x64.zip
 
-# After extracting, move cc-switch.exe to a PATH directory, e.g.:
-move cc-switch.exe C:\Windows\System32\
-
-# Or run directly
+# After extracting, put cc-switch.exe in a folder on your user PATH, such as %LOCALAPPDATA%\cc-switch, or run it directly
 .\cc-switch.exe
 ```
 
@@ -263,7 +287,8 @@ If you installed cc-switch via Homebrew, please use Homebrew to upgrade cc-switc
 ### Method 3: Build from Source
 
 **Prerequisites:**
-- Rust 1.85+ ([install via rustup](https://rustup.rs/))
+- [Rustup](https://rustup.rs/) selects the Rust version pinned in [`src-tauri/rust-toolchain.toml`](src-tauri/rust-toolchain.toml).
+- On Windows, use the MSVC Rust toolchain with the Visual Studio C++ Build Tools.
 
 **Build:**
 ```bash
@@ -274,13 +299,16 @@ cargo build --release
 # Binary location: ./target/release/cc-switch
 ```
 
-**Install to System:**
-```bash
-# macOS/Linux
-sudo cp target/release/cc-switch /usr/local/bin/
+On macOS/Linux, install the binary to a system bin directory:
 
-# Windows
-copy target\release\cc-switch.exe C:\Windows\System32\
+```bash
+sudo cp target/release/cc-switch /usr/local/bin/
+```
+
+On Windows, run the built executable directly from PowerShell:
+
+```powershell
+.\target\release\cc-switch.exe --version
 ```
 
 ---
@@ -748,7 +776,7 @@ Please open an issue on our [GitHub Issues](https://github.com/saladday/cc-switc
 
 ### Requirements
 
-- **Rust**: 1.85+ ([rustup](https://rustup.rs/))
+- **Rust**: [Version pinned for this checkout](src-tauri/rust-toolchain.toml) ([rustup](https://rustup.rs/))
 - **Cargo**: Bundled with Rust
 
 ### Commands

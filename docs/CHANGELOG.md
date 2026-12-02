@@ -15,6 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **xAI OAuth managed accounts**: `cc-switch auth xai login|status|list|default|remove|logout` adds xAI OAuth device-flow accounts (credentials in the CC-Switch config directory, mode 0600, auto-refreshed per request). New `xai-oauth` provider templates (`xAI (Grok)` in Claude, `xAI (Grok) OAuth` in Codex, matching the desktop presets) are OAuth sign-in providers like Codex OAuth, not API-key providers: the TUI form binds a signed-in xAI account (or follows the default) instead of showing Base URL / API Key / Usage Query fields, and `provider current` shows the bound xAI account. They route through the local proxy to `api.x.ai/v1` with the managed token injected per request: Claude converts Anthropic Messages to the xAI Responses API, Codex speaks native Responses with namespace-tool flattening and strict-field sanitization for xAI's gateway. The default model is `grok-4.7`, and the Claude template pins `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to `500000` and `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to `450000` (90% of the window): Grok 4.7 only offers 500K and 256K windows, while Claude defaults to 100K when the variable is unset. Managed accounts query their weekly quota directly, without a separate Grok CLI login. Refresh-token rotation is synchronized across workers; xAI spending-limit errors preserve the upstream message and code. Auth management is symmetric per provider: `auth codex …` (alias `auth openai …`) mirrors the bare ChatGPT/Codex subcommands alongside `auth xai …`.
 
+### Fixed
+
+- **Database / Compatibility**: Support upstream database schemas 27 through 30 for local startup and WebDAV/S3 restore, including snapshots from CC Switch desktop v4.0.34 through v4.0.46, fixing `Remote database schema is too new (30); this app supports up to 27`. Schema 28 adds CodeBuddy MCP/Skills enablement flags, schema 29 adds ZCode flags, and schema 30 rebuilds `proxy_config` so Antigravity can have its own row. Preserve these upstream columns and the Antigravity proxy row through migrations, CLI edits and sync round-trips. Addresses [#576](https://github.com/SaladDay/cc-switch-cli/issues/576).
+
+### Upgrade notes
+
+- Upgrade all CLI devices and containers before sharing a schema-30 database. CLI v5.11.4 and earlier cannot open the upgraded database. Databases newer than schema 30 are still rejected.
+- This release adds database compatibility, not CodeBuddy or ZCode management in the CLI, and not GitLab skill repository management.
+
 ## [5.11.4] - 2026-11-17
 
 ### Added

@@ -58,6 +58,16 @@
   </tr>
   <tr>
     <td width="180">
+      <a href="https://proxy-seller.com/">
+        <img src="assets/partners/logos/proxy-seller.png" alt="Proxy-Seller" width="150">
+      </a>
+    </td>
+    <td>
+      <a href="https://proxy-seller.com/"><b>Proxy-Seller</b></a> は、API アクセスに対応した住宅用、ISP、データセンター（IPv4/IPv6）、モバイルプロキシを提供しています。スクレイピング、自動化、地域を指定したワークフローに利用できます。決済時にクーポンコード <b><code>CCSCLI</code></b> を入力すると、<b>15% オフ</b>になります。
+    </td>
+  </tr>
+  <tr>
+    <td width="180">
       <a href="https://www.openmodel.ai/?ref=JGDNqZl8">
         <img src="assets/partners/logos/openmodel.jpg" alt="OpenModel" width="150">
       </a>
@@ -166,7 +176,7 @@ cc-switch --app pi provider list        # Pi のプロバイダーを管理
 # 対応アプリ：`claude`（デフォルト）、`codex`、`gemini`、`opencode`、`hermes`、`openclaw`、`pi`
 ```
 
-複数のターミナルで異なるプロバイダーを使いたい場合は、`cc-switch start` を使用します。このコマンドが影響するのは、そのコマンドで起動した Claude または Codex のセッションだけです。`provider switch` と `use` は引き続きグローバルのプロバイダーを変更します。TUI では、Providers ページでプロバイダーを選択し、`o` を押すと同じ動作になります。
+複数のターミナルで異なるプロバイダーを使いたい場合は、`cc-switch start` を使用します。このコマンドが影響するのは、そのコマンドで起動した Claude または Codex のセッションだけです。`provider switch` と `use` は引き続きグローバルのプロバイダーを変更します。macOS/Linux では、TUI の Providers ページでプロバイダーを選択し、`o` を押しても同じ動作になります。
 
 macOS/Linux では、`start codex` に `--shared-sessions` を追加すると、設定された Codex ホームのセッション、アーカイブ済みセッション、SQLite 履歴インデックスを共有できます。各プロバイダーは、そのホームの `.cc-switch-launches/` 配下にある専用の永続ディレクトリを使用します。Codex はこれらのディレクトリを経由するセッションパスを記録するため、ディレクトリは削除せずに残してください。異なるプロバイダーは同時に実行できますが、同じプロバイダーの共有起動は、先に起動したプロセスの実行中には拒否されます。Codex のスレッドごとの書き込みロックも共有されるため、別のプロバイダーから再開する前に、実行中のセッションを閉じてください。ログイン情報の変更はそのプロバイダーに保存されますが、起動時のみの設定は保存済みのプロバイダー設定に含まれません。ネイティブの `--model`、`resume`、`fork` 引数に対応しています。共有モードでは `--config`、`--profile`、`--oss` による上書きは利用できません。
 
@@ -178,9 +188,9 @@ macOS/Linux では、`start codex` に `--shared-sessions` を追加すると、
 
 ## 📥 インストール
 
-### 方法 1：クイックインストール（macOS / Linux）
+### 方法 1：クイックインストール
 
-> Windows ユーザーは、以下の「手動インストール」をご覧ください。
+macOS / Linux：
 
 ```bash
 curl -fsSL https://github.com/SaladDay/cc-switch-cli/releases/latest/download/install.sh | bash
@@ -190,6 +200,23 @@ curl -fsSL https://github.com/SaladDay/cc-switch-cli/releases/latest/download/in
 
 - インストール先にファイルが存在する場合、TTY では確認を求めます。非対話型シェルでは、`CC_SWITCH_FORCE=1` が設定されていない限り上書きしません。
 - Linux の自動モードは静的リンクされた musl ビルドを使用し、glibc にはフォールバックしません。互換性のある glibc ビルドが明示的に必要な場合のみ、`CC_SWITCH_LINUX_LIBC=glibc` を設定してください。
+
+Windows（PowerShell、管理者権限は不要）：
+
+```powershell
+irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+```
+
+`cc-switch.exe` は `%LOCALAPPDATA%\cc-switch` にインストールされ、そのディレクトリがユーザー PATH に追加されます。`CC_SWITCH_INSTALL_DIR` と `CC_SWITCH_FORCE` は上記と同じように使え、`CC_SWITCH_VERSION` で特定のリリースをインストールできます。コマンドの前に PowerShell で設定してください。例えば、確認なしで上書きする場合やバージョンを固定する場合：
+
+```powershell
+$env:CC_SWITCH_FORCE = '1'; irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+$env:CC_SWITCH_VERSION = 'v5.11.4'; irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+```
+
+これらの変数は現在の PowerShell セッションの間ずっと有効です。ウィンドウを閉じるか、`Remove-Item Env:CC_SWITCH_FORCE`（または `Env:CC_SWITCH_VERSION`）を実行するとクリアされます。
+
+以前に `cc-switch.exe` を `C:\Windows\System32` にコピーした場合は、そのコピーを削除してください（管理者ターミナルで実行）。削除しないと、新しくインストールしたものより優先されます。
 
 <details>
 <summary>手動インストール</summary>
@@ -245,10 +272,7 @@ sudo mv cc-switch /usr/local/bin/
 # ZIP ファイルをダウンロード
 # https://github.com/saladday/cc-switch-cli/releases/latest/download/cc-switch-cli-windows-x64.zip
 
-# 展開後、cc-switch.exe を PATH に含まれるディレクトリへ移動（例）：
-move cc-switch.exe C:\Windows\System32\
-
-# または直接実行
+# 展開後、cc-switch.exe をユーザー PATH 上のフォルダー（例：%LOCALAPPDATA%\cc-switch）に置くか、直接実行
 .\cc-switch.exe
 ```
 
@@ -274,7 +298,8 @@ Homebrew でインストールした場合は、更新も Homebrew で行って�
 
 **前提条件：**
 
-- Rust 1.85 以降（[rustup でインストール](https://rustup.rs/)）
+- [rustup](https://rustup.rs/) は [`src-tauri/rust-toolchain.toml`](src-tauri/rust-toolchain.toml) で指定された Rust バージョンを使用します。
+- Windows では MSVC 版の Rust ツールチェーンと Visual Studio C++ Build Tools を使用します。
 
 **ビルド：**
 
@@ -286,14 +311,16 @@ cargo build --release
 # バイナリの場所：./target/release/cc-switch
 ```
 
-**システムにインストール：**
+macOS/Linux では、システムの bin ディレクトリにインストールします。
 
 ```bash
-# macOS/Linux
 sudo cp target/release/cc-switch /usr/local/bin/
+```
 
-# Windows
-copy target\release\cc-switch.exe C:\Windows\System32\
+Windows では、ビルドした実行ファイルを PowerShell から直接起動できます。
+
+```powershell
+.\target\release\cc-switch.exe --version
 ```
 
 ---
@@ -748,7 +775,7 @@ cc-switch --app codex provider list
 
 ### 必要なもの
 
-- **Rust**：1.85 以降（[rustup](https://rustup.rs/)）
+- **Rust**：[このチェックアウトで指定されたバージョン](src-tauri/rust-toolchain.toml)（[rustup](https://rustup.rs/)）
 - **Cargo**：Rust に同梱
 
 ### コマンド
