@@ -51,8 +51,13 @@ installed_version() {
 confirm_overwrite_if_needed() {
   local target_version reply
 
-  if [[ ! -e "${TARGET}" ]]; then
+  if [[ ! -e "${TARGET}" && ! -L "${TARGET}" ]]; then
     return 0
+  fi
+
+  if [[ ! -f "${TARGET}" ]]; then
+    err "Installation target is not a regular file: ${TARGET}"
+    exit 1
   fi
 
   target_version="$(installed_version "${TARGET}")"
