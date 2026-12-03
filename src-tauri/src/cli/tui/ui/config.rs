@@ -1013,17 +1013,20 @@ fn render_openclaw_env_route(
                 .map(|(key, value)| {
                     (
                         truncate_to_display_width(key, max_label_width as u16),
+                        // #482: secret env values must not be shown in full
+                        // when this section is opened.
+                        crate::secrets::is_secret_key_name(key),
                         value,
                     )
                 })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    env_entries.sort_by_key(|(key, _)| key.to_ascii_lowercase());
+    env_entries.sort_by_key(|(key, _, _)| key.to_ascii_lowercase());
     let hidden_entries = total_entries.saturating_sub(env_entries.len());
     let label_width = env_entries
         .iter()
-        .map(|(key, _)| UnicodeWidthStr::width(key.as_str()))
+        .map(|(key, _, _)| UnicodeWidthStr::width(key.as_str()))
         .chain((hidden_entries > 0).then_some(1))
         .max()
         .unwrap_or(0);
@@ -1032,8 +1035,14 @@ fn render_openclaw_env_route(
         .saturating_sub(4);
     let mut env_rows = env_entries
         .into_iter()
-        .map(|(key, value)| {
-            let value = inline_env_value(value, value_width);
+        .map(|(key, is_secret, value)| {
+            // An empty secret stays empty so "not configured" remains
+            // distinguishable from "configured".
+            let value = if is_secret && value.as_str().is_some_and(|text| !text.trim().is_empty()) {
+                crate::secrets::MASKED_SECRET.to_string()
+            } else {
+                inline_env_value(value, value_width)
+            };
             openclaw_env_row(theme, label_width, &key, &value)
         })
         .collect::<Vec<_>>();

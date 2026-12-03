@@ -37,6 +37,7 @@ mod provider_preset_models;
 mod provider_preset_pi;
 mod provider_preset_sponsors;
 mod proxy;
+mod secrets;
 mod services;
 mod session_manager;
 mod settings;

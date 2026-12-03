@@ -215,7 +215,7 @@ fn plaintext_json_preview_bounds_a_million_byte_object_key() {
 }
 
 #[test]
-fn provider_form_shows_api_key_in_table_value() {
+fn provider_form_masks_api_key_in_table_value() {
     let mut form = crate::cli::tui::form::ProviderAddFormState::new(AppType::Claude);
     form.claude_api_key.set("sk-test-1234567890");
 
@@ -223,7 +223,58 @@ fn provider_form_shows_api_key_in_table_value() {
         &form,
         crate::cli::tui::form::ProviderAddField::ClaudeApiKey,
     );
-    assert_eq!(value, "sk-test-1234567890");
+    // #482: the key must not be fully visible as soon as the form is opened.
+    assert_eq!(value, "***");
+
+    let empty_form = crate::cli::tui::form::ProviderAddFormState::new(AppType::Claude);
+    let (_label, value) = super::provider_field_label_and_value(
+        &empty_form,
+        crate::cli::tui::form::ProviderAddField::ClaudeApiKey,
+    );
+    assert_eq!(value, texts::tui_na());
+}
+
+#[test]
+fn provider_form_masks_api_key_for_every_app() {
+    for (app_type, field) in [
+        (AppType::Claude, ProviderAddField::ClaudeApiKey),
+        (AppType::Codex, ProviderAddField::CodexApiKey),
+        (AppType::Gemini, ProviderAddField::GeminiApiKey),
+        (AppType::OpenCode, ProviderAddField::OpenCodeApiKey),
+        (AppType::OpenClaw, ProviderAddField::OpenCodeApiKey),
+        (AppType::Hermes, ProviderAddField::HermesApiKey),
+    ] {
+        let mut form = crate::cli::tui::form::ProviderAddFormState::new(app_type);
+        form.input_mut(field)
+            .expect("API key field should exist")
+            .set("sk-secret-value");
+        let (_label, value) = super::provider_field_label_and_value(&form, field);
+        assert_eq!(value, "***", "{field:?}");
+    }
+}
+
+#[test]
+fn usage_query_form_masks_api_key_and_access_token() {
+    let mut form = crate::cli::tui::form::ProviderAddFormState::new(AppType::Claude);
+    form.usage_query_api_key.set("sk-usage-secret");
+    form.usage_query_access_token.set("token-secret");
+    form.usage_query_base_url.set("https://usage.example.com");
+
+    let (_, api_key) = super::usage_query_field_label_and_value(
+        &form,
+        crate::cli::tui::form::UsageQueryField::ApiKey,
+    );
+    assert_eq!(api_key, "***");
+    let (_, token) = super::usage_query_field_label_and_value(
+        &form,
+        crate::cli::tui::form::UsageQueryField::AccessToken,
+    );
+    assert_eq!(token, "***");
+    let (_, base_url) = super::usage_query_field_label_and_value(
+        &form,
+        crate::cli::tui::form::UsageQueryField::BaseUrl,
+    );
+    assert_eq!(base_url, "https://usage.example.com");
 }
 
 #[test]
@@ -2519,7 +2570,7 @@ fn tui_sessions_session_and_message_filters_are_independent() {
 }
 
 #[test]
-fn openclaw_tui_form_shows_api_key_in_default_view() {
+fn openclaw_tui_form_masks_api_key_in_default_view() {
     let _lock = lock_env();
     let _no_color = EnvGuard::remove("NO_COLOR");
 
@@ -2543,7 +2594,9 @@ fn openclaw_tui_form_shows_api_key_in_default_view() {
 
     let all = all_text(&render(&app, &minimal_data(&app.app_type)));
 
-    assert!(all.contains("sk-openclaw-secret"), "{all}");
+    // #482: the key must be masked in the default (non-editing) view.
+    assert!(!all.contains("sk-openclaw-secret"), "{all}");
+    assert!(all.contains("***"), "{all}");
     assert!(!all.contains("[redacted]"), "{all}");
 }
 
@@ -2755,7 +2808,7 @@ fn provider_json_preview_renders_all_values_in_plaintext() {
 }
 
 #[test]
-fn provider_json_preview_omits_million_byte_scalar_while_field_stays_bounded_plaintext() {
+fn provider_json_preview_omits_million_byte_scalar_while_field_stays_masked() {
     let _lock = lock_env();
     let _lang = use_test_language(Language::English);
     let _no_color = EnvGuard::remove("NO_COLOR");
@@ -2778,7 +2831,9 @@ fn provider_json_preview_omits_million_byte_scalar_while_field_stays_bounded_pla
         all.contains(texts::tui_preview_omitted_too_large()),
         "{all}"
     );
-    assert!(all.contains("SSSSSSSS"), "{all}");
+    // #482: even a huge key is masked in the field row, not shown in full.
+    assert!(!all.contains("SSSSSSSS"), "{all}");
+    assert!(all.contains("***"), "{all}");
     assert!(!all.contains("[redacted]"), "{all}");
     assert!(all.len() < 20_000, "provider frame was not bounded");
 }
@@ -3112,7 +3167,9 @@ fn compact_codex_preview_builds_only_the_selected_bounded_section() {
     assert!(auth.contains("CUSTOM_AUTH"), "{auth}");
     assert!(auth.contains("OPENAI_API_KEY"), "{auth}");
     assert!(auth.contains(hidden_auth_secret), "{auth}");
-    assert!(auth.contains("current-api-key-secret"), "{auth}");
+    // #482: the API key value must be masked in the auth preview.
+    assert!(!auth.contains("current-api-key-secret"), "{auth}");
+    assert!(auth.contains("***"), "{auth}");
     assert!(!auth.contains(hidden_config_secret), "{auth}");
     assert!(!auth.contains("[redacted]"), "{auth}");
     assert!(
@@ -4541,6 +4598,28 @@ fn provider_form_json_preview_highlights_common_config_lines() {
     assert_eq!(common_bg, Some(theme.surface));
     assert_ne!(common_indent_bg, Some(theme.surface));
     assert_ne!(provider_key_bg, Some(theme.surface));
+}
+
+#[test]
+fn provider_form_json_preview_masks_api_key() {
+    let _lock = lock_env();
+    let _no_color = EnvGuard::remove("NO_COLOR");
+
+    let mut app = App::new(Some(AppType::Gemini));
+    app.route = Route::Providers;
+    app.focus = Focus::Content;
+    let mut form = crate::cli::tui::form::ProviderAddFormState::new(AppType::Gemini);
+    form.focus = FormFocus::JsonPreview;
+    form.gemini_api_key.set("sk-provider-secret");
+    app.form = Some(FormState::ProviderAdd(form));
+
+    let all = all_text(&render(&app, &minimal_data(&app.app_type)));
+
+    // #482: the settings preview sits next to the form on open, so the key
+    // value must be masked while the key name stays visible.
+    assert!(!all.contains("sk-provider-secret"), "{all}");
+    assert!(all.contains("GEMINI_API_KEY"), "{all}");
+    assert!(all.contains("***"), "{all}");
 }
 
 #[test]
