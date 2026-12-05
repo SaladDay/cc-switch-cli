@@ -18,6 +18,7 @@ fn sample_s3(enabled: bool) -> S3SyncSettings {
         endpoint: " https://s3.example.com/ ".to_string(),
         remote_root: " cc-switch-sync ".to_string(),
         profile: " default ".to_string(),
+        encryption_key: String::new(),
         status: WebDavSyncStatus::default(),
     }
 }
@@ -31,6 +32,7 @@ fn sample_webdav(enabled: bool) -> WebDavSyncSettings {
         username: "demo".to_string(),
         password: "webdav-secret".to_string(),
         auto_sync: true,
+        encryption_key: String::new(),
         status: WebDavSyncStatus {
             last_remote_etag: Some("webdav-etag".to_string()),
             ..WebDavSyncStatus::default()

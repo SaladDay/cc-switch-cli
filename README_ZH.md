@@ -479,10 +479,13 @@ cc-switch config import <path>       # 从外部文件导入
 cc-switch config webdav show
 cc-switch config webdav set --base-url <url> --username <user> --password <password> --enable
 cc-switch config webdav jianguoyun --username <user> --password <password>
+cc-switch config webdav set --encryption-key <key>  # 使用与 CC Switch 桌面版相同的密钥加密云数据；--clear-encryption-key 关闭加密
 cc-switch config webdav check-connection
 cc-switch config webdav upload
+cc-switch config webdav upload --allow-plaintext-overwrite  # 仅在本机无密钥且确需用明文覆盖远端加密数据时使用
 cc-switch config webdav download
 cc-switch config webdav migrate-v1-to-v2
+# `config s3 set` 与 `config s3 upload` 支持相同的加密参数
 
 cc-switch config reset               # 重置为默认配置
 ```

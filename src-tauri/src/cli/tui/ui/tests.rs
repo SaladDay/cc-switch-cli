@@ -14043,6 +14043,7 @@ fn home_connection_card_carries_the_webdav_status_line() {
         username: "user".to_string(),
         password: "secret".to_string(),
         auto_sync: false,
+        encryption_key: String::new(),
         status: crate::settings::WebDavSyncStatus {
             last_sync_at: Some(1_700_000_000),
             ..crate::settings::WebDavSyncStatus::default()
@@ -14167,6 +14168,7 @@ fn home_keeps_webdav_visible_below_a_long_quota_on_narrow_terminals() {
         username: "user".to_string(),
         password: "secret".to_string(),
         auto_sync: false,
+        encryption_key: String::new(),
         status: crate::settings::WebDavSyncStatus::default(),
     };
     webdav.status.last_error = Some("auth failed".to_string());

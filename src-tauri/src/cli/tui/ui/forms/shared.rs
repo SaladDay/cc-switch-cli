@@ -400,6 +400,22 @@ pub(crate) fn form_can_split(
     area_width >= FORM_SPLIT_MIN_BODY_WIDTH
 }
 
+/// The cloud-data encryption key is never rendered back. Untouched values show
+/// a fixed-length mask so the key length is not leaked either.
+pub(crate) const ENCRYPTION_KEY_MASK: &str = "********";
+
+/// Mask an encryption-key input while it is being edited. Every character is
+/// replaced by a single-byte `*`, so the byte cursor becomes the char index.
+pub(crate) fn masked_encryption_key_input(
+    input: &super::form::TextInput,
+) -> super::form::TextInput {
+    let cursor = super::form::TextInput::clamp_byte_boundary(&input.value, input.cursor);
+    super::form::TextInput {
+        value: "*".repeat(input.value.chars().count()),
+        cursor: input.value[..cursor].chars().count(),
+    }
+}
+
 pub(crate) fn inline_input_window(input: &super::form::TextInput, width: u16) -> (String, u16) {
     visible_text_window(&input.value, input.cursor, width as usize)
 }

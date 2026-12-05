@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **WebDAV / S3 / Encryption**: Support CC Switch desktop v4.0.47 cloud data encryption. Restore encrypted WebDAV and S3 snapshots uploaded by the desktop app, fixing `artifact db.sql size mismatch (expected: 163570, got: 163629)`, and upload snapshots the desktop app can read with the same key. Snapshots use the desktop format (AES-256-GCM, PBKDF2-HMAC-SHA256 key derivation) and manifest key check. Set the key with `config webdav set --encryption-key <KEY>` or `config s3 set --encryption-key <KEY>`, clear it with `--clear-encryption-key`, or use the masked TUI field. The key is never displayed. Uploads and restores with a mismatched key are refused before remote data changes. Replacing encrypted remote data with plaintext requires `upload --allow-plaintext-overwrite`, or confirming the S3 TUI prompt.
+
 ### Fixed
 
 - **Database / Compatibility**: Support upstream database schemas 27 through 30 for local startup and WebDAV/S3 restore, including snapshots from CC Switch desktop v4.0.34 through v4.0.46, fixing `Remote database schema is too new (30); this app supports up to 27`. Schema 28 adds CodeBuddy MCP/Skills enablement flags, schema 29 adds ZCode flags, and schema 30 rebuilds `proxy_config` so Antigravity can have its own row. Preserve these upstream columns and the Antigravity proxy row through migrations, CLI edits and sync round-trips. Addresses [#576](https://github.com/SaladDay/cc-switch-cli/issues/576).

@@ -4443,6 +4443,8 @@ pub enum ConfirmAction {
     CloudSyncReset {
         backend: super::CloudSyncBackend,
     },
+    /// Upload plaintext over an encrypted S3 snapshot (this device has no key).
+    S3PlaintextOverwrite,
     ClaudeModelFillAll {
         source_idx: usize,
     },

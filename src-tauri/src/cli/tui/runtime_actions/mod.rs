@@ -1030,7 +1030,9 @@ pub(crate) fn handle_action(
         Action::ConfigS3FetchRemoteInfo { intent } => {
             config::s3_fetch_remote_info(&mut ctx, intent)
         }
-        Action::ConfigS3Upload => config::s3_upload(&mut ctx),
+        Action::ConfigS3Upload {
+            allow_plaintext_overwrite,
+        } => config::s3_upload(&mut ctx, allow_plaintext_overwrite),
         Action::ConfigS3Download => config::s3_download(&mut ctx),
         Action::ConfigS3SetEnabled { enabled } => config::s3_set_enabled(&mut ctx, enabled),
         Action::ConfigS3Reset => config::s3_reset(&mut ctx),
