@@ -250,13 +250,18 @@ impl App {
                                 Action::ConfigWebDavDownload
                             }
                             (CloudSyncBackend::S3Compatible, CloudSyncTransferIntent::Upload) => {
-                                Action::ConfigS3Upload
+                                Action::ConfigS3Upload {
+                                    allow_plaintext_overwrite: false,
+                                }
                             }
                             (CloudSyncBackend::S3Compatible, CloudSyncTransferIntent::Restore) => {
                                 Action::ConfigS3Download
                             }
                         }
                     }
+                    ConfirmAction::S3PlaintextOverwrite => Action::ConfigS3Upload {
+                        allow_plaintext_overwrite: true,
+                    },
                     ConfirmAction::CloudSyncReset { backend } => match backend {
                         CloudSyncBackend::WebDav => Action::ConfigWebDavReset,
                         CloudSyncBackend::S3Compatible => Action::ConfigS3Reset,

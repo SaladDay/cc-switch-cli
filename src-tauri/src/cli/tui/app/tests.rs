@@ -11894,6 +11894,40 @@ mod tests {
     }
 
     #[test]
+    fn s3_upload_confirmations_only_allow_plaintext_after_the_overwrite_prompt() {
+        let mut app = App::new(Some(AppType::Claude));
+        let data = UiData::default();
+
+        app.overlay = Overlay::Confirm(ConfirmOverlay {
+            title: String::new(),
+            message: String::new(),
+            action: ConfirmAction::CloudSyncTransfer {
+                backend: CloudSyncBackend::S3Compatible,
+                intent: CloudSyncTransferIntent::Upload,
+            },
+        });
+        assert!(matches!(
+            app.on_key(key(KeyCode::Enter), &data),
+            Action::ConfigS3Upload {
+                allow_plaintext_overwrite: false
+            }
+        ));
+
+        app.overlay = Overlay::Confirm(ConfirmOverlay {
+            title: String::new(),
+            message: String::new(),
+            action: ConfirmAction::S3PlaintextOverwrite,
+        });
+        assert!(matches!(
+            app.on_key(key(KeyCode::Enter), &data),
+            Action::ConfigS3Upload {
+                allow_plaintext_overwrite: true
+            }
+        ));
+        assert!(matches!(app.overlay, Overlay::None));
+    }
+
+    #[test]
     fn disabled_webdav_allows_connection_check_but_not_transfer_selection() {
         let mut app = App::new(Some(AppType::Claude));
         app.route = Route::ConfigWebDav;

@@ -228,10 +228,15 @@ pub(super) fn s3_fetch_remote_info(
     )
 }
 
-pub(super) fn s3_upload(ctx: &mut RuntimeActionContext<'_>) -> Result<(), AppError> {
+pub(super) fn s3_upload(
+    ctx: &mut RuntimeActionContext<'_>,
+    allow_plaintext_overwrite: bool,
+) -> Result<(), AppError> {
     queue_s3_request(
         ctx,
-        WebDavReqKind::S3Upload,
+        WebDavReqKind::S3Upload {
+            allow_plaintext_overwrite,
+        },
         texts::tui_s3_loading_title_upload().to_string(),
     )
 }

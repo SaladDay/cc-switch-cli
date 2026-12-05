@@ -25,6 +25,11 @@ mod support;
 use support::{ensure_test_home, lock_test_mutex, reset_test_fs};
 
 const DAV_ROOT: &str = "/dav";
+const CURRENT_MANIFEST: &str = "/dav/sync-root/v2/db-v6/default-profile/manifest.json";
+const CURRENT_DB_SQL: &str = "/dav/sync-root/v2/db-v6/default-profile/db.sql";
+const CURRENT_SKILLS_ZIP: &str = "/dav/sync-root/v2/db-v6/default-profile/skills.zip";
+/// `"CCSWITCH ENC v2"(15) || salt(16) || nonce(12) || ... || tag(16)`
+const ENCRYPTION_OVERHEAD: usize = 59;
 
 async fn set_app_proxy_port(db: &Database, app_type: &str, port: u16) {
     db.set_app_proxy_preferred_port(app_type, port)
@@ -167,6 +172,15 @@ impl TestWebDavServer {
         }
     }
 
+    fn file(&self, path: &str) -> Option<Vec<u8>> {
+        self.state
+            .lock()
+            .expect("lock test WebDAV state for file read")
+            .files
+            .get(path)
+            .cloned()
+    }
+
     fn seed_file(&self, path: &str, bytes: Vec<u8>) {
         self.state
             .lock()
@@ -297,6 +311,7 @@ fn sample_settings(base_url: &str) -> WebDavSyncSettings {
         username: "demo".to_string(),
         password: "secret".to_string(),
         auto_sync: false,
+        encryption_key: String::new(),
         status: WebDavSyncStatus::default(),
     }
 }
@@ -416,8 +431,8 @@ fn upload_succeeds_without_manifest_readback() {
     assert_upload_artifact_puts(&snapshot);
     assert_eq!(
         snapshot.get_paths,
-        Vec::<String>::new(),
-        "upload should not verify manifest bytes via GET"
+        vec![CURRENT_MANIFEST.to_string()],
+        "upload should only read the existing manifest for the encryption guard, not read back"
     );
     assert_eq!(
         snapshot.head_paths,
@@ -451,7 +466,7 @@ fn upload_succeeds_when_manifest_head_returns_server_error() {
     assert_upload_artifact_puts(&snapshot);
     assert_eq!(
         snapshot.get_paths,
-        Vec::<String>::new(),
+        vec![CURRENT_MANIFEST.to_string()],
         "upload success should not be gated by manifest GET readback"
     );
     assert_eq!(
@@ -717,4 +732,161 @@ fn webdav_download_rejects_when_takeover_artifacts_exist_even_if_enabled_flag_is
             .await
             .expect("clear takeover artifacts for cleanup");
     });
+}
+
+fn save_settings_with_key(base_url: &str, key: &str) {
+    let mut settings = sample_settings(base_url);
+    settings.encryption_key = key.to_string();
+    set_webdav_sync_settings(Some(settings)).expect("save test WebDAV settings");
+}
+
+fn remote_manifest(server: &TestWebDavServer) -> serde_json::Value {
+    serde_json::from_slice(
+        &server
+            .file(CURRENT_MANIFEST)
+            .expect("remote manifest exists"),
+    )
+    .expect("parse remote manifest")
+}
+
+#[test]
+fn encrypted_upload_stores_ciphertext_with_plaintext_manifest_metadata() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let _home = ensure_test_home();
+
+    let server = TestWebDavServer::start();
+    save_settings_with_key(&server.base_url, "shared-key");
+    let state = CcAppState::try_new().expect("create app state");
+    seed_claude_remote_provider(&state);
+
+    WebDavSyncService::upload().expect("encrypted upload");
+
+    let manifest = remote_manifest(&server);
+    assert_eq!(manifest["encryption"]["version"], 2);
+    assert_eq!(
+        manifest["encryption"]["salt"].as_str().map(str::len),
+        Some(32)
+    );
+    assert_eq!(
+        manifest["encryption"]["keyCheck"].as_str().map(str::len),
+        Some(64)
+    );
+    assert!(
+        !manifest.to_string().contains("shared-key"),
+        "manifest must never contain the key"
+    );
+
+    for (path, name) in [
+        (CURRENT_DB_SQL, "db.sql"),
+        (CURRENT_SKILLS_ZIP, "skills.zip"),
+    ] {
+        let stored = server.file(path).expect("artifact uploaded");
+        assert!(
+            stored.starts_with(b"CCSWITCH ENC v2"),
+            "{name} must be stored as ciphertext"
+        );
+        let plaintext_size = manifest["artifacts"][name]["size"]
+            .as_u64()
+            .expect("artifact size");
+        // Desktop parity: the manifest describes the plaintext, the remote
+        // object is plaintext + fixed AES-GCM framing.
+        assert_eq!(
+            stored.len() as u64,
+            plaintext_size + ENCRYPTION_OVERHEAD as u64
+        );
+        assert_ne!(
+            manifest["artifacts"][name]["sha256"].as_str(),
+            Some(sha256_hex(&stored).as_str())
+        );
+    }
+}
+
+#[test]
+fn encrypted_snapshot_downloads_with_matching_key_and_rejects_others_before_fetching() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let _home = ensure_test_home();
+
+    let server = TestWebDavServer::start();
+    save_settings_with_key(&server.base_url, "shared-key");
+    let state = CcAppState::try_new().expect("create app state");
+    seed_claude_remote_provider(&state);
+    WebDavSyncService::upload().expect("encrypted upload");
+    drop(state);
+
+    for key in ["", "wrong-key"] {
+        save_settings_with_key(&server.base_url, key);
+        let before = server.snapshot().get_paths.len();
+        let err = WebDavSyncService::download().expect_err("download must fail without the key");
+        let message = err.to_string();
+        assert!(
+            message.contains("encryption key")
+                || message.contains("Encryption Key")
+                || message.contains("加密密钥"),
+            "unexpected error for key {key:?}: {message}"
+        );
+        let fetched = &server.snapshot().get_paths[before..];
+        assert!(
+            fetched.iter().all(|path| path.ends_with("/manifest.json")),
+            "artifacts must not be fetched when the key cannot open them: {fetched:?}"
+        );
+    }
+
+    save_settings_with_key(&server.base_url, "shared-key");
+    let summary = WebDavSyncService::download().expect("download with the shared key");
+    assert_eq!(summary.decision, cc_switch_lib::SyncDecision::Download);
+    let restored = Database::init()
+        .expect("open restored db")
+        .get_provider_by_id("claude-provider", "claude")
+        .expect("query restored provider");
+    assert!(restored.is_some(), "encrypted snapshot should restore");
+}
+
+#[test]
+fn upload_refuses_to_replace_encrypted_remote_without_matching_key() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let _home = ensure_test_home();
+
+    let server = TestWebDavServer::start();
+    save_settings_with_key(&server.base_url, "shared-key");
+    WebDavSyncService::upload().expect("encrypted upload");
+    let original_manifest = server.file(CURRENT_MANIFEST).expect("manifest");
+    let puts_after_first_upload = server.snapshot().put_paths.len();
+
+    // A different key is refused, even with explicit plaintext confirmation.
+    save_settings_with_key(&server.base_url, "other-key");
+    for allow in [false, true] {
+        let err = WebDavSyncService::upload_with_options(allow)
+            .expect_err("mismatched key must never overwrite");
+        assert!(
+            err.to_string().contains("does not match") || err.to_string().contains("不匹配"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // No key: refused unless the plaintext overwrite is explicitly confirmed.
+    save_settings_with_key(&server.base_url, "");
+    let err = WebDavSyncService::upload().expect_err("plaintext downgrade must be refused");
+    assert!(
+        err.to_string().contains("no encryption key") || err.to_string().contains("未配置加密密钥"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        server.snapshot().put_paths.len(),
+        puts_after_first_upload,
+        "refused uploads must not write anything"
+    );
+    assert_eq!(server.file(CURRENT_MANIFEST), Some(original_manifest));
+
+    WebDavSyncService::upload_with_options(true).expect("confirmed plaintext overwrite");
+    let manifest = remote_manifest(&server);
+    assert!(manifest.get("encryption").is_none());
+    let db_sql = server.file(CURRENT_DB_SQL).expect("plaintext db.sql");
+    assert!(!db_sql.starts_with(b"CCSWITCH ENC"));
+    assert_eq!(
+        manifest["artifacts"]["db.sql"]["sha256"].as_str(),
+        Some(sha256_hex(&db_sql).as_str())
+    );
 }

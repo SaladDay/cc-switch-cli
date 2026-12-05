@@ -423,7 +423,9 @@ fn webdav_worker_loop(rx: mpsc::Receiver<WebDavReq>, tx: mpsc::Sender<WebDavMsg>
             WebDavReqKind::S3FetchRemoteInfo { intent } => S3SyncService::fetch_remote_info()
                 .map(|info| WebDavDone::S3RemoteInfoFetched { intent, info })
                 .map_err(|e| WebDavErr::Generic(e.to_string())),
-            WebDavReqKind::S3Upload => S3SyncService::upload()
+            WebDavReqKind::S3Upload {
+                allow_plaintext_overwrite,
+            } => S3SyncService::upload_with_options(allow_plaintext_overwrite)
                 .map(|summary| WebDavDone::S3Uploaded {
                     decision: summary.decision,
                     message: summary.message,

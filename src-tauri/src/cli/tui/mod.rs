@@ -2249,7 +2249,7 @@ fn cache_invalidation_for_action(action: &Action) -> CacheInvalidation {
         | Action::ConfigWebDavJianguoyunQuickSetup { .. }
         | Action::ConfigS3CheckConnection
         | Action::ConfigS3FetchRemoteInfo { .. }
-        | Action::ConfigS3Upload
+        | Action::ConfigS3Upload { .. }
         | Action::OpenClawWorkspaceOpenFile { .. }
         | Action::OpenClawDailyMemoryOpenFile { .. }
         | Action::OpenClawDailyMemorySearch { .. }

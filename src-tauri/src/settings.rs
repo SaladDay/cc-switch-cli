@@ -260,6 +260,10 @@ pub struct WebDavSyncSettings {
     pub password: String,
     #[serde(default)]
     pub auto_sync: bool,
+    /// Cloud data encryption key (blank disables encryption). Stored as
+    /// `encryptionKey`, matching the desktop app's `settings.json`.
+    #[serde(default)]
+    pub encryption_key: String,
     #[serde(default)]
     pub status: WebDavSyncStatus,
 }
@@ -284,6 +288,7 @@ impl Default for WebDavSyncSettings {
             username: String::new(),
             password: String::new(),
             auto_sync: false,
+            encryption_key: String::new(),
             status: WebDavSyncStatus::default(),
         }
     }
@@ -361,6 +366,10 @@ pub struct S3SyncSettings {
     pub remote_root: String,
     #[serde(default = "default_webdav_profile")]
     pub profile: String,
+    /// Cloud data encryption key (blank disables encryption). Stored as
+    /// `encryptionKey`, matching the desktop app's `settings.json`.
+    #[serde(default)]
+    pub encryption_key: String,
     #[serde(default)]
     pub status: WebDavSyncStatus,
 }
@@ -377,6 +386,7 @@ impl Default for S3SyncSettings {
             endpoint: String::new(),
             remote_root: default_webdav_remote_root(),
             profile: default_webdav_profile(),
+            encryption_key: String::new(),
             status: WebDavSyncStatus::default(),
         }
     }
@@ -1645,5 +1655,40 @@ mod tests {
                 .base_url,
             "https://dav.example.com/dav/"
         );
+    }
+
+    #[test]
+    fn sync_encryption_key_uses_desktop_field_name() {
+        // Shape written by the CC Switch desktop app v4.0.47.
+        let desktop: super::AppSettings = serde_json::from_value(serde_json::json!({
+            "webdavSync": {
+                "enabled": true,
+                "baseUrl": "https://dav.example.com/dav",
+                "encryptionKey": "webdav-key"
+            },
+            "s3Sync": {
+                "enabled": true,
+                "bucket": "b",
+                "region": "auto",
+                "accessKeyId": "AKID",
+                "secretAccessKey": "SECRET",
+                "encryptionKey": "s3-key"
+            }
+        }))
+        .expect("parse desktop settings");
+        let webdav = desktop.webdav_sync.as_ref().expect("webdav settings");
+        let s3 = desktop.s3_sync.as_ref().expect("s3 settings");
+        assert_eq!(webdav.encryption_key, "webdav-key");
+        assert_eq!(s3.encryption_key, "s3-key");
+
+        let value = serde_json::to_value(&desktop).expect("serialize settings");
+        assert_eq!(value["webdavSync"]["encryptionKey"], "webdav-key");
+        assert_eq!(value["s3Sync"]["encryptionKey"], "s3-key");
+
+        // Settings written before the key existed still load as "no encryption".
+        let legacy: WebDavSyncSettings =
+            serde_json::from_value(serde_json::json!({ "baseUrl": "https://dav.example.com" }))
+                .expect("parse legacy webdav settings");
+        assert!(legacy.encryption_key.is_empty());
     }
 }

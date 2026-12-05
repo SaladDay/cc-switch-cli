@@ -92,6 +92,13 @@ fn render_s3_fields(
                 form.input(*field).map_or_else(
                     || truncated_value_cell(value, table_area.width, label_col_width, theme),
                     |input| {
+                        let masked;
+                        let input = if *field == form::S3SyncField::EncryptionKey {
+                            masked = masked_encryption_key_input(input);
+                            &masked
+                        } else {
+                            input
+                        };
                         let (visible, x) = inline_input_window(input, value_width);
                         if idx == selected_idx {
                             cursor_x = Some(x);
@@ -154,9 +161,16 @@ pub(crate) fn s3_field_label_and_value(
         form::S3SyncField::Endpoint => texts::tui_s3_endpoint(),
         form::S3SyncField::RemoteRoot => texts::tui_s3_remote_root(),
         form::S3SyncField::Profile => texts::tui_s3_profile(),
+        form::S3SyncField::EncryptionKey => texts::tui_sync_encryption_key(),
     };
     let value = if field == form::S3SyncField::Preset {
         form.preset.label().to_string()
+    } else if field == form::S3SyncField::EncryptionKey {
+        if form.encryption_key.value.trim().is_empty() {
+            String::new()
+        } else {
+            ENCRYPTION_KEY_MASK.to_string()
+        }
     } else {
         form.input(field)
             .map(|input| bounded_trimmed_text_for_display(&input.value))
@@ -185,5 +199,16 @@ mod tests {
         let form = form::S3SyncFormState::from_settings(Some(&settings));
         let (_, value) = s3_field_label_and_value(&form, form::S3SyncField::SecretAccessKey);
         assert_eq!(value, "plain-secret");
+    }
+
+    #[test]
+    fn encryption_key_is_never_displayed() {
+        let settings = crate::settings::S3SyncSettings {
+            encryption_key: "very-secret-sync-key".to_string(),
+            ..crate::settings::S3SyncSettings::default()
+        };
+        let form = form::S3SyncFormState::from_settings(Some(&settings));
+        let (_, value) = s3_field_label_and_value(&form, form::S3SyncField::EncryptionKey);
+        assert_eq!(value, ENCRYPTION_KEY_MASK);
     }
 }

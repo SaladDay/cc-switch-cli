@@ -6315,6 +6315,14 @@ pub mod texts {
         }
     }
 
+    pub fn tui_sync_encryption_key() -> &'static str {
+        if is_chinese() {
+            "云数据加密密钥"
+        } else {
+            "Encryption Key"
+        }
+    }
+
     pub fn tui_webdav_base_url_required() -> &'static str {
         if is_chinese() {
             "WebDAV 地址不能为空"
@@ -6471,6 +6479,50 @@ pub mod texts {
             "确认恢复 S3 快照"
         } else {
             "Confirm S3 restore"
+        }
+    }
+
+    pub fn tui_sync_plaintext_overwrite_title() -> &'static str {
+        if is_chinese() {
+            "用明文覆盖远端加密数据？"
+        } else {
+            "Overwrite Encrypted Remote Data With Plaintext?"
+        }
+    }
+
+    /// Desktop `settings.webdavSync.confirmUpload.plaintextDowngradeWarning`.
+    pub fn tui_sync_plaintext_overwrite_warning() -> &'static str {
+        if is_chinese() {
+            "远端同步数据当前已加密，但本机未配置加密密钥。继续上传将用明文覆盖远端加密数据。"
+        } else {
+            "Remote sync data is currently encrypted, but no encryption key is set on this device. Uploading now will overwrite it with unencrypted plaintext."
+        }
+    }
+
+    /// Desktop `settings.webdavSync.encryptionMissingKey`.
+    pub fn tui_toast_sync_encryption_missing_key() -> &'static str {
+        if is_chinese() {
+            "远端同步数据已加密，请先填写云数据加密密钥。"
+        } else {
+            "Remote sync data is encrypted. Enter your Cloud Data Encryption Key first."
+        }
+    }
+
+    /// Desktop `settings.webdavSync.encryptionKeyMismatch`.
+    pub fn tui_toast_sync_encryption_key_mismatch() -> &'static str {
+        if is_chinese() {
+            "当前设备的云数据加密密钥与远端加密数据不匹配，请填写与其他设备一致的加密密钥。"
+        } else {
+            "This device's Cloud Data Encryption Key does not match the encrypted remote snapshot. Enter the same key used on your other devices."
+        }
+    }
+
+    /// Desktop `settings.webdavSync.encryptionUnsupported`.
+    pub fn tui_toast_sync_encryption_unsupported() -> &'static str {
+        if is_chinese() {
+            "远端同步数据使用了不受支持或无效的加密格式，请升级 CC Switch 后重试。"
+        } else {
+            "Remote sync data uses an unsupported or invalid encryption format. Please upgrade CC Switch and try again."
         }
     }
 

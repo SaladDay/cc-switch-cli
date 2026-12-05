@@ -1603,6 +1603,85 @@ mod tests {
     }
 
     #[test]
+    fn parses_sync_encryption_key_flags_and_plaintext_overwrite_confirmation() {
+        use super::commands::config::ConfigCommand;
+        use super::commands::config_s3::S3Command;
+        use super::commands::config_webdav::WebDavCommand;
+
+        let cli = Cli::parse_from([
+            "cc-switch",
+            "config",
+            "webdav",
+            "set",
+            "--encryption-key",
+            "k",
+        ]);
+        match cli.command {
+            Some(Commands::Config(ConfigCommand::WebDav(WebDavCommand::Set {
+                encryption_key,
+                clear_encryption_key,
+                ..
+            }))) => {
+                assert_eq!(encryption_key.as_deref(), Some("k"));
+                assert!(!clear_encryption_key);
+            }
+            _ => panic!("expected config webdav set command"),
+        }
+
+        let cli = Cli::parse_from(["cc-switch", "config", "s3", "set", "--clear-encryption-key"]);
+        match cli.command {
+            Some(Commands::Config(ConfigCommand::S3(S3Command::Set {
+                encryption_key,
+                clear_encryption_key,
+                ..
+            }))) => {
+                assert!(encryption_key.is_none());
+                assert!(clear_encryption_key);
+            }
+            _ => panic!("expected config s3 set command"),
+        }
+
+        for sync in ["webdav", "s3"] {
+            assert!(
+                Cli::try_parse_from([
+                    "cc-switch",
+                    "config",
+                    sync,
+                    "set",
+                    "--encryption-key",
+                    "k",
+                    "--clear-encryption-key",
+                ])
+                .is_err(),
+                "{sync}: setting and clearing the key must conflict"
+            );
+        }
+
+        let cli = Cli::parse_from(["cc-switch", "config", "webdav", "upload"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Config(ConfigCommand::WebDav(
+                WebDavCommand::Upload {
+                    allow_plaintext_overwrite: false
+                }
+            )))
+        ));
+        let cli = Cli::parse_from([
+            "cc-switch",
+            "config",
+            "s3",
+            "upload",
+            "--allow-plaintext-overwrite",
+        ]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Config(ConfigCommand::S3(S3Command::Upload {
+                allow_plaintext_overwrite: true
+            })))
+        ));
+    }
+
+    #[test]
     fn parses_config_s3_check_connection_subcommand() {
         let cli = Cli::parse_from(["cc-switch", "config", "s3", "check-connection"]);
 
