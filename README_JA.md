@@ -487,10 +487,13 @@ cc-switch config import <path>       # 外部ファイルからインポート
 cc-switch config webdav show
 cc-switch config webdav set --base-url <url> --username <user> --password <password> --enable
 cc-switch config webdav jianguoyun --username <user> --password <password>
+cc-switch config webdav set --encryption-key <key>  # CC Switch デスクトップ版と同じ鍵でクラウドデータを暗号化。--clear-encryption-key で無効化
 cc-switch config webdav check-connection
 cc-switch config webdav upload
+cc-switch config webdav upload --allow-plaintext-overwrite  # 鍵のない端末から暗号化済みリモートデータを平文で上書きする場合のみ
 cc-switch config webdav download
 cc-switch config webdav migrate-v1-to-v2
+# `config s3 set` と `config s3 upload` も同じ暗号化オプションに対応
 
 cc-switch config reset               # 設定を初期状態にリセット
 ```

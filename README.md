@@ -478,10 +478,13 @@ cc-switch config import <path>       # Import from external file
 cc-switch config webdav show
 cc-switch config webdav set --base-url <url> --username <user> --password <password> --enable
 cc-switch config webdav jianguoyun --username <user> --password <password>
+cc-switch config webdav set --encryption-key <key>  # Encrypt cloud data with the same key as CC Switch desktop; --clear-encryption-key disables it
 cc-switch config webdav check-connection
 cc-switch config webdav upload
+cc-switch config webdav upload --allow-plaintext-overwrite  # Only to replace encrypted remote data from a device without the key
 cc-switch config webdav download
 cc-switch config webdav migrate-v1-to-v2
+# `config s3 set` and `config s3 upload` accept the same encryption flags
 
 cc-switch config reset               # Reset to default configuration
 ```
