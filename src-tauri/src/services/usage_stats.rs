@@ -144,6 +144,7 @@ pub struct RequestLogDetail {
     /// Internal storage semantics; omitted from serialized CLI/TUI payloads.
     #[serde(skip)]
     pub input_token_semantics: i64,
+    pub fresh_input_tokens: u32,
     pub input_cost_usd: String,
     pub output_cost_usd: String,
     pub cache_read_cost_usd: String,
@@ -160,15 +161,15 @@ pub struct RequestLogDetail {
     pub data_source: Option<String>,
 }
 
-/// 把 26 列的查询结果映射为 `RequestLogDetail`。
+/// 把 27 列的查询结果映射为 `RequestLogDetail`。
 ///
-/// 调用方的 SELECT **必须**按以下顺序返回 26 列：
+/// 调用方的 SELECT **必须**按以下顺序返回 27 列：
 /// `request_id, provider_id, provider_name, app_type, model, request_model,
 ///  pricing_model, cost_multiplier, input_tokens, output_tokens, cache_read_tokens,
 ///  cache_creation_tokens, input_cost_usd, output_cost_usd, cache_read_cost_usd,
 ///  cache_creation_cost_usd, total_cost_usd, is_streaming, latency_ms,
 ///  first_token_ms, duration_ms, status_code, error_message, created_at,
-///  data_source, input_token_semantics`
+///  data_source, input_token_semantics, fresh_input_sql(..)`
 ///
 /// 不需要 provider_name 时（如 backfill）SELECT `NULL AS provider_name` 占位即可。
 fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLogDetail> {
@@ -201,6 +202,7 @@ fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reques
         created_at: row.get(23)?,
         data_source: row.get(24)?,
         input_token_semantics: row.get::<_, i64>(25)?,
+        fresh_input_tokens: row.get::<_, i64>(26)? as u32,
     })
 }
 
@@ -231,9 +233,67 @@ fn data_source_expr(log_alias: &str) -> String {
     format!("COALESCE({log_alias}.data_source, 'proxy')")
 }
 
+fn strip_model_prefix_sql(expr: &str) -> String {
+    format!("REPLACE(TRIM({expr}), RTRIM(TRIM({expr}), REPLACE(TRIM({expr}), '/', '')), '')")
+}
+
+/// 跨来源去重的模型匹配条件。
+///
+/// 常规路径按上游回显模型匹配（支持剥离 `provider/` 等命名空间前缀，如 `antigravity/`）。
+/// Claude / Codex 会话允许再匹配代理记录的请求模型：代理 `model` 可能已被改写，
+/// 而会话日志保留了客户端或归一化后的请求模型。空白或 `unknown` 请求模型不放宽匹配。
+fn session_proxy_model_match_sql(
+    proxy_model: &str,
+    proxy_request_model: &str,
+    proxy_request_id: &str,
+    session_model: &str,
+    session_app_type: &str,
+    session_data_source: Option<&str>,
+) -> String {
+    let p_model = strip_model_prefix_sql(proxy_model);
+    let s_model = strip_model_prefix_sql(session_model);
+    let p_req_model = strip_model_prefix_sql(proxy_request_model);
+    let fallback_source = match session_data_source {
+        Some(ds) => format!(
+            "(({session_app_type} = 'claude' AND {ds} = 'session_log' AND {proxy_request_id} NOT LIKE 'session:%') \
+             OR ({session_app_type} = 'codex' AND {ds} = 'codex_session'))"
+        ),
+        None => format!(
+            "(({session_app_type} = 'claude' AND {proxy_request_id} NOT LIKE 'session:%') \
+             OR {session_app_type} = 'codex')"
+        ),
+    };
+    format!(
+        "(
+            (
+                NULLIF({p_model}, '') IS NOT NULL
+                AND NULLIF({s_model}, '') IS NOT NULL
+                AND LOWER({p_model}) = LOWER({s_model})
+            )
+            OR LOWER(TRIM({proxy_model})) = 'unknown'
+            OR LOWER(TRIM({session_model})) = 'unknown'
+            OR (
+                {fallback_source}
+                AND NULLIF({p_req_model}, '') IS NOT NULL
+                AND LOWER({p_req_model}) <> 'unknown'
+                AND NULLIF({s_model}, '') IS NOT NULL
+                AND LOWER({p_req_model}) = LOWER({s_model})
+            )
+        )"
+    )
+}
+
 pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
     let data_source = data_source_expr(log_alias);
     let proxy_data_source = data_source_expr("proxy_dedup");
+    let model_match = session_proxy_model_match_sql(
+        "proxy_dedup.model",
+        "proxy_dedup.request_model",
+        "proxy_dedup.request_id",
+        &format!("{log_alias}.model"),
+        &format!("{log_alias}.app_type"),
+        Some(&data_source),
+    );
     format!(
         "NOT (
             {data_source} IN ('session_log', 'codex_session', 'gemini_session', 'opencode_session')
@@ -257,20 +317,7 @@ pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
                   AND proxy_dedup.created_at BETWEEN
                       {log_alias}.created_at - {SESSION_PROXY_DEDUP_WINDOW_SECONDS}
                       AND {log_alias}.created_at + {SESSION_PROXY_DEDUP_WINDOW_SECONDS}
-                  AND (
-                      LOWER(proxy_dedup.model) = LOWER({log_alias}.model)
-                      OR LOWER(proxy_dedup.model) = 'unknown'
-                      OR LOWER({log_alias}.model) = 'unknown'
-                      OR (
-                          {log_alias}.app_type = 'claude'
-                          AND {data_source} = 'session_log'
-                          AND proxy_dedup.request_id NOT LIKE 'session:%'
-                          AND NULLIF(TRIM(proxy_dedup.request_model), '') IS NOT NULL
-                          AND LOWER(TRIM(proxy_dedup.request_model)) <> 'unknown'
-                          AND NULLIF(TRIM({log_alias}.model), '') IS NOT NULL
-                          AND LOWER(TRIM(proxy_dedup.request_model)) = LOWER(TRIM({log_alias}.model))
-                      )
-                  )
+                  AND {model_match}
             )
         )"
     )
@@ -323,6 +370,14 @@ pub(crate) fn has_matching_proxy_usage_log(
         matches!(key.app_type, "codex" | "gemini" | "opencode") && key.cache_creation_tokens == 0;
 
     let l_data_source = data_source_expr("l");
+    let model_match = session_proxy_model_match_sql(
+        "l.model",
+        "l.request_model",
+        "l.request_id",
+        "?2",
+        "?1",
+        None,
+    );
     let sql = format!(
         "SELECT EXISTS (
             SELECT 1
@@ -336,19 +391,7 @@ pub(crate) fn has_matching_proxy_usage_log(
               AND l.cache_read_tokens = ?5
               AND (l.cache_creation_tokens = ?6 OR ?9 = 1)
               AND l.created_at BETWEEN ?7 - ?8 AND ?7 + ?8
-              AND (
-                  LOWER(l.model) = LOWER(?2)
-                  OR LOWER(l.model) = 'unknown'
-                  OR LOWER(?2) = 'unknown'
-                  OR (
-                      ?1 = 'claude'
-                      AND l.request_id NOT LIKE 'session:%'
-                      AND NULLIF(TRIM(l.request_model), '') IS NOT NULL
-                      AND LOWER(TRIM(l.request_model)) <> 'unknown'
-                      AND NULLIF(TRIM(?2), '') IS NOT NULL
-                      AND LOWER(TRIM(l.request_model)) = LOWER(TRIM(?2))
-                  )
-              )
+              AND {model_match}
         )"
     );
 
@@ -801,16 +844,17 @@ impl Database {
             }
 
             let app_type_filter = if app_type.is_some() {
-                "AND l.app_type = ?4"
+                "AND l.app_type = ?5"
             } else {
                 ""
             };
 
             let effective_filter = effective_usage_log_filter("l");
             let fresh_input = fresh_input_sql("l");
+            // Fold an inclusive end on an hour boundary into the last bucket before summing.
             let sql = format!(
                 "SELECT
-                    CAST((l.created_at - ?1) / ?3 AS INTEGER) as bucket_idx,
+                    MIN(CAST((l.created_at - ?1) / ?3 AS INTEGER), ?4) as bucket_idx,
                     COUNT(*) as request_count,
                     COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0) as total_cost,
                     COALESCE(SUM({fresh_input} + l.output_tokens), 0) as total_tokens,
@@ -845,18 +889,18 @@ impl Database {
             let mut map: HashMap<i64, DailyStats> = HashMap::new();
 
             let rows = if let Some(at) = app_type {
-                stmt.query_map(params![start_ts, end_ts, bucket_seconds, at], row_mapper)?
+                stmt.query_map(
+                    params![start_ts, end_ts, bucket_seconds, bucket_count - 1, at],
+                    row_mapper,
+                )?
             } else {
-                stmt.query_map(params![start_ts, end_ts, bucket_seconds], row_mapper)?
+                stmt.query_map(
+                    params![start_ts, end_ts, bucket_seconds, bucket_count - 1],
+                    row_mapper,
+                )?
             };
             for row in rows {
-                let (mut bucket_idx, stat) = row?;
-                if bucket_idx < 0 {
-                    continue;
-                }
-                if bucket_idx >= bucket_count {
-                    bucket_idx = bucket_count - 1;
-                }
+                let (bucket_idx, stat) = row?;
                 map.insert(bucket_idx, stat);
             }
 
@@ -1349,6 +1393,7 @@ impl Database {
         params.push(Box::new(offset as i64));
 
         let logs_pname = provider_name_coalesce("l", "p");
+        let logs_fresh_input = fresh_input_sql("l");
         let sql = format!(
             "SELECT l.request_id, l.provider_id, {logs_pname} as provider_name, l.app_type, l.model,
                     l.request_model, l.pricing_model, l.cost_multiplier,
@@ -1356,7 +1401,7 @@ impl Database {
                     l.input_cost_usd, l.output_cost_usd, l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
                     l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
                     l.status_code, l.error_message, l.created_at, l.data_source,
-                    l.input_token_semantics
+                    l.input_token_semantics, {logs_fresh_input} AS fresh_input_tokens
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              {where_clause}
@@ -1393,14 +1438,15 @@ impl Database {
         let conn = lock_conn!(self.conn);
 
         let detail_pname = provider_name_coalesce("l", "p");
+        let detail_fresh_input = fresh_input_sql("l");
         let detail_sql = format!(
             "SELECT l.request_id, l.provider_id, {detail_pname} as provider_name, l.app_type, l.model,
                     l.request_model, l.pricing_model, l.cost_multiplier,
-                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-                    input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
-                    is_streaming, latency_ms, first_token_ms, duration_ms,
-                    status_code, error_message, created_at, l.data_source,
-                    l.input_token_semantics
+                    l.input_tokens, l.output_tokens, l.cache_read_tokens, l.cache_creation_tokens,
+                    l.input_cost_usd, l.output_cost_usd, l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
+                    l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
+                    l.status_code, l.error_message, l.created_at, l.data_source,
+                    l.input_token_semantics, {detail_fresh_input} AS fresh_input_tokens
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              WHERE l.request_id = ?"
@@ -1549,30 +1595,32 @@ impl Database {
         conn: &Connection,
         only_model_id: Option<&str>,
     ) -> Result<u64, AppError> {
-        const BASE_SQL: &str =
+        let fresh_input = fresh_input_sql("");
+        let base_sql = format!(
             "SELECT request_id, provider_id, NULL AS provider_name, app_type, model, request_model,
                         pricing_model, cost_multiplier,
                         input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                         input_cost_usd, output_cost_usd, cache_read_cost_usd,
                         cache_creation_cost_usd, total_cost_usd, is_streaming, latency_ms,
                         first_token_ms, duration_ms, status_code, error_message, created_at,
-                        data_source, input_token_semantics
+                        data_source, input_token_semantics, {fresh_input} AS fresh_input_tokens
              FROM proxy_request_logs
              WHERE CAST(total_cost_usd AS REAL) <= 0
                AND (input_tokens > 0 OR output_tokens > 0
                     OR cache_read_tokens > 0 OR cache_creation_tokens > 0)
-               AND (pricing_model IS NULL OR TRIM(pricing_model) = '')";
+               AND (pricing_model IS NULL OR TRIM(pricing_model) = '')"
+        );
 
         let mut logs = {
             match only_model_id {
                 Some(model) => {
-                    let sql = format!("{BASE_SQL} AND (model = ?1 OR request_model = ?1)");
+                    let sql = format!("{base_sql} AND (model = ?1 OR request_model = ?1)");
                     let mut stmt = conn.prepare(&sql)?;
                     let rows = stmt.query_map([model], row_to_request_log_detail)?;
                     rows.collect::<Result<Vec<_>, _>>()?
                 }
                 None => {
-                    let mut stmt = conn.prepare(BASE_SQL)?;
+                    let mut stmt = conn.prepare(&base_sql)?;
                     let rows = stmt.query_map([], row_to_request_log_detail)?;
                     rows.collect::<Result<Vec<_>, _>>()?
                 }
@@ -3930,6 +3978,260 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(distinct_visible, 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn hourly_trends_keep_last_hour_usage_when_a_request_lands_at_the_inclusive_end(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let start = local_ts(2026, 6, 15, 10, 0, 0);
+        let end = start + 7200;
+        {
+            let conn = lock_conn!(db.conn);
+            for (offset, tokens, cost) in [
+                (0, 10, "0.10"),
+                (3600, 20, "0.20"),
+                (7199, 30, "0.30"),
+                (7200, 40, "0.40"),
+                (7201, 80, "0.80"),
+            ] {
+                insert_usage_log(
+                    &conn,
+                    &format!("boundary-{offset}"),
+                    "claude",
+                    "p1",
+                    "example",
+                    "proxy",
+                    start + offset,
+                    tokens,
+                    tokens,
+                    0,
+                    0,
+                    200,
+                    cost,
+                )?;
+            }
+        }
+        let summary = db.get_usage_summary(Some(start), Some(end), Some("claude"))?;
+        let trend = db.get_daily_trends(Some(start), Some(end), Some("claude"))?;
+        assert_eq!(summary.total_requests, 4);
+        assert_eq!(
+            trend
+                .iter()
+                .map(|point| point.request_count)
+                .collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(trend[1].total_input_tokens, 90);
+        assert_eq!(trend[1].total_output_tokens, 90);
+        assert_eq!(trend[1].total_cost, "0.900000");
+        assert_eq!(summary.total_cost, "1.000000");
+        Ok(())
+    }
+
+    #[test]
+    fn test_matching_proxy_log_matches_codex_prefix_model() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        insert_usage_log(
+            &conn,
+            "codex-proxy-prefix",
+            "codex",
+            "provider-cpa",
+            "antigravity/gemini-3.8-flash-high",
+            "proxy",
+            1_000,
+            2_341,
+            228,
+            116_000,
+            0,
+            200,
+            "0.08",
+        )?;
+        conn.execute(
+            "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+            params!["antigravity/gemini-3.8-flash-high", "codex-proxy-prefix"],
+        )?;
+
+        let key = DedupKey {
+            app_type: "codex",
+            model: "gemini-3.8-flash-high",
+            input_tokens: 2_341,
+            output_tokens: 228,
+            cache_read_tokens: 116_000,
+            cache_creation_tokens: 0,
+            created_at: 1_001,
+        };
+
+        assert!(has_matching_proxy_usage_log(&conn, &key)?);
+        assert!(should_skip_session_insert(
+            &conn,
+            "codex-session-prefix",
+            &key
+        )?);
+
+        conn.execute(
+            "UPDATE proxy_request_logs SET model = ?1, request_model = ?2 WHERE request_id = ?3",
+            params![
+                "upstream-routed-model",
+                "antigravity/gemini-3.8-flash-high",
+                "codex-proxy-prefix"
+            ],
+        )?;
+        assert!(has_matching_proxy_usage_log(&conn, &key)?);
+
+        conn.execute(
+            "UPDATE proxy_request_logs SET model = ?1, request_model = ?2 WHERE request_id = ?3",
+            params![
+                "upstream-routed-model",
+                "cpa/antigravity/gemini-3.8-flash-high",
+                "codex-proxy-prefix"
+            ],
+        )?;
+        assert!(has_matching_proxy_usage_log(&conn, &key)?);
+
+        conn.execute(
+            "UPDATE proxy_request_logs SET model = ?1, request_model = ?2 WHERE request_id = ?3",
+            params!["upstream-routed-model", "cpa/unknown", "codex-proxy-prefix"],
+        )?;
+        assert!(!has_matching_proxy_usage_log(&conn, &key)?);
+
+        conn.execute(
+            "UPDATE proxy_request_logs SET model = ?1, request_model = ?1 WHERE request_id = ?2",
+            params![
+                "cpa/antigravity/gemini-3.8-flash-high",
+                "codex-proxy-prefix"
+            ],
+        )?;
+        assert!(has_matching_proxy_usage_log(&conn, &key)?);
+        assert!(should_skip_session_insert(
+            &conn,
+            "codex-session-prefix",
+            &key
+        )?);
+
+        let mut different_model = key;
+        different_model.model = "gemini-2.5-pro";
+        assert!(!has_matching_proxy_usage_log(&conn, &different_model)?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_effective_filter_dedups_codex_prefix_model() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        insert_usage_log(
+            &conn,
+            "codex-proxy-prefix",
+            "codex",
+            "provider-cpa",
+            "antigravity/gemini-3.8-flash-high",
+            "proxy",
+            1_000,
+            2_341,
+            228,
+            116_000,
+            0,
+            200,
+            "0.08",
+        )?;
+        conn.execute(
+            "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+            params!["antigravity/gemini-3.8-flash-high", "codex-proxy-prefix"],
+        )?;
+        insert_usage_log(
+            &conn,
+            "codex-session-prefix",
+            "codex",
+            "_codex_session",
+            "gemini-3.8-flash-high",
+            "codex_session",
+            1_001,
+            2_341,
+            228,
+            116_000,
+            0,
+            200,
+            "0.08",
+        )?;
+
+        let filter = effective_usage_log_filter("l");
+        let sql = format!(
+            "SELECT request_id FROM proxy_request_logs l WHERE {filter} ORDER BY request_id"
+        );
+        let request_ids = conn
+            .prepare(&sql)?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(request_ids, vec!["codex-proxy-prefix".to_string()]);
+
+        conn.execute(
+            "UPDATE proxy_request_logs SET model = ?1, request_model = ?1 WHERE request_id = ?2",
+            params![
+                "cpa/antigravity/gemini-3.8-flash-high",
+                "codex-proxy-prefix"
+            ],
+        )?;
+        let request_ids = conn
+            .prepare(&sql)?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(request_ids, vec!["codex-proxy-prefix".to_string()]);
+
+        conn.execute(
+            "UPDATE proxy_request_logs SET model = ?1, request_model = ?2 WHERE request_id = ?3",
+            params![
+                "upstream-routed-model",
+                "cpa/antigravity/gemini-3.8-flash-high",
+                "codex-proxy-prefix"
+            ],
+        )?;
+        let request_ids = conn
+            .prepare(&sql)?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(request_ids, vec!["codex-proxy-prefix".to_string()]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_codex_request_log_fresh_input_subtracts_cache_writes() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            insert_usage_log(
+                &conn,
+                "codex-cache-write-log",
+                "codex",
+                "p1",
+                "gpt-5.4",
+                "proxy",
+                1_000,
+                1_000,
+                120,
+                600,
+                150,
+                200,
+                "0.05",
+            )?;
+            conn.execute(
+                "UPDATE proxy_request_logs SET input_token_semantics = ?1 WHERE request_id = ?2",
+                params![INPUT_TOKEN_SEMANTICS_TOTAL, "codex-cache-write-log"],
+            )?;
+        }
+
+        let detail = db
+            .get_request_detail("codex-cache-write-log")?
+            .expect("detail row");
+        assert_eq!(detail.fresh_input_tokens, 250);
+
+        let page = db.get_request_logs(&LogFilters::default(), 0, 10)?;
+        assert_eq!(page.data.len(), 1);
+        assert_eq!(page.data[0].fresh_input_tokens, 250);
 
         Ok(())
     }
