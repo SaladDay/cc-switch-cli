@@ -364,7 +364,13 @@ fn is_under_any_prefix(path: &Path, prefixes: &[PathBuf]) -> bool {
 }
 
 fn test_sandbox_allowed_roots() -> Vec<PathBuf> {
-    let mut roots = vec![env::temp_dir()];
+    let mut roots = vec![
+        env::temp_dir(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/var/folders"),
+        PathBuf::from("/private/var/folders"),
+    ];
     if let Ok(canon_tmp) = fs::canonicalize(env::temp_dir()) {
         roots.push(canon_tmp);
     }

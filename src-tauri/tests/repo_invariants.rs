@@ -1,3 +1,5 @@
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,10 +10,44 @@ use cc_switch_lib::live::project::claude::{
 };
 use cc_switch_lib::live::project::codex::{CodexProjection, Route, RowInput};
 use cc_switch_lib::live::project::gemini::GeminiProjection;
+use cc_switch_lib::{AppState, Database};
 use serde_json::json;
 
 fn crate_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn repo_root() -> PathBuf {
+    crate_root()
+        .parent()
+        .expect("src-tauri parent is repo root")
+        .to_path_buf()
+}
+
+#[test]
+fn claude_md_is_canonical_agents_pointer() {
+    let root = repo_root();
+    let claude = fs::read_to_string(root.join("CLAUDE.md")).expect("read CLAUDE.md");
+    assert_eq!(
+        claude, "@AGENTS.md\n",
+        "CLAUDE.md must remain a canonical pointer to AGENTS.md"
+    );
+
+    let agents_bytes = fs::metadata(root.join("AGENTS.md"))
+        .expect("stat AGENTS.md")
+        .len();
+    assert!(
+        agents_bytes <= 1024,
+        "AGENTS.md grew to {agents_bytes} bytes; keep root prose <= 1024 bytes and enforce rules in code/tests"
+    );
+
+    assert!(
+        !root.join("docs/maintenance").exists(),
+        "docs/maintenance/ was pruned in favor of executable invariants"
+    );
+    assert!(!root.join("docs/tui-blocking-performance-risks.md").exists());
+    assert!(!root.join("docs/tui-usability-roadmap.md").exists());
+    assert!(!crate_root().join("src/presets/README.md").exists());
 }
 
 #[test]
@@ -42,7 +78,9 @@ fn integration_tests_isolate_home_before_touching_state() {
         let source = fs::read_to_string(&path).expect("read integration test source");
         if state_apis.iter().any(|api| source.contains(api)) {
             assert!(
-                isolation_markers.iter().any(|marker| source.contains(marker)),
+                isolation_markers
+                    .iter()
+                    .any(|marker| source.contains(marker)),
                 "integration test {name} touches persistent state APIs without isolating HOME/config dirs"
             );
         }
@@ -50,7 +88,7 @@ fn integration_tests_isolate_home_before_touching_state() {
 }
 
 #[test]
-fn tui_overlays_use_overlay_frame_helper() {
+fn tui_overlays_use_overlay_frame_and_theme_colors() {
     let overlay_dir = crate_root().join("src/cli/tui/ui/overlay");
     let entries = fs::read_dir(&overlay_dir).expect("read overlay directory");
 
@@ -63,16 +101,48 @@ fn tui_overlays_use_overlay_frame_helper() {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        if name == "frame.rs" {
-            continue;
-        }
         let source = fs::read_to_string(&path).expect("read overlay source");
         let prod_section = source.split("#[cfg(test)]").next().unwrap_or(&source);
+
+        if name != "frame.rs" {
+            assert!(
+                !prod_section.contains("render_widget(Clear"),
+                "overlay module {name} must use frame.rs helpers instead of hand-rolling Clear chrome"
+            );
+        }
         assert!(
-            !prod_section.contains("render_widget(Clear"),
-            "overlay module {name} must use frame.rs helpers instead of hand-rolling Clear chrome"
+            !prod_section.contains("Color::"),
+            "overlay module {name} must use theme::Theme fields rather than hardcoded Color:: literals"
         );
     }
+}
+
+#[test]
+fn readonly_snapshot_fails_on_missing_db_and_leaves_existing_db_unmodified() {
+    let _guard = support::lock_test_mutex();
+    support::reset_test_fs();
+    let home = support::ensure_test_home();
+    let cc_dir = home.join(".cc-switch");
+    let db_path = cc_dir.join("cc-switch.db");
+
+    assert!(
+        AppState::try_open_snapshot().is_err(),
+        "read-only snapshot must fail rather than create a missing database"
+    );
+    assert!(
+        !db_path.exists(),
+        "read-only snapshot must not create cc-switch.db on miss"
+    );
+
+    drop(Database::init().expect("initialize sandbox database"));
+    let db_before = fs::read(&db_path).expect("read db before snapshot");
+    let snapshot = AppState::try_open_snapshot().expect("open read-only snapshot");
+    drop(snapshot);
+    let db_after = fs::read(&db_path).expect("read db after snapshot");
+    assert_eq!(
+        db_before, db_after,
+        "AppState::try_open_snapshot must not mutate database bytes"
+    );
 }
 
 #[test]
