@@ -323,11 +323,128 @@ pub fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), AppError> {
     atomic_write_with_privacy(path, data, true)
 }
 
+fn lexical_or_canonical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+fn is_under_any_prefix(path: &Path, prefixes: &[PathBuf]) -> bool {
+    let normalized = lexical_or_canonical(path);
+    let canonical = fs::canonicalize(path).ok();
+    prefixes.iter().any(|prefix| {
+        let norm_prefix = lexical_or_canonical(prefix);
+        if path.starts_with(prefix)
+            || normalized.starts_with(&norm_prefix)
+            || canonical
+                .as_ref()
+                .is_some_and(|c| c.starts_with(prefix) || c.starts_with(&norm_prefix))
+        {
+            return true;
+        }
+        if let Ok(canon_prefix) = fs::canonicalize(prefix) {
+            return path.starts_with(&canon_prefix)
+                || normalized.starts_with(&canon_prefix)
+                || canonical
+                    .as_ref()
+                    .is_some_and(|c| c.starts_with(&canon_prefix));
+        }
+        false
+    })
+}
+
+fn test_sandbox_allowed_roots() -> Vec<PathBuf> {
+    let mut roots = vec![
+        env::temp_dir(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/var/folders"),
+        PathBuf::from("/private/var/folders"),
+    ];
+    if let Ok(canon_tmp) = fs::canonicalize(env::temp_dir()) {
+        roots.push(canon_tmp);
+    }
+    if let Some(test_home) = env::var_os("CC_SWITCH_TEST_HOME") {
+        let p = PathBuf::from(test_home);
+        if !p.as_os_str().is_empty() {
+            roots.push(p);
+        }
+    }
+    #[cfg(test)]
+    if let Some(override_home) = crate::test_support::test_home_override() {
+        roots.push(override_home);
+    }
+    roots
+}
+
+fn host_protected_config_paths(allowed_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut host_homes = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        if !is_under_any_prefix(&home, allowed_roots) {
+            host_homes.push(home);
+        }
+    }
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        if !home.as_os_str().is_empty()
+            && !is_under_any_prefix(&home, allowed_roots)
+            && !host_homes.contains(&home)
+        {
+            host_homes.push(home);
+        }
+    }
+    let mut protected = Vec::new();
+    for home in host_homes {
+        for sub in [
+            ".cc-switch",
+            ".claude",
+            ".claude.json",
+            ".codex",
+            ".gemini",
+            ".openclaw",
+            ".hermes",
+            ".pi",
+        ] {
+            protected.push(home.join(sub));
+        }
+        protected.push(home.join(".config").join("opencode"));
+    }
+    protected
+}
+
+/// Guard against tests or sandboxed runs mutating real host config directories.
+pub(crate) fn assert_safe_test_write_path(path: &Path) {
+    let enforce = cfg!(test) || env::var_os("CC_SWITCH_ENFORCE_TEST_SANDBOX").is_some();
+    if !enforce {
+        return;
+    }
+    let allowed_roots = test_sandbox_allowed_roots();
+    if is_under_any_prefix(path, &allowed_roots) {
+        return;
+    }
+    let protected = host_protected_config_paths(&allowed_roots);
+    assert!(
+        !is_under_any_prefix(path, &protected),
+        "Refusing to mutate host config path outside test sandbox: {}",
+        path.display()
+    );
+}
+
 fn atomic_write_with_privacy(
     path: &Path,
     data: &[u8],
     force_private: bool,
 ) -> Result<(), AppError> {
+    assert_safe_test_write_path(path);
     let managed_write_path = resolve_managed_storage_path(path)?;
     let should_restrict_file = force_private || should_restrict_sensitive_config_file(path)?;
     let write_path = managed_write_path.unwrap_or_else(|| path.to_path_buf());
@@ -535,6 +652,7 @@ pub(crate) fn resolve_config_dir(path: &Path) -> Result<PathBuf, AppError> {
 }
 
 pub(crate) fn create_managed_config_parent_dirs(path: &Path) -> Result<(), AppError> {
+    assert_safe_test_write_path(path);
     if let Some(resolved) = resolve_managed_storage_path(path)? {
         if let Some(parent) = resolved.parent() {
             #[cfg(unix)]
@@ -558,6 +676,7 @@ pub(crate) fn create_managed_config_parent_dirs(path: &Path) -> Result<(), AppEr
 }
 
 pub(crate) fn create_managed_config_dir_all(path: &Path) -> Result<(), AppError> {
+    assert_safe_test_write_path(path);
     if let Some(resolved) = resolve_managed_storage_path(path)? {
         #[cfg(unix)]
         {
@@ -1279,6 +1398,26 @@ mod tests {
             "write must not follow the symlinked parent from the raw path"
         );
     }
+
+    #[test]
+    fn assert_safe_test_write_path_allows_temp_dir_and_rejects_host_config_dir() {
+        let _guard = lock_test_home_and_settings();
+        let temp_target = env::temp_dir().join("ccs-guard-unit-ok/.cc-switch/settings.json");
+        assert_safe_test_write_path(&temp_target);
+
+        let fake_host = PathBuf::from("/nonexistent-host-home-guard-check");
+        let _home = ConfigDirEnvGuard::new("HOME", Some(fake_host.to_str().unwrap()));
+        let _test_home = ConfigDirEnvGuard::new("CC_SWITCH_TEST_HOME", None);
+        set_test_home_override(None);
+
+        let result = std::panic::catch_unwind(|| {
+            assert_safe_test_write_path(&fake_host.join(".cc-switch/settings.json"));
+        });
+        assert!(
+            result.is_err(),
+            "host config dir outside temp_dir must be rejected"
+        );
+    }
 }
 
 /// 复制文件
@@ -1345,6 +1484,7 @@ pub(crate) fn stage_write(
     unix_mode: Option<u32>,
     durable: bool,
 ) -> Result<StagedWrite, AppError> {
+    assert_safe_test_write_path(path);
     #[cfg(not(unix))]
     let _ = unix_mode;
 
