@@ -343,21 +343,16 @@ pub fn sync_enabled_to_claude(config: &MultiAppConfig) -> Result<(), AppError> {
     crate::claude_mcp::set_mcp_servers_map(&enabled)
 }
 
-/// 从 ~/.claude.json 导入 mcpServers 到统一结构（v3.7.0+）
-/// 已存在的服务器将启用 Claude 应用，不覆盖其他字段和应用状态
-pub fn import_from_claude(config: &mut MultiAppConfig) -> Result<usize, AppError> {
+fn import_json_mcp_entries<'a, I>(
+    config: &mut MultiAppConfig,
+    app_type: AppType,
+    entries: I,
+) -> usize
+where
+    I: IntoIterator<Item = (&'a String, Value)>,
+{
     use crate::app_config::{McpApps, McpServer};
 
-    let text_opt = crate::claude_mcp::read_mcp_json()?;
-    let Some(text) = text_opt else { return Ok(0) };
-
-    let v: Value = serde_json::from_str(&text)
-        .map_err(|e| AppError::McpValidation(format!("解析 ~/.claude.json 失败: {e}")))?;
-    let Some(map) = v.get("mcpServers").and_then(|x| x.as_object()) else {
-        return Ok(0);
-    };
-
-    // 确保新结构存在
     if config.mcp.servers.is_none() {
         config.mcp.servers = Some(HashMap::new());
     }
@@ -365,37 +360,38 @@ pub fn import_from_claude(config: &mut MultiAppConfig) -> Result<usize, AppError
 
     let mut changed = 0;
     let mut errors = Vec::new();
+    let app_label = match app_type {
+        AppType::Claude => "Claude",
+        AppType::Gemini => "Gemini",
+        AppType::OpenCode => "OpenCode",
+        AppType::Codex => "Codex",
+        AppType::Hermes => "Hermes",
+        _ => app_type.as_str(),
+    };
 
-    for (id, spec) in map.iter() {
-        // 校验：单项失败不中止，收集错误继续处理
-        if let Err(e) = validate_server_spec(spec) {
+    for (id, spec) in entries {
+        if let Err(e) = validate_server_spec(&spec) {
             log::warn!("跳过无效 MCP 服务器 '{id}': {e}");
             errors.push(format!("{id}: {e}"));
             continue;
         }
 
         if let Some(existing) = servers.get_mut(id.as_str()) {
-            // 已存在：仅启用 Claude 应用
-            if !existing.apps.claude {
-                existing.apps.claude = true;
+            if !existing.apps.is_enabled_for(&app_type) {
+                existing.apps.set_enabled_for(&app_type, true);
                 changed += 1;
-                log::info!("MCP 服务器 '{id}' 已启用 Claude 应用");
+                log::info!("MCP 服务器 '{id}' 已启用 {app_label} 应用");
             }
         } else {
-            // 新建服务器：默认仅启用 Claude
+            let mut apps = McpApps::default();
+            apps.set_enabled_for(&app_type, true);
             servers.insert(
                 id.clone(),
                 McpServer {
                     id: id.clone(),
                     name: id.clone(),
-                    server: spec.clone(),
-                    apps: McpApps {
-                        claude: true,
-                        codex: false,
-                        gemini: false,
-                        opencode: false,
-                        hermes: false,
-                    },
+                    server: spec,
+                    apps,
                     description: None,
                     homepage: None,
                     docs: None,
@@ -403,7 +399,7 @@ pub fn import_from_claude(config: &mut MultiAppConfig) -> Result<usize, AppError
                 },
             );
             changed += 1;
-            log::info!("导入新 MCP 服务器 '{id}'");
+            log::info!("导入新 {app_label} MCP 服务器 '{id}'");
         }
     }
 
@@ -411,7 +407,27 @@ pub fn import_from_claude(config: &mut MultiAppConfig) -> Result<usize, AppError
         log::warn!("导入完成，但有 {} 项失败: {:?}", errors.len(), errors);
     }
 
-    Ok(changed)
+    changed
+}
+
+/// 从 ~/.claude.json 导入 mcpServers 到统一结构（v3.7.0+）
+/// 已存在的服务器将启用 Claude 应用，不覆盖其他字段和应用状态
+pub fn import_from_claude(config: &mut MultiAppConfig) -> Result<usize, AppError> {
+    let Some(text) = crate::claude_mcp::read_mcp_json()? else {
+        return Ok(0);
+    };
+
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|e| AppError::McpValidation(format!("解析 ~/.claude.json 失败: {e}")))?;
+    let Some(map) = v.get("mcpServers").and_then(|x| x.as_object()) else {
+        return Ok(0);
+    };
+
+    Ok(import_json_mcp_entries(
+        config,
+        AppType::Claude,
+        map.iter().map(|(id, spec)| (id, spec.clone())),
+    ))
 }
 
 /// 从 ~/.codex/config.toml 导入 MCP 到统一结构（v3.7.0+）
@@ -741,68 +757,15 @@ pub fn sync_enabled_to_gemini(config: &MultiAppConfig) -> Result<(), AppError> {
 /// 从 ~/.gemini/settings.json 导入 mcpServers 到统一结构（v3.7.0+）
 /// 已存在的服务器将启用 Gemini 应用，不覆盖其他字段和应用状态
 pub fn import_from_gemini(config: &mut MultiAppConfig) -> Result<usize, AppError> {
-    use crate::app_config::{McpApps, McpServer};
-
     let map = crate::gemini_mcp::read_mcp_servers_map()?;
     if map.is_empty() {
         return Ok(0);
     }
-
-    // 确保新结构存在
-    if config.mcp.servers.is_none() {
-        config.mcp.servers = Some(HashMap::new());
-    }
-    let servers = config.mcp.servers.as_mut().unwrap();
-
-    let mut changed = 0;
-    let mut errors = Vec::new();
-
-    for (id, spec) in map.iter() {
-        // 校验：单项失败不中止，收集错误继续处理
-        if let Err(e) = validate_server_spec(spec) {
-            log::warn!("跳过无效 MCP 服务器 '{id}': {e}");
-            errors.push(format!("{id}: {e}"));
-            continue;
-        }
-
-        if let Some(existing) = servers.get_mut(id) {
-            // 已存在：仅启用 Gemini 应用
-            if !existing.apps.gemini {
-                existing.apps.gemini = true;
-                changed += 1;
-                log::info!("MCP 服务器 '{id}' 已启用 Gemini 应用");
-            }
-        } else {
-            // 新建服务器：默认仅启用 Gemini
-            servers.insert(
-                id.clone(),
-                McpServer {
-                    id: id.clone(),
-                    name: id.clone(),
-                    server: spec.clone(),
-                    apps: McpApps {
-                        claude: false,
-                        codex: false,
-                        gemini: true,
-                        opencode: false,
-                        hermes: false,
-                    },
-                    description: None,
-                    homepage: None,
-                    docs: None,
-                    tags: Vec::new(),
-                },
-            );
-            changed += 1;
-            log::info!("导入新 MCP 服务器 '{id}'");
-        }
-    }
-
-    if !errors.is_empty() {
-        log::warn!("导入完成，但有 {} 项失败: {:?}", errors.len(), errors);
-    }
-
-    Ok(changed)
+    Ok(import_json_mcp_entries(
+        config,
+        AppType::Gemini,
+        map.iter().map(|(id, spec)| (id, spec.clone())),
+    ))
 }
 
 /// OpenCode MCP: CC Switch 统一格式 → OpenCode 格式
@@ -906,72 +869,31 @@ fn convert_from_opencode_mcp_spec(spec: &Value) -> Result<Value, AppError> {
 
 /// 从 ~/.config/opencode/opencode.json 导入 MCP 到统一结构
 pub fn import_from_opencode(config: &mut MultiAppConfig) -> Result<usize, AppError> {
-    use crate::app_config::{McpApps, McpServer};
-
     let map = crate::opencode_config::get_mcp_servers()?;
     if map.is_empty() {
         return Ok(0);
     }
 
-    if config.mcp.servers.is_none() {
-        config.mcp.servers = Some(HashMap::new());
-    }
-    let servers = config.mcp.servers.as_mut().unwrap();
-
-    let mut changed = 0;
-    let mut errors = Vec::new();
-
-    for (id, spec) in map.iter() {
-        let unified = match convert_from_opencode_mcp_spec(spec) {
-            Ok(spec) => spec,
+    let mut converted = Vec::with_capacity(map.len());
+    let mut convert_errors = Vec::new();
+    for (id, spec) in &map {
+        match convert_from_opencode_mcp_spec(spec) {
+            Ok(unified) => converted.push((id, unified)),
             Err(err) => {
                 log::warn!("跳过无效 OpenCode MCP 服务器 '{id}': {err}");
-                errors.push(format!("{id}: {err}"));
-                continue;
+                convert_errors.push(format!("{id}: {err}"));
             }
-        };
-
-        if let Err(err) = validate_server_spec(&unified) {
-            log::warn!("跳过无效 MCP 服务器 '{id}': {err}");
-            errors.push(format!("{id}: {err}"));
-            continue;
-        }
-
-        if let Some(existing) = servers.get_mut(id) {
-            if !existing.apps.opencode {
-                existing.apps.opencode = true;
-                changed += 1;
-                log::info!("MCP 服务器 '{id}' 已启用 OpenCode 应用");
-            }
-        } else {
-            servers.insert(
-                id.clone(),
-                McpServer {
-                    id: id.clone(),
-                    name: id.clone(),
-                    server: unified,
-                    apps: McpApps {
-                        claude: false,
-                        codex: false,
-                        gemini: false,
-                        opencode: true,
-                        hermes: false,
-                    },
-                    description: None,
-                    homepage: None,
-                    docs: None,
-                    tags: Vec::new(),
-                },
-            );
-            changed += 1;
-            log::info!("导入新 OpenCode MCP 服务器 '{id}'");
         }
     }
 
-    if !errors.is_empty() {
-        log::warn!("导入完成，但有 {} 项失败: {:?}", errors.len(), errors);
+    let changed = import_json_mcp_entries(config, AppType::OpenCode, converted);
+    if !convert_errors.is_empty() {
+        log::warn!(
+            "OpenCode MCP 转换存在 {} 项失败: {:?}",
+            convert_errors.len(),
+            convert_errors
+        );
     }
-
     Ok(changed)
 }
 

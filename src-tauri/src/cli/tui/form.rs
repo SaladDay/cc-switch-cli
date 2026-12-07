@@ -66,15 +66,6 @@ pub enum GeminiAuthType {
     ApiKey,
 }
 
-impl GeminiAuthType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            GeminiAuthType::OAuth => "oauth",
-            GeminiAuthType::ApiKey => "api_key",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexWireApi {
     Chat,

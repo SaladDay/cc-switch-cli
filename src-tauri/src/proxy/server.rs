@@ -117,6 +117,7 @@ impl ProxyServerState {
         expected_route_revision.is_none_or(|revision| self.db.route_revision(app_type) == revision)
     }
 
+    #[cfg(test)]
     pub async fn sync_successful_provider_selection(
         &self,
         app_type: &AppType,
