@@ -1397,6 +1397,32 @@ impl ProxyService {
         Ok(())
     }
 
+    pub async fn remove_from_failover_queue(
+        &self,
+        app_type: &str,
+        provider_id: &str,
+    ) -> Result<(), crate::error::AppError> {
+        self.db.remove_from_failover_queue(app_type, provider_id)?;
+        self.forget_circuit_breakers(app_type, Some(provider_id))
+            .await;
+        Ok(())
+    }
+
+    pub async fn clear_provider_health_for_app(
+        &self,
+        app_type: &str,
+    ) -> Result<(), crate::error::AppError> {
+        self.db.clear_provider_health_for_app(app_type).await?;
+        self.forget_circuit_breakers(app_type, None).await;
+        Ok(())
+    }
+
+    async fn forget_circuit_breakers(&self, app_type: &str, provider_id: Option<&str>) {
+        if let Some(server) = self.runtime.server.read().await.as_ref() {
+            server.forget_circuit_breakers(app_type, provider_id).await;
+        }
+    }
+
     pub async fn get_global_config(&self) -> Result<GlobalProxyConfig, AppError> {
         self.db.get_global_proxy_config().await
     }
@@ -2868,6 +2894,7 @@ impl ProxyService {
             .clear_provider_health_for_app(app_key)
             .await
             .map_err(|error| format!("clear provider health for {app_key} failed: {error}"))?;
+        self.forget_circuit_breakers(app_key, None).await;
 
         if stop_server_when_last
             && !self

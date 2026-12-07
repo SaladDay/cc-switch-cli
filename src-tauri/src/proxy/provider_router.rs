@@ -138,6 +138,19 @@ impl ProviderRouter {
             .await;
     }
 
+    pub async fn forget(&self, app_type: &str, provider_id: Option<&str>) {
+        let mut breakers = self.circuit_breakers.write().await;
+        match provider_id {
+            Some(provider_id) => {
+                breakers.remove(&format!("{app_type}:{provider_id}"));
+            }
+            None => {
+                let prefix = format!("{app_type}:");
+                breakers.retain(|key, _| !key.starts_with(&prefix));
+            }
+        }
+    }
+
     pub async fn release_permit_neutral(
         &self,
         provider_id: &str,

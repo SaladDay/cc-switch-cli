@@ -372,9 +372,19 @@ impl RequestForwarder {
             || codex_responses_to_chat
             || codex_responses_to_anthropic
             || is_streaming_request(&upstream_endpoint, &filtered_body, headers);
+        let provider_uses_custom_proxy = !http_client::is_proxy_enabled()
+            && provider
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.proxy_config.as_ref())
+                .is_some_and(|config| config.enabled);
+        let loopback_direct = (!provider_uses_custom_proxy
+            && http_client::is_loopback_url(&base_url))
+        .then(http_client::direct_client);
+        let effective_client = loopback_direct.as_ref().unwrap_or(client);
 
         build_request(
-            client,
+            effective_client,
             &*adapter,
             provider,
             &base_url,

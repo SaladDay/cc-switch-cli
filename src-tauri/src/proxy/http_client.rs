@@ -1,19 +1,32 @@
 use crate::provider::ProviderProxyConfig;
-use once_cell::sync::OnceCell;
 use reqwest::Client;
 use std::collections::HashMap;
 use std::env;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-static GLOBAL_CLIENT: OnceCell<RwLock<Client>> = OnceCell::new();
-static CURRENT_PROXY_URL: OnceCell<RwLock<Option<String>>> = OnceCell::new();
-static CC_SWITCH_PROXY_PORT: OnceCell<RwLock<u16>> = OnceCell::new();
-static ACTIVE_PROXY_LISTENERS: OnceCell<RwLock<Vec<(String, u16)>>> = OnceCell::new();
+struct ProxyHttpState {
+    proxy_url: Option<String>,
+    client: Option<Client>,
+    generation: u64,
+    no_redirect: Option<Client>,
+}
+
+static PROXY_STATE: RwLock<ProxyHttpState> = RwLock::new(ProxyHttpState {
+    proxy_url: None,
+    client: None,
+    generation: 0,
+    no_redirect: None,
+});
+
+static DIRECT_CLIENT: OnceLock<Client> = OnceLock::new();
+static DIRECT_NO_REDIRECT_CLIENT: OnceLock<Client> = OnceLock::new();
+static CC_SWITCH_PROXY_PORT: OnceLock<RwLock<u16>> = OnceLock::new();
+static ACTIVE_PROXY_LISTENERS: OnceLock<RwLock<Vec<(String, u16)>>> = OnceLock::new();
 type ProviderClientSlot = Arc<Mutex<Option<ProviderClientCacheEntry>>>;
-static PROVIDER_CLIENTS: OnceCell<Mutex<HashMap<(String, String), ProviderClientSlot>>> =
-    OnceCell::new();
+static PROVIDER_CLIENTS: OnceLock<Mutex<HashMap<(String, String), ProviderClientSlot>>> =
+    OnceLock::new();
 
 pub(crate) struct ActiveProxyListenerGuard {
     address: String,
@@ -71,7 +84,11 @@ pub fn set_proxy_port(port: u16) {
         log::debug!("[GlobalProxy] Initialized CC Switch proxy port to {port}");
     }
 
-    if GLOBAL_CLIENT.get().is_some() {
+    let initialized = PROXY_STATE
+        .read()
+        .ok()
+        .is_some_and(|state| state.client.is_some());
+    if initialized {
         let current_proxy = get_current_proxy_url();
         if let Err(error) = apply_proxy(current_proxy.as_deref()) {
             log::error!("[GlobalProxy] Failed to refresh client for local proxy port: {error}");
@@ -88,29 +105,7 @@ fn get_proxy_port() -> u16 {
 }
 
 pub fn init(proxy_url: Option<&str>) -> Result<(), String> {
-    let effective_url = proxy_url.filter(|value| !value.trim().is_empty());
-    let client = build_client(effective_url)?;
-
-    if GLOBAL_CLIENT.set(RwLock::new(client.clone())).is_err() {
-        log::warn!(
-            "[GlobalProxy] [GP-003] Already initialized, updating instead: {}",
-            effective_url
-                .map(mask_url)
-                .unwrap_or_else(|| "direct connection".to_string())
-        );
-        return apply_proxy(proxy_url);
-    }
-
-    let _ = CURRENT_PROXY_URL.set(RwLock::new(effective_url.map(|value| value.to_string())));
-
-    log::info!(
-        "[GlobalProxy] Initialized: {}",
-        effective_url
-            .map(mask_url)
-            .unwrap_or_else(|| "direct connection".to_string())
-    );
-
-    Ok(())
+    apply_proxy(proxy_url)
 }
 
 #[allow(dead_code)]
@@ -124,23 +119,19 @@ pub fn apply_proxy(proxy_url: Option<&str>) -> Result<(), String> {
     let effective_url = proxy_url.filter(|value| !value.trim().is_empty());
     let new_client = build_client(effective_url)?;
 
-    if let Some(lock) = GLOBAL_CLIENT.get() {
-        let mut client = lock.write().map_err(|error| {
-            log::error!("[GlobalProxy] [GP-001] Failed to acquire write lock: {error}");
-            "Failed to update proxy: lock poisoned".to_string()
-        })?;
-        *client = new_client;
-    } else {
-        return init(proxy_url);
-    }
-
-    if let Some(lock) = CURRENT_PROXY_URL.get() {
-        let mut url = lock.write().map_err(|error| {
-            log::error!("[GlobalProxy] [GP-002] Failed to acquire URL write lock: {error}");
-            "Failed to update proxy URL record: lock poisoned".to_string()
-        })?;
-        *url = effective_url.map(|value| value.to_string());
-    }
+    let mut state = PROXY_STATE.write().map_err(|error| {
+        log::error!("[GlobalProxy] [GP-001] Failed to acquire write lock: {error}");
+        "Failed to update proxy: lock poisoned".to_string()
+    })?;
+    let next = ProxyHttpState {
+        proxy_url: effective_url.map(str::to_owned),
+        client: Some(new_client),
+        generation: state.generation.wrapping_add(1),
+        no_redirect: None,
+    };
+    let previous = std::mem::replace(&mut *state, next);
+    drop(state);
+    drop(previous);
 
     log::info!(
         "[GlobalProxy] Applied: {}",
@@ -154,60 +145,98 @@ pub fn apply_proxy(proxy_url: Option<&str>) -> Result<(), String> {
 
 #[allow(dead_code)]
 pub fn update_proxy(proxy_url: Option<&str>) -> Result<(), String> {
-    let effective_url = proxy_url.filter(|value| !value.trim().is_empty());
-    let new_client = build_client(effective_url)?;
+    apply_proxy(proxy_url)
+}
 
-    if let Some(lock) = GLOBAL_CLIENT.get() {
-        let mut client = lock.write().map_err(|error| {
-            log::error!("[GlobalProxy] [GP-001] Failed to acquire write lock: {error}");
-            "Failed to update proxy: lock poisoned".to_string()
-        })?;
-        *client = new_client;
-    } else {
-        return init(proxy_url);
-    }
-
-    if let Some(lock) = CURRENT_PROXY_URL.get() {
-        let mut url = lock.write().map_err(|error| {
-            log::error!("[GlobalProxy] [GP-002] Failed to acquire URL write lock: {error}");
-            "Failed to update proxy URL record: lock poisoned".to_string()
-        })?;
-        *url = effective_url.map(|value| value.to_string());
-    }
-
-    log::info!(
-        "[GlobalProxy] Updated: {}",
-        effective_url
-            .map(mask_url)
-            .unwrap_or_else(|| "direct connection".to_string())
-    );
-
-    Ok(())
+fn fallback_client() -> Client {
+    log::warn!("[GlobalProxy] [GP-004] Client not initialized, using fallback");
+    build_client(None).unwrap_or_default()
 }
 
 pub fn get() -> Client {
-    GLOBAL_CLIENT
-        .get_or_init(|| {
-            log::warn!("[GlobalProxy] [GP-004] Client not initialized, initializing fallback");
-            let client = build_client(None).unwrap_or_default();
-            let _ = CURRENT_PROXY_URL.set(RwLock::new(None));
-            RwLock::new(client)
-        })
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+    if let Ok(state) = PROXY_STATE.read() {
+        if let Some(client) = state.client.clone() {
+            return client;
+        }
+    }
+    fallback_client()
 }
 
 pub fn get_current_proxy_url() -> Option<String> {
-    CURRENT_PROXY_URL
-        .get()
-        .and_then(|lock| lock.read().ok())
-        .and_then(|url| url.clone())
+    PROXY_STATE
+        .read()
+        .ok()
+        .and_then(|state| state.proxy_url.clone())
 }
 
 #[allow(dead_code)]
 pub fn is_proxy_enabled() -> bool {
     get_current_proxy_url().is_some()
+}
+
+pub(crate) fn direct_client() -> Client {
+    DIRECT_CLIENT
+        .get_or_init(|| base_client_builder().no_proxy().build().unwrap_or_default())
+        .clone()
+}
+
+fn direct_no_redirect_client() -> Result<Client, String> {
+    if let Some(client) = DIRECT_NO_REDIRECT_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = base_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| format!("Failed to build HTTP client: {error}"))?;
+    let _ = DIRECT_NO_REDIRECT_CLIENT.set(client.clone());
+    Ok(DIRECT_NO_REDIRECT_CLIENT.get().cloned().unwrap_or(client))
+}
+
+pub(crate) fn upstream_for_url(url: &str) -> (Option<String>, Client) {
+    if is_loopback_url(url) {
+        return (None, direct_client());
+    }
+    PROXY_STATE
+        .read()
+        .ok()
+        .and_then(|state| Some((state.proxy_url.clone(), state.client.clone()?)))
+        .unwrap_or_else(|| (None, fallback_client()))
+}
+
+pub(crate) fn system_proxy_candidate() -> Option<(Client, u64)> {
+    let generation = {
+        let state = PROXY_STATE.read().ok()?;
+        if state.proxy_url.is_some() {
+            return None;
+        }
+        state.generation
+    };
+    let client = build_client(None).ok()?;
+    Some((client, generation))
+}
+
+pub(crate) fn adopt_system_proxy_candidate(candidate: Client, generation: u64) {
+    let Ok(mut state) = PROXY_STATE.write() else {
+        log::warn!("[GlobalProxy] [GP-010] Failed to adopt system-proxy client: lock poisoned");
+        return;
+    };
+    if state.generation != generation {
+        return;
+    }
+    state.client = Some(candidate);
+    state.generation = generation.wrapping_add(1);
+    state.no_redirect = None;
+    drop(state);
+    log::info!("[GlobalProxy] [GP-011] System proxy changed, rebuilt client for the current one");
+}
+
+#[cfg(test)]
+pub(crate) fn generation() -> u64 {
+    PROXY_STATE
+        .read()
+        .map(|state| state.generation)
+        .unwrap_or(0)
 }
 
 fn base_client_builder() -> reqwest::ClientBuilder {
@@ -256,15 +285,28 @@ fn build_client(proxy_url: Option<&str>) -> Result<Client, String> {
 }
 
 pub fn no_redirect_for_url(url: &str) -> Result<Client, String> {
-    let builder = base_client_builder().redirect(reqwest::redirect::Policy::none());
     if is_loopback_url(url) {
-        builder
-            .no_proxy()
-            .build()
-            .map_err(|error| format!("Failed to build HTTP client: {error}"))
-    } else {
-        configure_client_from(builder, get_current_proxy_url().as_deref())
+        return direct_no_redirect_client();
     }
+    if let Ok(state) = PROXY_STATE.read() {
+        if let Some(client) = state.no_redirect.clone() {
+            return Ok(client);
+        }
+    }
+    let (proxy_url, observed_gen) = PROXY_STATE
+        .read()
+        .map(|s| (s.proxy_url.clone(), s.generation))
+        .unwrap_or((None, 0));
+    let client = configure_client_from(
+        base_client_builder().redirect(reqwest::redirect::Policy::none()),
+        proxy_url.as_deref(),
+    )?;
+    if let Ok(mut state) = PROXY_STATE.write() {
+        if state.generation == observed_gen && state.no_redirect.is_none() {
+            state.no_redirect = Some(client.clone());
+        }
+    }
+    Ok(client)
 }
 
 pub(crate) fn is_loopback_url(url: &str) -> bool {
@@ -464,13 +506,101 @@ pub fn get_for_provider(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Mutex, OnceLock};
+pub(crate) fn lock_proxy_env() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{apply_proxy, get_current_proxy_url, lock_proxy_env};
+    use std::ffi::OsString;
+    use std::sync::MutexGuard;
+
+    const PROXY_KEYS: [&str; 6] = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ];
+    const BYPASS_KEYS: [&str; 2] = ["NO_PROXY", "no_proxy"];
+
+    pub(crate) struct SystemProxyEnv {
+        _lock: MutexGuard<'static, ()>,
+        saved_vars: Vec<(&'static str, Option<OsString>)>,
+        previous_proxy_url: Option<String>,
+    }
+
+    impl SystemProxyEnv {
+        pub(crate) fn enter() -> Self {
+            let lock = lock_proxy_env();
+            let saved_vars: Vec<_> = PROXY_KEYS
+                .iter()
+                .chain(BYPASS_KEYS.iter())
+                .map(|&key| {
+                    let old = std::env::var_os(key);
+                    std::env::remove_var(key);
+                    (key, old)
+                })
+                .collect();
+            let env = Self {
+                _lock: lock,
+                saved_vars,
+                previous_proxy_url: get_current_proxy_url(),
+            };
+            env.set(None);
+            env
+        }
+
+        pub(crate) fn set(&self, proxy: Option<&str>) {
+            std::env::remove_var("NO_PROXY");
+            match proxy {
+                Some(proxy) => std::env::set_var("HTTP_PROXY", proxy),
+                None => std::env::set_var("NO_PROXY", "0.0.0.0/0,::/0"),
+            }
+        }
+    }
+
+    impl Drop for SystemProxyEnv {
+        fn drop(&mut self) {
+            for (key, old) in self.saved_vars.drain(..) {
+                crate::test_support::restore_env(key, &old);
+            }
+            let _ = apply_proxy(self.previous_proxy_url.as_deref());
+        }
+    }
+
+    pub(crate) fn spawn_ok_server() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        format!("http://{addr}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::spawn_ok_server;
+    use super::*;
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        lock_proxy_env()
     }
 
     #[test]
@@ -567,8 +697,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_system_proxy_points_to_loopback() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_lock();
         set_proxy_port(15721);
 
         let keys = [
@@ -596,5 +727,163 @@ mod tests {
         for key in &keys {
             std::env::remove_var(key);
         }
+    }
+
+    #[tokio::test]
+    async fn test_loopback_target_bypasses_unreachable_proxy() {
+        let url = format!("{}/v1/models", spawn_ok_server());
+        assert!(is_loopback_url(&url));
+        let (proxy_url, client) = upstream_for_url(&url);
+        assert!(proxy_url.is_none());
+        let resp = client
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .expect("loopback target should bypass proxy");
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[tokio::test]
+    async fn test_no_redirect_for_url_reuses_keep_alive_connection() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let resp =
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                        if stream.write_all(resp).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/ping");
+        for _ in 0..10 {
+            let body = no_redirect_for_url(&url)
+                .unwrap()
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), b"ok");
+        }
+        server.abort();
+
+        assert!(
+            accepts.load(Ordering::SeqCst) <= 2,
+            "cached no_redirect_for_url client should reuse keep-alive TCP connection"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_system_proxy_is_resolved_when_client_is_built() {
+        let env = test_support::SystemProxyEnv::enter();
+        let url = spawn_ok_server();
+
+        env.set(Some("http://127.0.0.1:1"));
+        let while_proxy_running = build_client(None).expect("build client while proxy is running");
+        let error = while_proxy_running
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .expect_err("client built with the proxy keeps tunneling to it");
+        assert!(error.is_connect() && !error.is_timeout(), "{error}");
+
+        env.set(None);
+        let after_proxy_quit = build_client(None).expect("build client after proxy quits");
+        let response = after_proxy_quit
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .expect("client built afterwards connects directly");
+        assert_eq!(response.status().as_u16(), 200);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_system_proxy_candidate_not_offered_for_explicit_proxy() {
+        let _env = test_support::SystemProxyEnv::enter();
+        apply_proxy(Some("http://127.0.0.1:1")).expect("apply explicit proxy");
+        assert!(system_proxy_candidate().is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_adopted_system_proxy_candidate_replaces_global_client() {
+        let env = test_support::SystemProxyEnv::enter();
+        let url = spawn_ok_server();
+
+        env.set(Some("http://127.0.0.1:1"));
+        apply_proxy(None).expect("build global client while proxy is running");
+        env.set(None);
+        assert!(get()
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .is_err());
+
+        let (candidate, seen) = system_proxy_candidate().expect("no explicit proxy");
+        assert_eq!(
+            candidate
+                .get(&url)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .expect("candidate follows the current system proxy")
+                .status()
+                .as_u16(),
+            200
+        );
+
+        adopt_system_proxy_candidate(candidate.clone(), seen.wrapping_sub(1));
+        assert_eq!(generation(), seen);
+        assert!(get()
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .is_err());
+
+        adopt_system_proxy_candidate(candidate, seen);
+        assert_eq!(generation(), seen.wrapping_add(1));
+        assert_eq!(
+            get()
+                .get(&url)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .expect("global client replaced by the candidate")
+                .status()
+                .as_u16(),
+            200
+        );
     }
 }

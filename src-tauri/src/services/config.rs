@@ -286,10 +286,33 @@ impl ConfigService {
                 backup_id
             };
             state.refresh_config_from_db()?;
-            let warning = crate::services::sync_protocol::project_restored_state_best_effort(
-                state,
-                "Configuration import",
-            );
+            let mut warnings = Vec::new();
+            if let Err(error) =
+                crate::services::global_proxy::reload_global_proxy_from_db(&state.db)
+            {
+                warnings.push(format!("global proxy: {error}"));
+            }
+            #[cfg(unix)]
+            {
+                if let Err(error) = crate::daemon::notify_outbound_proxy_reload() {
+                    warnings.push(format!("daemon proxy reload: {error}"));
+                }
+                if let Err(error) = state
+                    .proxy_service
+                    .notify_foreground_outbound_proxy_reload()
+                {
+                    warnings.push(format!("foreground proxy reload: {error}"));
+                }
+            }
+            if let Some(projection_warning) =
+                crate::services::sync_protocol::project_restored_state_best_effort(
+                    state,
+                    "Configuration import",
+                )
+            {
+                warnings.push(projection_warning);
+            }
+            let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
             Ok((backup_id, warning))
         })
     }

@@ -416,7 +416,17 @@ impl Database {
         &self,
         config: AppProxyConfig,
     ) -> Result<(), AppError> {
+        use rusqlite::OptionalExtension;
+
         let conn = lock_conn!(self.conn);
+        let previous_failover = conn
+            .query_row(
+                "SELECT auto_failover_enabled != 0 FROM proxy_config WHERE app_type = ?1",
+                [&config.app_type],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(|e| AppError::Database(e.to_string()))?;
         let auto_failover_enabled = Self::should_persist_auto_failover(
             &conn,
             &config.app_type,
@@ -455,6 +465,13 @@ impl Database {
             ],
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
+
+        if let (true, Ok(app)) = (
+            previous_failover.is_some_and(|previous| previous != auto_failover_enabled),
+            config.app_type.parse::<crate::app_config::AppType>(),
+        ) {
+            self.advance_route_revision(&app);
+        }
 
         Ok(())
     }

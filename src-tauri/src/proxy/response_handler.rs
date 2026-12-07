@@ -28,6 +28,7 @@ pub struct SuccessSyncInfo {
     pub app_type: AppType,
     pub provider: Provider,
     pub current_provider_id_at_start: String,
+    pub route_revision: Option<u64>,
 }
 
 impl ResponseHandler {
@@ -58,10 +59,11 @@ impl ResponseHandler {
                 if status.is_success() {
                     if let Some(success_sync) = success_sync {
                         state
-                            .sync_successful_provider_selection(
+                            .sync_successful_provider_selection_with_revision(
                                 &success_sync.app_type,
                                 &success_sync.provider,
                                 &success_sync.current_provider_id_at_start,
+                                success_sync.route_revision,
                             )
                             .await;
                     }
@@ -93,9 +95,14 @@ impl ResponseHandler {
         match response_result {
             Ok(response) => {
                 if let Some(success_sync) = success_sync.as_ref() {
-                    state
-                        .record_active_target(&success_sync.app_type, &success_sync.provider)
-                        .await;
+                    if state.is_route_revision_current(
+                        &success_sync.app_type,
+                        success_sync.route_revision,
+                    ) {
+                        state
+                            .record_active_target(&success_sync.app_type, &success_sync.provider)
+                            .await;
+                    }
                 }
                 track_streaming_response(state.clone(), response, status, success_sync, request_log)
             }
@@ -288,10 +295,11 @@ impl StreamingOutcomeRecorder {
                         .await;
                     if let Some(success_sync) = success_sync {
                         state
-                            .sync_successful_provider_selection(
+                            .sync_successful_provider_selection_with_revision(
                                 &success_sync.app_type,
                                 &success_sync.provider,
                                 &success_sync.current_provider_id_at_start,
+                                success_sync.route_revision,
                             )
                             .await;
                     }
@@ -313,10 +321,11 @@ impl StreamingOutcomeRecorder {
                         .await;
                     if let Some(success_sync) = success_sync {
                         state
-                            .sync_successful_provider_selection(
+                            .sync_successful_provider_selection_with_revision(
                                 &success_sync.app_type,
                                 &success_sync.provider,
                                 &success_sync.current_provider_id_at_start,
+                                success_sync.route_revision,
                             )
                             .await;
                     }

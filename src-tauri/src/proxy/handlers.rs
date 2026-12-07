@@ -308,6 +308,7 @@ async fn handle_claude_request(
             app_type: context.app_type.clone(),
             provider: forward_result.provider.clone(),
             current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+            route_revision: Some(context.route_revision),
         });
         let first_byte_timeout = remaining_timeout(first_byte_timeout, request_started_at);
         let idle_timeout = context.streaming_idle_timeout();
@@ -425,6 +426,7 @@ async fn handle_claude_request(
         app_type: context.app_type.clone(),
         provider: provider.clone(),
         current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+        route_revision: Some(context.route_revision),
     });
     let api_format = super::providers::get_claude_api_format(provider);
     let response_result = if adapter.needs_transform(provider) {
@@ -665,6 +667,7 @@ async fn handle_passthrough_request(
             app_type: context.app_type.clone(),
             provider: forward_result.provider.clone(),
             current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+            route_revision: Some(context.route_revision),
         });
         let response_result = match response {
             super::forwarder::StreamingResponse::Live(response)
@@ -846,6 +849,7 @@ async fn handle_passthrough_request(
         app_type: context.app_type.clone(),
         provider: forward_result.provider.clone(),
         current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+        route_revision: Some(context.route_revision),
     });
     let status = response.status;
     let request_log = Some(RequestLogContext::from_handler(
@@ -1075,6 +1079,7 @@ async fn finish_codex_live_aware_response(
         app_type: context.app_type.clone(),
         provider: provider.clone(),
         current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+        route_revision: Some(context.route_revision),
     });
 
     if super::providers::should_convert_codex_responses_to_anthropic(&provider, endpoint) {

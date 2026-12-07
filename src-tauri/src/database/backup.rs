@@ -257,6 +257,7 @@ impl Database {
             conn: Mutex::new(conn),
             runtime_key: format!("file:{}", database_path.display()),
             db_path: Some(database_path.to_path_buf()),
+            route_revisions: std::sync::Arc::default(),
         };
         snapshot_source.backup_database_file()
     }

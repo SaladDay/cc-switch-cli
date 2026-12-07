@@ -273,6 +273,7 @@ async fn streaming_success_syncs_failover_state_after_body_drains() {
             app_type: AppType::Claude,
             provider: failover.clone(),
             current_provider_id_at_start: current.id.clone(),
+            route_revision: None,
         }),
         None,
     )
@@ -398,6 +399,7 @@ async fn interrupted_stream_exposes_target_without_persisting_failover() {
             app_type: AppType::Claude,
             provider: failover,
             current_provider_id_at_start: current.id.clone(),
+            route_revision: None,
         }),
         None,
     )

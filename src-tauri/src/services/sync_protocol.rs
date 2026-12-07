@@ -343,7 +343,8 @@ pub(crate) fn apply_snapshot(db_sql: &[u8], skills_zip: &[u8]) -> Result<(), App
     let skills_backup = SkillsBackup::backup_current_skills()?;
     restore_skills_zip(skills_zip)?;
 
-    if let Err(db_error) = Database::init().and_then(|db| db.import_sql_string_for_sync(sql)) {
+    let db = Database::init()?;
+    if let Err(db_error) = db.import_sql_string_for_sync(sql) {
         if let Err(rollback_error) = skills_backup.restore() {
             return Err(localized(
                 "sync.db_import_and_rollback_failed",
@@ -354,6 +355,13 @@ pub(crate) fn apply_snapshot(db_sql: &[u8], skills_zip: &[u8]) -> Result<(), App
             ));
         }
         return Err(db_error);
+    }
+    if let Err(error) = crate::services::global_proxy::reload_global_proxy_from_db(&db) {
+        log::warn!("云同步导入后重建全局代理失败: {error}");
+    }
+    #[cfg(unix)]
+    if let Err(error) = crate::daemon::notify_outbound_proxy_reload() {
+        log::warn!("云同步导入后通知 daemon 重载全局代理失败: {error}");
     }
 
     Ok(())
