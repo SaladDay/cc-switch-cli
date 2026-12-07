@@ -12,6 +12,10 @@ pub(crate) const CODEX_STATE_DB_FILENAME: &str = "state_5.sqlite";
 
 const CODEX_SQLITE_HOME_ENV: &str = "CODEX_SQLITE_HOME";
 
+pub(crate) fn codex_explicit_sqlite_home(config_text: &str) -> Option<PathBuf> {
+    sqlite_home_from_codex_config(config_text).or_else(sqlite_home_from_env)
+}
+
 /// Resolve every candidate `state_5.sqlite` path: the config-dir DB,
 /// `<config_dir>/sqlite/`, and last the one Codex is configured to keep
 /// elsewhere (if any), so it wins when titles are merged in order.
@@ -26,9 +30,7 @@ pub(crate) fn codex_state_db_paths(config_dir: &Path, config_text: &str) -> Vec<
         config_dir.join("sqlite").join(CODEX_STATE_DB_FILENAME),
     );
     // Explicit sqlite_home stays last so its titles win when merged in order.
-    if let Some(sqlite_home) =
-        sqlite_home_from_codex_config(config_text).or_else(sqlite_home_from_env)
-    {
+    if let Some(sqlite_home) = codex_explicit_sqlite_home(config_text) {
         let explicit = sqlite_home.join(CODEX_STATE_DB_FILENAME);
         paths.retain(|path| path != &explicit);
         paths.push(explicit);
