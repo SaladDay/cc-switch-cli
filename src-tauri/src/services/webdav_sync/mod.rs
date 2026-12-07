@@ -869,9 +869,9 @@ mod tests {
             ("skills", "enabled_zcode"),
             ("mcp_servers", "enabled_qoder"),
             ("skills", "enabled_qoder"),
+            ("session_log_sync", "parser_state"),
             ("skills", "repo_host"),
             ("skill_repos", "host"),
-            ("session_log_sync", "parser_state"),
         ] {
             assert!(
                 Database::has_column(&conn, table, column).unwrap(),

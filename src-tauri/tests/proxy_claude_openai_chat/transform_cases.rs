@@ -1,12 +1,10 @@
-use std::sync::Arc;
-
 use axum::{routing::post, Router};
-use cc_switch_lib::{Database, Provider, ProviderMeta, ProxyService};
+use cc_switch_lib::{Provider, ProviderMeta, ProxyService};
 use serde_json::{json, Value};
 
 use crate::helpers::{
     bind_test_listener, capture_openai_chat_upstream_body, handle_chat_completions,
-    handle_chat_completions_empty_choices, handle_responses, provider_meta_from_json,
+    handle_chat_completions_empty_choices, handle_responses, memory_db, provider_meta_from_json,
     set_claude_proxy_port_to_ephemeral, UpstreamState,
 };
 
@@ -123,7 +121,7 @@ async fn proxy_claude_openai_chat_transforms_request_and_response() {
         let _ = axum::serve(upstream_listener, upstream_router).await;
     });
 
-    let db = Arc::new(Database::memory().expect("create memory database"));
+    let (_home, db) = memory_db();
     let provider = Provider {
         id: "claude-openai-chat".to_string(),
         name: "Claude OpenAI Chat".to_string(),
@@ -279,7 +277,7 @@ async fn proxy_claude_openai_chat_empty_choices_returns_empty_turn_not_error() {
         let _ = axum::serve(upstream_listener, upstream_router).await;
     });
 
-    let db = Arc::new(Database::memory().expect("create memory database"));
+    let (_home, db) = memory_db();
     let provider = Provider {
         id: "claude-openai-chat".to_string(),
         name: "Claude OpenAI Chat".to_string(),
@@ -377,7 +375,7 @@ async fn proxy_claude_openai_responses_transforms_request_and_response() {
         let _ = axum::serve(upstream_listener, upstream_router).await;
     });
 
-    let db = Arc::new(Database::memory().expect("create memory database"));
+    let (_home, db) = memory_db();
     let provider = Provider {
         id: "claude-openai-responses".to_string(),
         name: "Claude OpenAI Responses".to_string(),

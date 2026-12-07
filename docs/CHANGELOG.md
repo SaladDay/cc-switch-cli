@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Database / Compatibility**: Support upstream database schemas 27 through 30 for local startup and WebDAV/S3 restore, including snapshots from CC Switch desktop v4.0.34 through v4.0.46, fixing `Remote database schema is too new (30); this app supports up to 27`. Schema 28 adds CodeBuddy MCP/Skills enablement flags, schema 29 adds ZCode flags, and schema 30 rebuilds `proxy_config` so Antigravity can have its own row. Preserve these upstream columns and the Antigravity proxy row through migrations, CLI edits and sync round-trips. Addresses [#576](https://github.com/SaladDay/cc-switch-cli/issues/576).
+
+### Upgrade notes
+
+- Upgrade all CLI devices and containers before sharing a schema-30 database. CLI v5.11.4 and earlier cannot open the upgraded database. Databases newer than schema 30 are still rejected.
+- This release adds database compatibility, not CodeBuddy or ZCode management in the CLI, and not GitLab skill repository management.
+
 ## [5.11.4] - 2026-11-17
 
 ### Added

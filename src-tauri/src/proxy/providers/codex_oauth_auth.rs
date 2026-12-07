@@ -84,7 +84,7 @@ const POLLING_SAFETY_MARGIN_SECS: u64 = 3;
 const CODEX_USER_AGENT: &str = "cc-switch-codex-oauth";
 
 // Shared by model discovery and generation: ChatGPT gates models by this
-// client identity.
+// client identity. GPT-6.2 enters the ChatGPT-account catalog at 0.169.0.
 // Bump together when a new model raises its minimal_client_version or catalog gate.
 pub(crate) const CODEX_OAUTH_ORIGINATOR: &str = "codex_cli_rs";
 pub(crate) const CODEX_OAUTH_CLIENT_VERSION: &str = "0.169.0";

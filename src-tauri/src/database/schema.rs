@@ -697,6 +697,7 @@ impl Database {
                         // 技能仓库支持 GitLab：仓库和已安装的技能各记一个主机。
                         // 老行不用回填——skill_repos.host 靠列默认值就是 github.com，
                         // skills.repo_host 为 NULL 也按 github.com 读。
+                        // CLI 本身不管理 GitLab 仓库，这里只对齐列并保证幂等。
                         Self::add_skill_repo_host_columns(conn)?;
                         Self::set_user_version(conn, 27)?;
                     }
@@ -765,6 +766,54 @@ impl Database {
                 Err(e)
             }
         }
+    }
+
+    /// v27 -> v28 迁移：CodeBuddy 的 MCP 与 Skills 开关。
+    ///
+    /// CodeBuddy 早期开发版曾把 `enabled_codebuddy` 作为 v23（无 `enabled_omp`）、
+    /// v24（无 `enabled_dsh`）、v25（无 `enabled_copilot`）、v26（无上游 v26 的
+    /// `enabled_workbuddy`）或 v27（无上游 v27 的 GitLab 列）发布，这些库会跳过上游
+    /// 对应的迁移步骤；这里各列都按“缺失才加”补齐，上游与任一开发版来源的库都能
+    /// 升到 v28，且不会改动已有开关。
+    fn migrate_v27_to_v28(conn: &Connection) -> Result<(), AppError> {
+        if Self::table_exists(conn, "mcp_servers")? {
+            Self::add_column_if_missing(
+                conn,
+                "mcp_servers",
+                "enabled_omp",
+                "BOOLEAN NOT NULL DEFAULT 0",
+            )?;
+        }
+        for table in ["mcp_servers", "skills"] {
+            if Self::table_exists(conn, table)? {
+                for column in [
+                    "enabled_dsh",
+                    "enabled_copilot",
+                    "enabled_workbuddy",
+                    "enabled_codebuddy",
+                ] {
+                    Self::add_column_if_missing(conn, table, column, "BOOLEAN NOT NULL DEFAULT 0")?;
+                }
+            }
+        }
+        Self::add_skill_repo_host_columns(conn)?;
+        Ok(())
+    }
+
+    /// v26→v27：技能仓库支持 GitLab（`skill_repos.host`、`skills.repo_host`），缺失才加
+    fn add_skill_repo_host_columns(conn: &Connection) -> Result<(), AppError> {
+        if Self::table_exists(conn, "skill_repos")? {
+            Self::add_column_if_missing(
+                conn,
+                "skill_repos",
+                "host",
+                "TEXT NOT NULL DEFAULT 'github.com'",
+            )?;
+        }
+        if Self::table_exists(conn, "skills")? {
+            Self::add_column_if_missing(conn, "skills", "repo_host", "TEXT")?;
+        }
+        Ok(())
     }
 
     /// v0 -> v1 迁移：补齐所有缺失列
@@ -1827,47 +1876,6 @@ impl Database {
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        Ok(())
-    }
-
-    fn migrate_v27_to_v28(conn: &Connection) -> Result<(), AppError> {
-        if Self::table_exists(conn, "mcp_servers")? {
-            Self::add_column_if_missing(
-                conn,
-                "mcp_servers",
-                "enabled_omp",
-                "BOOLEAN NOT NULL DEFAULT 0",
-            )?;
-        }
-        for table in ["mcp_servers", "skills"] {
-            if Self::table_exists(conn, table)? {
-                for column in [
-                    "enabled_dsh",
-                    "enabled_copilot",
-                    "enabled_workbuddy",
-                    "enabled_codebuddy",
-                ] {
-                    Self::add_column_if_missing(conn, table, column, "BOOLEAN NOT NULL DEFAULT 0")?;
-                }
-            }
-        }
-        Self::add_skill_repo_host_columns(conn)?;
-        Ok(())
-    }
-
-    /// v26→v27：技能仓库支持 GitLab（`skill_repos.host`、`skills.repo_host`），缺失才加
-    fn add_skill_repo_host_columns(conn: &Connection) -> Result<(), AppError> {
-        if Self::table_exists(conn, "skill_repos")? {
-            Self::add_column_if_missing(
-                conn,
-                "skill_repos",
-                "host",
-                "TEXT NOT NULL DEFAULT 'github.com'",
-            )?;
-        }
-        if Self::table_exists(conn, "skills")? {
-            Self::add_column_if_missing(conn, "skills", "repo_host", "TEXT")?;
-        }
         Ok(())
     }
 

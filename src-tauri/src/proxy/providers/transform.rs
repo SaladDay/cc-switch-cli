@@ -50,6 +50,37 @@ pub fn supports_reasoning_effort(model: &str) -> bool {
             .is_some_and(|c| c.is_ascii_digit() && c >= '5')
 }
 
+/// Detect models whose OpenAI reasoning effort supports a distinct `max` tier.
+///
+/// Matched by family instead of by name, so new releases need no list update:
+/// GPT 5.6 and later, bare or as a Sol / Terra / Luna / Astra variant (every such
+/// model on the OpenAI model pages and in the Codex catalog accepts `max`, e.g.
+/// gpt-5.6-sol, gpt-6-astra, gpt-6.1-sol, gpt-6.1-terra). Other variants
+/// (`-pro`, `-codex`, `-mini`, dated snapshots, …) keep falling back to `xhigh`.
+fn supports_max_reasoning_effort(model: &str) -> bool {
+    let normalized = model.to_ascii_lowercase();
+    let Some(rest) = normalized.strip_prefix("gpt-") else {
+        return false;
+    };
+    let (version, variant) = rest.split_once('-').unwrap_or((rest, ""));
+    if !matches!(variant, "" | "sol" | "terra" | "luna" | "astra") {
+        return false;
+    }
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    match (major.parse::<u32>(), minor.parse::<u32>()) {
+        (Ok(major), Ok(minor)) => major > 5 || (major == 5 && minor >= 6),
+        _ => false,
+    }
+}
+
+pub(crate) fn max_reasoning_effort_for_model(model: Option<&str>) -> &'static str {
+    if model.is_some_and(supports_max_reasoning_effort) {
+        "max"
+    } else {
+        "xhigh"
+    }
+}
+
 pub fn resolve_reasoning_effort(body: &Value) -> Option<&'static str> {
     if let Some(effort) = body
         .pointer("/output_config/effort")
@@ -59,7 +90,9 @@ pub fn resolve_reasoning_effort(body: &Value) -> Option<&'static str> {
             "low" => Some("low"),
             "medium" => Some("medium"),
             "high" => Some("high"),
-            "max" => Some("xhigh"),
+            "max" => Some(max_reasoning_effort_for_model(
+                body.get("model").and_then(Value::as_str),
+            )),
             _ => None,
         };
     }
@@ -1084,6 +1117,20 @@ mod tests {
 
         assert_eq!(result["reasoning_effort"], "xhigh");
         assert_eq!(result["max_tokens"], 1024);
+    }
+
+    #[test]
+    fn anthropic_to_openai_preserves_max_for_supported_models() {
+        for (model, expected) in [("gpt-5.6-sol", "max"), ("gpt-5.5", "xhigh")] {
+            let input = json!({
+                "model": model,
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "max"},
+                "messages": [{"role": "user", "content": "Hello"}]
+            });
+            let result = anthropic_to_openai(input, None).unwrap();
+            assert_eq!(result["reasoning_effort"], expected, "model {model}");
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
--- MCP/Skills DDL from farion1231/cc-switch at
+-- MCP/Skills/Skill-repos DDL from farion1231/cc-switch at
 -- 6e02dfff (schema 31).
 CREATE TABLE IF NOT EXISTS mcp_servers (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, server_config TEXT NOT NULL,

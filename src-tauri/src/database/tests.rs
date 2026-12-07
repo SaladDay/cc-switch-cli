@@ -361,9 +361,19 @@ fn seed_upstream_mcp_skills(conn: &Connection, version: i32) {
         "INSERT INTO mcp_servers (id, name, server_config, enabled_codex)
          VALUES ('upstream-mcp', 'Upstream MCP', '{}', 1);
          INSERT INTO skills (id, name, directory, enabled_codex)
-         VALUES ('upstream-skill', 'Upstream Skill', 'upstream-skill', 1);",
+         VALUES ('upstream-skill', 'Upstream Skill', 'upstream-skill', 1);
+         INSERT INTO skill_repos (owner, name, branch, enabled)
+         VALUES ('group', 'upstream-skills', 'main', 1);",
     )
     .expect("seed upstream records");
+    if version >= 27 {
+        // Self-hosted GitLab with a port, as in the upstream v27 tests.
+        conn.execute_batch(
+            "UPDATE skills SET repo_host = 'gitlab.example.com:8443' WHERE id = 'upstream-skill';
+             UPDATE skill_repos SET host = 'gitlab.example.com:8443';",
+        )
+        .expect("mark upstream GitLab hosts");
+    }
     if version >= 19 {
         conn.execute_batch(
             "UPDATE mcp_servers SET enabled_mcode = 1;
@@ -449,8 +459,38 @@ fn assert_upstream_mcp_skills(conn: &Connection, original_version: i32) {
         };
         assert_eq!(flags, (1, i64::from(original_version >= introduced)));
     }
-    assert!(Database::has_column(conn, "skill_repos", "host").unwrap());
-    assert!(Database::has_column(conn, "skills", "repo_host").unwrap());
+    // v27: skill repositories record the host they live on (GitLab etc.).
+    let repo_host_info = get_column_info(conn, "skills", "repo_host");
+    assert_eq!(repo_host_info.r#type, "TEXT");
+    assert_eq!(repo_host_info.notnull, 0);
+    assert_eq!(normalize_default(&repo_host_info.default), None);
+    let host_info = get_column_info(conn, "skill_repos", "host");
+    assert_eq!(host_info.r#type, "TEXT");
+    assert_eq!(host_info.notnull, 1);
+    assert_eq!(
+        normalize_default(&host_info.default).as_deref(),
+        Some("github.com")
+    );
+
+    let (repo_host, host, branch, enabled): (Option<String>, String, String, i64) = conn
+        .query_row(
+            "SELECT (SELECT repo_host FROM skills WHERE id = 'upstream-skill'),
+                    (SELECT host FROM skill_repos WHERE owner = 'group'),
+                    (SELECT branch FROM skill_repos WHERE owner = 'group'),
+                    (SELECT enabled FROM skill_repos WHERE owner = 'group')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("read upstream skill repo hosts");
+    if original_version >= 27 {
+        assert_eq!(repo_host.as_deref(), Some("gitlab.example.com:8443"));
+        assert_eq!(host, "gitlab.example.com:8443");
+    } else {
+        // Older rows need no backfill: the column default stands in for github.com.
+        assert_eq!(repo_host, None);
+        assert_eq!(host, "github.com");
+    }
+    assert_eq!((branch, enabled), ("main".to_string(), 1));
 }
 
 #[test]
@@ -477,7 +517,7 @@ fn schema_migration_upstream_v18_through_v31_preserves_data_and_is_idempotent() 
 fn schema_migration_repairs_legacy_workbuddy_versions() {
     for version in 23..=25 {
         let conn = Connection::open_in_memory().unwrap();
-        seed_upstream_mcp_skills(&conn, 26);
+        seed_upstream_mcp_skills(&conn, 27);
         conn.execute_batch("ALTER TABLE mcp_servers DROP COLUMN enabled_omp;")
             .unwrap();
         for table in ["mcp_servers", "skills"] {
@@ -544,6 +584,55 @@ fn schema_create_tables_matches_upstream_v31_flags() {
     assert!(Database::has_column(&conn, "skills", "repo_host").unwrap());
     assert!(!Database::has_column(&conn, "skills", "enabled_pi").unwrap());
     assert!(!Database::has_column(&conn, "skills", "enabled_omp").unwrap());
+
+    // v27 skill repository hosts: nullable per-skill host, github.com by default for repos.
+    let repo_host_info = get_column_info(&conn, "skills", "repo_host");
+    assert_eq!(repo_host_info.r#type, "TEXT");
+    assert_eq!(repo_host_info.notnull, 0);
+    assert_eq!(normalize_default(&repo_host_info.default), None);
+    let host_info = get_column_info(&conn, "skill_repos", "host");
+    assert_eq!(host_info.r#type, "TEXT");
+    assert_eq!(host_info.notnull, 1);
+    assert_eq!(
+        normalize_default(&host_info.default).as_deref(),
+        Some("github.com")
+    );
+    conn.execute(
+        "INSERT INTO skill_repos (owner, name, branch, enabled) VALUES ('o', 'r', 'main', 1)",
+        [],
+    )
+    .unwrap();
+    let host: String = conn
+        .query_row(
+            "SELECT host FROM skill_repos WHERE owner = 'o'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(host, "github.com");
+}
+
+#[test]
+fn import_sql_accepts_desktop_schema_28_through_30() {
+    // Regression: desktop snapshots from v4.0.41+ ship user_version 28–30.
+    // Before this change, import_sql_string_for_sync rejected them as too new.
+    for version in 28..=30 {
+        let remote = Database::memory().unwrap();
+        Database::set_user_version(&remote.conn.lock().unwrap(), version).unwrap();
+        let sql = remote.export_sql_string_for_sync().unwrap();
+        assert!(
+            sql.contains(&format!("PRAGMA user_version={version}")),
+            "exported snapshot should advertise schema {version}"
+        );
+        let local = Database::memory().unwrap();
+        local
+            .import_sql_string_for_sync(&sql)
+            .unwrap_or_else(|err| panic!("schema {version} snapshot should import: {err}"));
+        assert_eq!(
+            Database::get_user_version(&local.conn.lock().unwrap()).unwrap(),
+            SCHEMA_VERSION
+        );
+    }
 }
 
 #[test]
@@ -1093,6 +1182,14 @@ fn schema_create_tables_include_pricing_model_columns() {
         )
         .expect("count fresh grokbuild proxy rows");
     assert_eq!(grok_rows, 1);
+    let agy_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM proxy_config WHERE app_type = 'agy'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count fresh agy proxy rows");
+    assert_eq!(agy_rows, 1);
 }
 
 #[test]
@@ -2301,6 +2398,81 @@ fn schema_migration_v13_adds_grokbuild_proxy_row_and_preserves_values() {
 }
 
 #[test]
+fn schema_migration_v29_adds_agy_proxy_row_and_preserves_values() {
+    let conn = Connection::open_in_memory().expect("open memory db");
+    Database::create_tables_on_conn(&conn).expect("create current schema");
+    conn.execute("DELETE FROM proxy_config WHERE app_type = 'agy'", [])
+        .expect("remove future proxy row");
+    // Rebuild the table with the pre-v30 CHECK so this matches a desktop
+    // v4.0.44 (schema 29) database that does not yet allow 'agy'.
+    conn.execute("ALTER TABLE proxy_config RENAME TO proxy_config_old", [])
+        .expect("rename current table");
+    conn.execute(
+        "CREATE TABLE proxy_config (
+            app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild')),
+            proxy_enabled INTEGER NOT NULL DEFAULT 0,
+            listen_address TEXT NOT NULL DEFAULT '127.0.0.1',
+            listen_port INTEGER NOT NULL DEFAULT 15721,
+            enable_logging INTEGER NOT NULL DEFAULT 1,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
+            max_retries INTEGER NOT NULL DEFAULT 3,
+            streaming_first_byte_timeout INTEGER NOT NULL DEFAULT 60,
+            streaming_idle_timeout INTEGER NOT NULL DEFAULT 120,
+            non_streaming_timeout INTEGER NOT NULL DEFAULT 600,
+            circuit_failure_threshold INTEGER NOT NULL DEFAULT 4,
+            circuit_success_threshold INTEGER NOT NULL DEFAULT 2,
+            circuit_timeout_seconds INTEGER NOT NULL DEFAULT 60,
+            circuit_error_rate_threshold REAL NOT NULL DEFAULT 0.6,
+            circuit_min_requests INTEGER NOT NULL DEFAULT 10,
+            default_cost_multiplier TEXT NOT NULL DEFAULT '1',
+            pricing_model_source TEXT NOT NULL DEFAULT 'response',
+            live_takeover_active INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )",
+        [],
+    )
+    .expect("create schema 29 proxy_config");
+    conn.execute(
+        "INSERT INTO proxy_config SELECT * FROM proxy_config_old",
+        [],
+    )
+    .expect("copy existing rows");
+    conn.execute("DROP TABLE proxy_config_old", [])
+        .expect("drop old table");
+    conn.execute(
+        "UPDATE proxy_config SET enabled = 1, max_retries = 7 WHERE app_type = 'gemini'",
+        [],
+    )
+    .expect("customize gemini proxy config");
+    Database::set_user_version(&conn, 29).expect("set user_version=29");
+
+    Database::apply_schema_migrations_on_conn(&conn).expect("migrate v29 to current");
+
+    assert_eq!(
+        Database::get_user_version(&conn).expect("read migrated version"),
+        SCHEMA_VERSION
+    );
+    let agy_values: (i64, i64) = conn
+        .query_row(
+            "SELECT enabled, auto_failover_enabled FROM proxy_config WHERE app_type = 'agy'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read new agy config");
+    assert_eq!(agy_values, (0, 0));
+    let gemini_values: (i64, i64) = conn
+        .query_row(
+            "SELECT enabled, max_retries FROM proxy_config WHERE app_type = 'gemini'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read preserved gemini config");
+    assert_eq!(gemini_values, (1, 7));
+}
+
+#[test]
 fn schema_migration_v14_adds_grokbuild_skill_and_mcp_flags() {
     let conn = Connection::open_in_memory().expect("open memory db");
     conn.execute_batch(
@@ -2541,8 +2713,9 @@ fn mcp_dao_roundtrip_preserves_upstream_enablement() {
                 id, name, server_config, tags,
                 enabled_claude, enabled_codex, enabled_gemini, enabled_grokbuild,
                 enabled_opencode, enabled_hermes, enabled_mcode, enabled_pi, enabled_agy, enabled_kimi,
-                enabled_omp, enabled_dsh, enabled_copilot, enabled_workbuddy
-            ) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1)",
+                enabled_omp, enabled_dsh, enabled_copilot, enabled_workbuddy,
+                enabled_codebuddy, enabled_zcode
+            ) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)",
             params![
                 "remote-hermes",
                 "Remote Hermes",
@@ -2583,18 +2756,18 @@ fn mcp_dao_roundtrip_preserves_upstream_enablement() {
         (1, 1, 1, 1, 1, 1),
         "save should preserve hidden flags"
     );
-    let upstream_flags: (i64, i64, i64, i64) = {
+    let upstream_flags: (i64, i64, i64, i64, i64, i64) = {
         let conn = db.conn.lock().expect("lock conn");
         conn.query_row(
-            "SELECT enabled_omp, enabled_dsh, enabled_copilot, enabled_workbuddy FROM mcp_servers WHERE id = 'remote-hermes'",
+            "SELECT enabled_omp, enabled_dsh, enabled_copilot, enabled_workbuddy, enabled_codebuddy, enabled_zcode FROM mcp_servers WHERE id = 'remote-hermes'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         )
         .expect("read upstream enablement after save")
     };
     assert_eq!(
         upstream_flags,
-        (1, 1, 1, 1),
+        (1, 1, 1, 1, 1, 1),
         "save should preserve upstream flags"
     );
 }
@@ -2606,8 +2779,8 @@ fn skill_dao_save_preserves_upstream_enablement() {
         let conn = db.conn.lock().expect("lock conn");
         conn.execute(
             "INSERT INTO skills (
-                id, name, directory, enabled_grokbuild, enabled_hermes, enabled_mcode, enabled_agy, enabled_kimi, enabled_dsh, enabled_copilot, enabled_workbuddy, installed_at
-             ) VALUES ('remote-skill', 'Remote Skill', 'remote-skill', 1, 1, 1, 1, 1, 1, 1, 1, 42)",
+                id, name, directory, enabled_grokbuild, enabled_hermes, enabled_mcode, enabled_agy, enabled_kimi, enabled_dsh, enabled_copilot, enabled_workbuddy, enabled_codebuddy, enabled_zcode, installed_at
+             ) VALUES ('remote-skill', 'Remote Skill', 'remote-skill', 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 42)",
             [],
         )
         .expect("seed grokbuild-enabled Skill");
@@ -2634,20 +2807,159 @@ fn skill_dao_save_preserves_upstream_enablement() {
         (1, 1, 1, 1, 1),
         "save should preserve hidden flags"
     );
-    let upstream_flags: (i64, i64, i64) = {
+    let upstream_flags: (i64, i64, i64, i64, i64, Option<String>) = {
         let conn = db.conn.lock().expect("lock conn");
         conn.query_row(
-            "SELECT enabled_dsh, enabled_copilot, enabled_workbuddy FROM skills WHERE id = 'remote-skill'",
+            "SELECT enabled_dsh, enabled_copilot, enabled_workbuddy, enabled_codebuddy, enabled_zcode, repo_host FROM skills WHERE id = 'remote-skill'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         )
         .expect("read upstream enablement after save")
     };
     assert_eq!(
         upstream_flags,
-        (1, 1, 1),
-        "save should preserve upstream flags"
+        (1, 1, 1, 1, 1, None),
+        "save should preserve upstream flags and repo_host"
     );
+}
+
+#[test]
+fn skill_dao_save_preserves_upstream_repo_host() {
+    let db = Database::memory().expect("create memory db");
+    {
+        let conn = db.conn.lock().expect("lock conn");
+        conn.execute(
+            "INSERT INTO skills (id, name, directory, repo_host, installed_at)
+             VALUES ('group/subgroup/skills:demo', 'Demo', 'demo', 'gitlab.example.com:8443', 42)",
+            [],
+        )
+        .expect("seed GitLab Skill");
+    }
+
+    let mut skill = db
+        .get_installed_skill("group/subgroup/skills:demo")
+        .expect("load Skill")
+        .expect("find Skill");
+    skill.apps.codex = true;
+    db.save_skill(&skill).expect("save Skill");
+
+    let conn = db.conn.lock().expect("lock conn");
+    let (repo_host, enabled_codex, installed_at): (Option<String>, i64, i64) = conn
+        .query_row(
+            "SELECT repo_host, enabled_codex, installed_at FROM skills WHERE id = 'group/subgroup/skills:demo'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read repo_host after save");
+    assert_eq!(
+        repo_host.as_deref(),
+        Some("gitlab.example.com:8443"),
+        "save should preserve the upstream repo_host"
+    );
+    assert_eq!((enabled_codex, installed_at), (1, 42));
+}
+
+#[test]
+fn skill_repo_save_preserves_upstream_host() {
+    let db = Database::memory().expect("create memory db");
+    {
+        let conn = db.conn.lock().expect("lock conn");
+        conn.execute(
+            "INSERT INTO skill_repos (owner, name, branch, enabled, host)
+             VALUES ('group/subgroup', 'skills', 'develop', 0, 'gitlab.example.com:8443')",
+            [],
+        )
+        .expect("seed GitLab repo");
+    }
+
+    // The CLI only talks to GitHub, so non-GitHub repos are hidden from it.
+    assert!(db.get_skill_repos().expect("load repos").is_empty());
+
+    // Saving the same owner/name writes the four CLI-managed fields only;
+    // the upstream host must survive.
+    let repo = crate::services::skill::SkillRepo {
+        owner: "group/subgroup".to_string(),
+        name: "skills".to_string(),
+        branch: "develop".to_string(),
+        enabled: true,
+    };
+    db.save_skill_repo(&repo).expect("save repo");
+
+    let conn = db.conn.lock().expect("lock conn");
+    let (host, branch, enabled): (String, String, i64) = conn
+        .query_row(
+            "SELECT host, branch, enabled FROM skill_repos WHERE owner = 'group/subgroup'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read repo after save");
+    assert_eq!(
+        host, "gitlab.example.com:8443",
+        "save must keep the upstream host"
+    );
+    assert_eq!((branch, enabled), ("develop".to_string(), 1));
+
+    // New repos added through the CLI still default to github.com.
+    conn.execute(
+        "INSERT INTO skill_repos (owner, name, branch, enabled) VALUES ('o', 'r', 'main', 1)",
+        [],
+    )
+    .expect("insert CLI-managed repo");
+    let host: String = conn
+        .query_row(
+            "SELECT host FROM skill_repos WHERE owner = 'o'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read default host");
+    assert_eq!(host, "github.com");
+}
+
+#[test]
+fn adding_a_github_repo_takes_over_a_hidden_non_github_row() {
+    let db = Database::memory().expect("create memory db");
+    {
+        let conn = db.conn.lock().expect("lock conn");
+        conn.execute(
+            "INSERT INTO skill_repos (owner, name, branch, enabled, host)
+             VALUES ('acme', 'skills', 'develop', 0, 'gitlab.com')",
+            [],
+        )
+        .expect("seed GitLab repo");
+    }
+    assert!(db.get_skill_repos().expect("load repos").is_empty());
+
+    let repo = crate::services::skill::SkillRepo {
+        owner: "acme".to_string(),
+        name: "skills".to_string(),
+        branch: "main".to_string(),
+        enabled: true,
+    };
+    db.add_github_skill_repo(&repo).expect("add repo");
+
+    let repos = db.get_skill_repos().expect("load repos after add");
+    assert_eq!(repos.len(), 1, "the added repo must be visible to the CLI");
+    assert_eq!((repos[0].branch.as_str(), repos[0].enabled), ("main", true));
+}
+
+#[test]
+fn default_skill_repos_are_not_seeded_over_non_github_repos() {
+    let db = Database::memory().expect("create memory db");
+    {
+        let conn = db.conn.lock().expect("lock conn");
+        conn.execute(
+            "INSERT INTO skill_repos (owner, name, branch, enabled, host)
+             VALUES ('acme', 'skills', 'main', 1, 'gitlab.com')",
+            [],
+        )
+        .expect("seed GitLab repo");
+    }
+
+    assert_eq!(db.init_default_skill_repos().expect("initialize repos"), 0);
+    assert!(db.get_skill_repos().expect("get repos").is_empty());
+    assert!(db
+        .get_bool_flag("default_skill_repos_initialized")
+        .expect("get initialized flag"));
 }
 
 #[test]
@@ -2886,6 +3198,16 @@ fn migration_from_v3_8_schema_v1_to_current_schema_v3() {
         .query_row("SELECT COUNT(*) FROM proxy_config", [], |r| r.get(0))
         .expect("count proxy_config rows");
     assert_eq!(proxy_rows, 5);
+    for app in ["claude", "codex", "gemini", "grokbuild", "agy"] {
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM proxy_config WHERE app_type = ?1",
+                [app],
+                |r| r.get(0),
+            )
+            .expect("count app proxy row");
+        assert_eq!(rows, 1, "{app} proxy row");
+    }
 
     // model_pricing 应具备默认数据（迁移时会 seed）
     let pricing_rows: i64 = conn

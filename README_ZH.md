@@ -49,6 +49,16 @@
   </tr>
   <tr>
     <td width="180">
+      <a href="https://proxy-seller.com/">
+        <img src="assets/partners/logos/proxy-seller.png" alt="Proxy-Seller" width="150">
+      </a>
+    </td>
+    <td>
+      <a href="https://proxy-seller.com/"><b>Proxy-Seller</b></a> 提供住宅、ISP、数据中心（IPv4/IPv6）和移动代理，支持 API 访问，适用于数据采集、自动化和特定地区的工作流。结账时使用优惠码 <b><code>CCSCLI</code></b>，即可享受 <b>15% 折扣（八五折）</b>。
+    </td>
+  </tr>
+  <tr>
+    <td width="180">
       <a href="https://www.openmodel.ai/?ref=JGDNqZl8">
         <img src="assets/partners/logos/openmodel.jpg" alt="OpenModel" width="150">
       </a>
@@ -157,7 +167,7 @@ cc-switch --app pi provider list        # 管理 Pi 供应商
 # 支持的应用：`claude`（默认）、`codex`、`gemini`、`opencode`、`hermes`、`openclaw`、`pi`
 ```
 
-需要在多个终端同时使用不同供应商时，请使用 `cc-switch start`。它只影响由该命令启动的 Claude 或 Codex 会话；`provider switch` 和 `use` 仍会切换全局供应商。在 TUI 的供应商页选中供应商后按 `o`，效果相同。
+需要在多个终端同时使用不同供应商时，请使用 `cc-switch start`。它只影响由该命令启动的 Claude 或 Codex 会话；`provider switch` 和 `use` 仍会切换全局供应商。在 macOS/Linux 上，也可以在 TUI 的供应商页选中供应商后按 `o`，效果相同。
 
 在 macOS/Linux 上，为 `start codex` 添加 `--shared-sessions`，即可共享当前配置的 Codex 目录中的会话、归档会话和 SQLite 历史索引。各供应商使用该目录下 `.cc-switch-launches/` 中独立、持久化的私有目录；Codex 会通过这些目录记录会话路径，因此请保留它们。不同供应商可以并行运行；同一供应商已有共享实例运行时，会拒绝第二次共享启动。原生 Codex 的会话写锁也会共享，因此切换供应商继续同一会话前，请先退出原会话。登录变更会回写到对应供应商，启动专用配置不会写回供应商设置。支持透传 `--model`、`resume` 和 `fork`；共享模式不支持 `--config`、`--profile` 和 `--oss` 覆盖。
 
@@ -169,9 +179,9 @@ cc-switch --app pi provider list        # 管理 Pi 供应商
 
 ## 📥 安装
 
-### 方法 1：快速安装（macOS / Linux）
+### 方法 1：快速安装
 
-> Windows 用户请参考下方手动安装。
+macOS / Linux：
 
 ```bash
 curl -fsSL https://github.com/SaladDay/cc-switch-cli/releases/latest/download/install.sh | bash
@@ -181,6 +191,23 @@ curl -fsSL https://github.com/SaladDay/cc-switch-cli/releases/latest/download/in
 
 - 如果目标文件已存在，安装脚本会在 TTY 中提示确认；在非交互环境中，只有设置 `CC_SWITCH_FORCE=1` 才会覆盖。
 - Linux 的 auto 模式固定使用静态 musl 构建，不会回退到 glibc。仅在明确需要且系统兼容时设置 `CC_SWITCH_LINUX_LIBC=glibc`。
+
+Windows（PowerShell，无需管理员权限）：
+
+```powershell
+irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+```
+
+默认将 `cc-switch.exe` 安装到 `%LOCALAPPDATA%\cc-switch`，并把该目录加入用户级 PATH。`CC_SWITCH_INSTALL_DIR` 和 `CC_SWITCH_FORCE` 的用法与上面相同，`CC_SWITCH_VERSION` 可安装指定版本。请在 PowerShell 中先设置再运行命令，例如不经确认直接覆盖，或固定版本：
+
+```powershell
+$env:CC_SWITCH_FORCE = '1'; irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+$env:CC_SWITCH_VERSION = 'v5.11.4'; irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+```
+
+这些变量会在当前 PowerShell 会话中一直生效；关闭窗口，或运行 `Remove-Item Env:CC_SWITCH_FORCE`（或 `Env:CC_SWITCH_VERSION`）即可清除。
+
+如果之前把 `cc-switch.exe` 复制到了 `C:\Windows\System32`，请删除那份副本（需要在管理员终端中操作），否则它会优先于新安装的版本被调用。
 
 <details>
 <summary>手动安装</summary>
@@ -236,10 +263,7 @@ sudo mv cc-switch /usr/local/bin/
 # 下载 zip 文件
 # https://github.com/saladday/cc-switch-cli/releases/latest/download/cc-switch-cli-windows-x64.zip
 
-# 解压后将 cc-switch.exe 移动到 PATH 目录，例如：
-move cc-switch.exe C:\Windows\System32\
-
-# 或者直接运行
+# 解压后将 cc-switch.exe 放到用户级 PATH 中的目录（例如 %LOCALAPPDATA%\cc-switch），或者直接运行
 .\cc-switch.exe
 ```
 
@@ -264,7 +288,8 @@ brew upgrade cc-switch-cli
 ### 方法 3：从源码构建
 
 **前提条件：**
-- Rust 1.85+（[通过 rustup 安装](https://rustup.rs/)）
+- [rustup](https://rustup.rs/) 会使用 [`src-tauri/rust-toolchain.toml`](src-tauri/rust-toolchain.toml) 中指定的 Rust 版本。
+- Windows 上请使用 MSVC Rust 工具链，并安装 Visual Studio C++ 生成工具。
 
 **构建：**
 ```bash
@@ -275,13 +300,16 @@ cargo build --release
 # 二进制位置：./target/release/cc-switch
 ```
 
-**安装到系统：**
-```bash
-# macOS/Linux
-sudo cp target/release/cc-switch /usr/local/bin/
+在 macOS/Linux 上，将可执行文件安装到系统目录：
 
-# Windows
-copy target\release\cc-switch.exe C:\Windows\System32\
+```bash
+sudo cp target/release/cc-switch /usr/local/bin/
+```
+
+在 Windows 上，可直接在 PowerShell 中运行构建产物：
+
+```powershell
+.\target\release\cc-switch.exe --version
 ```
 
 ---
@@ -686,7 +714,7 @@ cc-switch --app codex provider list
 
 ### 环境要求
 
-- **Rust**：1.85+（[rustup](https://rustup.rs/)）
+- **Rust**：[当前检出的版本要求](src-tauri/rust-toolchain.toml)（[rustup](https://rustup.rs/)）
 - **Cargo**：与 Rust 捆绑
 
 ### 开发命令
