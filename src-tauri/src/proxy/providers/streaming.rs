@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
+use super::codex_chat_common::{chat_content_segments, ChatContentSegment};
 use crate::proxy::response::StreamCompletion;
 use crate::proxy::sse::{append_utf8_safe, strip_sse_field, take_sse_block};
 
@@ -32,11 +33,71 @@ struct StreamChoice {
 #[derive(Debug, Deserialize)]
 struct Delta {
     #[serde(default)]
-    content: Option<String>,
+    content: Option<serde_json::Value>,
     #[serde(default, alias = "reasoning_content")]
     reasoning: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<DeltaToolCall>>,
+}
+
+fn emit_non_tool_content_segment(
+    block_type: &'static str,
+    text: &str,
+    current_type: &mut Option<&'static str>,
+    current_index: &mut Option<u32>,
+    next_index: &mut u32,
+) -> Vec<Bytes> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut frames = Vec::new();
+    if *current_type != Some(block_type) {
+        if let Some(index) = current_index.take() {
+            let event = json!({
+                "type": "content_block_stop",
+                "index": index
+            });
+            frames.push(Bytes::from(format!(
+                "event: content_block_stop\ndata: {}\n\n",
+                serde_json::to_string(&event).unwrap_or_default()
+            )));
+        }
+        let index = *next_index;
+        *next_index += 1;
+        let start_block = if block_type == "thinking" {
+            json!({ "type": "thinking", "thinking": "" })
+        } else {
+            json!({ "type": "text", "text": "" })
+        };
+        let event = json!({
+            "type": "content_block_start",
+            "index": index,
+            "content_block": start_block
+        });
+        frames.push(Bytes::from(format!(
+            "event: content_block_start\ndata: {}\n\n",
+            serde_json::to_string(&event).unwrap_or_default()
+        )));
+        *current_type = Some(block_type);
+        *current_index = Some(index);
+    }
+    if let Some(index) = *current_index {
+        let delta = if block_type == "thinking" {
+            json!({ "type": "thinking_delta", "thinking": text })
+        } else {
+            json!({ "type": "text_delta", "text": text })
+        };
+        let event = json!({
+            "type": "content_block_delta",
+            "index": index,
+            "delta": delta
+        });
+        frames.push(Bytes::from(format!(
+            "event: content_block_delta\ndata: {}\n\n",
+            serde_json::to_string(&event).unwrap_or_default()
+        )));
+    }
+    frames
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -314,53 +375,19 @@ fn convert_openai_sse_stream(
                             }
 
                             if let Some(content) = &choice.delta.content {
-                                if !content.is_empty() {
-                                    if current_non_tool_block_type != Some("text") {
-                                        if let Some(index) = current_non_tool_block_index.take() {
-                                            let event = json!({
-                                                "type": "content_block_stop",
-                                                "index": index
-                                            });
-                                            let sse_data = format!(
-                                                "event: content_block_stop\ndata: {}\n\n",
-                                                serde_json::to_string(&event).unwrap_or_default()
-                                            );
-                                            yield Ok(Bytes::from(sse_data));
-                                        }
-
-                                        let index = next_content_index;
-                                        next_content_index += 1;
-                                        let event = json!({
-                                            "type": "content_block_start",
-                                            "index": index,
-                                            "content_block": {
-                                                "type": "text",
-                                                "text": ""
-                                            }
-                                        });
-                                        let sse_data = format!(
-                                            "event: content_block_start\ndata: {}\n\n",
-                                            serde_json::to_string(&event).unwrap_or_default()
-                                        );
-                                        yield Ok(Bytes::from(sse_data));
-                                        current_non_tool_block_type = Some("text");
-                                        current_non_tool_block_index = Some(index);
-                                    }
-
-                                    if let Some(index) = current_non_tool_block_index {
-                                        let event = json!({
-                                            "type": "content_block_delta",
-                                            "index": index,
-                                            "delta": {
-                                                "type": "text_delta",
-                                                "text": content
-                                            }
-                                        });
-                                        let sse_data = format!(
-                                            "event: content_block_delta\ndata: {}\n\n",
-                                            serde_json::to_string(&event).unwrap_or_default()
-                                        );
-                                        yield Ok(Bytes::from(sse_data));
+                                for segment in chat_content_segments(content) {
+                                    let (block_type, text) = match segment {
+                                        ChatContentSegment::Thinking(text) => ("thinking", text),
+                                        ChatContentSegment::Text(text) => ("text", text),
+                                    };
+                                    for frame in emit_non_tool_content_segment(
+                                        block_type,
+                                        &text,
+                                        &mut current_non_tool_block_type,
+                                        &mut current_non_tool_block_index,
+                                        &mut next_content_index,
+                                    ) {
+                                        yield Ok(frame);
                                     }
                                 }
                             }
@@ -1569,5 +1596,50 @@ mod tests {
                 "content_block_stop",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_mistral_chunked_content_streams_thinking_and_text() {
+        let input = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"We \"}]}]}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"add\"}],\"closed\":true},{\"type\":\"text\",\"text\":\"39\"}]}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"content\":\"1\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let upstream = stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(input))]);
+        let converted = create_anthropic_sse_stream(upstream, StreamCompletion::default());
+        let bytes: Vec<Bytes> = converted.map(|item| item.unwrap()).collect().await;
+        let merged = String::from_utf8(bytes.concat()).unwrap();
+        let events: Vec<Value> = merged
+            .split("\n\n")
+            .filter_map(|frame| frame.lines().find_map(|line| line.strip_prefix("data: ")))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .collect();
+
+        let block_starts: Vec<&str> = events
+            .iter()
+            .filter(|event| {
+                event.get("type").and_then(Value::as_str) == Some("content_block_start")
+            })
+            .filter_map(|event| event.pointer("/content_block/type").and_then(Value::as_str))
+            .collect();
+        assert_eq!(block_starts, vec!["thinking", "text"]);
+        let thinking: String = events
+            .iter()
+            .filter(|event| {
+                event.pointer("/delta/type").and_then(Value::as_str) == Some("thinking_delta")
+            })
+            .filter_map(|event| event.pointer("/delta/thinking").and_then(Value::as_str))
+            .collect();
+        let text: String = events
+            .iter()
+            .filter(|event| {
+                event.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta")
+            })
+            .filter_map(|event| event.pointer("/delta/text").and_then(Value::as_str))
+            .collect();
+        assert_eq!(thinking, "We add");
+        assert_eq!(text, "391");
     }
 }

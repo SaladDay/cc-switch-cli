@@ -302,6 +302,15 @@ impl RequestForwarder {
                 mapped_body,
                 reasoning_config.as_ref(),
             )?;
+            let gemini_schema_tools =
+                super::super::providers::transform_codex_chat_gemini_schema::adapt_chat_tools_for_gemini(
+                    &mut chat_body,
+                );
+            if gemini_schema_tools > 0 {
+                log::debug!(
+                    "[Codex] Dropped non-string enums from {gemini_schema_tools} tool schema(s) for a Gemini model"
+                );
+            }
             super::super::providers::inject_codex_chat_prompt_cache_key(
                 provider,
                 &mut chat_body,
@@ -355,6 +364,16 @@ impl RequestForwarder {
                 adapter.transform_request(mapped_body, provider)?
             }
         } else {
+            if matches!(app_type, AppType::Codex)
+                && !provider.is_codex_official()
+                && super::super::providers::transform_codex_responses_reorder::normalize_tool_output_grouping(
+                    &mut mapped_body,
+                )
+            {
+                log::debug!(
+                    "[Codex] Regrouped interleaved item(s) out of parallel tool-call batch"
+                );
+            }
             mapped_body
         };
         let mut filtered_body = prepare_upstream_request_body(request_body);

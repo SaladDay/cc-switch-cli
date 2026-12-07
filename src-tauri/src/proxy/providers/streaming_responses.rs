@@ -508,6 +508,7 @@ fn convert_responses_sse_stream(
                                         let raw = data
                                             .get("arguments")
                                             .and_then(|value| value.as_str())
+                                            .filter(|value| !value.is_empty())
                                             .map(str::to_string)
                                             .unwrap_or_else(|| {
                                                 tool_args_by_index

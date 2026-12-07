@@ -5,9 +5,9 @@
 //! OpenAI-compatible Chat Completions endpoint.
 
 use super::codex_chat_common::{
-    append_reasoning_content, extract_reasoning_field_text, extract_reasoning_summary_text,
-    response_function_call_item, response_function_call_item_with_namespace,
-    split_leading_think_block,
+    append_reasoning_content, chat_thinking_part_text, extract_reasoning_field_text,
+    extract_reasoning_summary_text, response_function_call_item,
+    response_function_call_item_with_namespace, split_leading_think_block,
 };
 use crate::provider::CodexChatReasoningConfig;
 use crate::proxy::{
@@ -67,7 +67,221 @@ pub(crate) struct CodexToolContext {
     chat_tools: Vec<Value>,
     seen_chat_names: HashSet<String>,
     chat_name_to_spec: HashMap<String, CodexToolSpec>,
-    namespace_name_to_chat_name: HashMap<(String, String), String>,
+    identity_to_chat_name: HashMap<(Option<String>, String), String>,
+}
+
+enum PendingToolPayload {
+    Function { tool: Value },
+    Custom { tool: Value },
+    ToolSearch,
+}
+
+struct PendingCodexTool {
+    namespace: Option<String>,
+    name: String,
+    spec_kind: CodexToolKind,
+    preferred_chat_name: String,
+    payload: PendingToolPayload,
+}
+
+fn normalize_tool_namespace(namespace: Option<&str>) -> Option<String> {
+    namespace
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+}
+
+fn canonical_tool_identity_bytes(namespace: Option<&str>, name: &str) -> Vec<u8> {
+    match namespace {
+        Some(ns) => format!("{}:{ns}:{name}", ns.len()).into_bytes(),
+        None => format!("none::{name}").into_bytes(),
+    }
+}
+
+fn is_valid_chat_tool_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
+}
+
+fn sanitize_chat_tool_prefix(raw: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    for ch in raw.chars() {
+        if out.len() >= max_len {
+            break;
+        }
+        if is_valid_chat_tool_char(ch) {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() && max_len > 0 {
+        out.push('t');
+    }
+    out
+}
+
+fn disambiguated_chat_tool_name(namespace: Option<&str>, name: &str, attempt: usize) -> String {
+    let raw_candidate = match namespace {
+        Some(ns) => format!("{ns}__{name}"),
+        None => name.to_string(),
+    };
+    let hash = short_sha256_hex(&canonical_tool_identity_bytes(namespace, name));
+    let suffix = if attempt == 0 {
+        format!("__{hash}")
+    } else {
+        format!("__{hash}_{attempt}")
+    };
+    let prefix_len = CHAT_TOOL_NAME_MAX_LEN.saturating_sub(suffix.len());
+    let prefix = sanitize_chat_tool_prefix(&raw_candidate, prefix_len);
+    format!("{prefix}{suffix}")
+}
+
+fn build_custom_chat_tool(tool: &Value, chat_name: &str) -> Value {
+    let description = json!(responses_custom_tool_description(tool));
+    json!({
+        "type": "function",
+        "function": {
+            "name": chat_name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    CUSTOM_TOOL_INPUT_FIELD: {
+                        "type": "string",
+                        "description": CUSTOM_TOOL_INPUT_DESCRIPTION
+                    }
+                },
+                "required": [CUSTOM_TOOL_INPUT_FIELD]
+            }
+        }
+    })
+}
+
+fn build_tool_search_chat_tool(chat_name: &str) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": chat_name,
+            "description": "Search and load Codex tools, plugins, connectors, and MCP namespaces for the current task.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query for tools or connectors to load."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of tool groups to return."
+                    }
+                },
+                "required": ["query"]
+            }
+        }
+    })
+}
+
+fn collect_response_tool(
+    tool: &Value,
+    seen_identities: &mut HashSet<(Option<String>, String)>,
+    out: &mut Vec<PendingCodexTool>,
+) {
+    match tool {
+        Value::String(name) => {
+            collect_response_tool(
+                &json!({
+                    "type": "custom",
+                    "name": name
+                }),
+                seen_identities,
+                out,
+            );
+        }
+        Value::Object(_) => match tool.get("type").and_then(|v| v.as_str()) {
+            Some("function") => {
+                let Some(name) = responses_tool_name(tool) else {
+                    return;
+                };
+                if !seen_identities.insert((None, name.clone())) {
+                    return;
+                }
+                out.push(PendingCodexTool {
+                    namespace: None,
+                    preferred_chat_name: name.clone(),
+                    name,
+                    spec_kind: CodexToolKind::Function,
+                    payload: PendingToolPayload::Function { tool: tool.clone() },
+                });
+            }
+            Some("custom") => {
+                let Some(name) = responses_tool_name(tool) else {
+                    return;
+                };
+                if !seen_identities.insert((None, name.clone())) {
+                    return;
+                }
+                out.push(PendingCodexTool {
+                    namespace: None,
+                    preferred_chat_name: name.clone(),
+                    name,
+                    spec_kind: CodexToolKind::Custom,
+                    payload: PendingToolPayload::Custom { tool: tool.clone() },
+                });
+            }
+            Some("tool_search") => {
+                let name = TOOL_SEARCH_PROXY_NAME.to_string();
+                if !seen_identities.insert((None, name.clone())) {
+                    return;
+                }
+                out.push(PendingCodexTool {
+                    namespace: None,
+                    preferred_chat_name: name.clone(),
+                    name,
+                    spec_kind: CodexToolKind::ToolSearch,
+                    payload: PendingToolPayload::ToolSearch,
+                });
+            }
+            Some("namespace") => {
+                let Some(namespace) =
+                    normalize_tool_namespace(tool.get("name").and_then(|v| v.as_str()))
+                else {
+                    return;
+                };
+                let Some(children) = tool
+                    .get("tools")
+                    .or_else(|| tool.get("children"))
+                    .and_then(|v| v.as_array())
+                else {
+                    return;
+                };
+
+                for child in children {
+                    if child.get("type").and_then(|v| v.as_str()) != Some("function") {
+                        continue;
+                    }
+                    let Some(name) = responses_tool_name(child) else {
+                        continue;
+                    };
+                    let ns = Some(namespace.clone());
+                    if !seen_identities.insert((ns.clone(), name.clone())) {
+                        continue;
+                    }
+                    let preferred_chat_name = flatten_namespace_tool_name(&namespace, &name);
+                    out.push(PendingCodexTool {
+                        namespace: ns,
+                        name,
+                        spec_kind: CodexToolKind::Namespace,
+                        preferred_chat_name,
+                        payload: PendingToolPayload::Function {
+                            tool: child.clone(),
+                        },
+                    });
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
 }
 
 impl CodexToolContext {
@@ -89,167 +303,115 @@ impl CodexToolContext {
         name: &str,
         namespace: Option<&str>,
     ) -> String {
-        if let Some(namespace) = namespace.filter(|value| !value.is_empty()) {
+        let normalized_ns = normalize_tool_namespace(namespace);
+        let trimmed_name = name.trim();
+        if !trimmed_name.is_empty() {
             if let Some(chat_name) = self
-                .namespace_name_to_chat_name
-                .get(&(namespace.to_string(), name.to_string()))
+                .identity_to_chat_name
+                .get(&(normalized_ns.clone(), trimmed_name.to_string()))
             {
                 return chat_name.clone();
             }
-            return flatten_namespace_tool_name(namespace, name);
+        }
+
+        if let Some(ns) = normalized_ns.as_deref() {
+            return flatten_namespace_tool_name(ns, trimmed_name);
+        }
+
+        if trimmed_name.len() > CHAT_TOOL_NAME_MAX_LEN {
+            return disambiguated_chat_tool_name(None, trimmed_name, 0);
         }
 
         name.to_string()
     }
 
-    fn add_chat_tool(&mut self, chat_name: String, spec: CodexToolSpec, chat_tool: Value) {
-        if chat_name.trim().is_empty() || self.seen_chat_names.contains(&chat_name) {
-            return;
+    fn register_pending_tools(&mut self, pending: Vec<PendingCodexTool>) {
+        let mut preferred_counts: HashMap<String, usize> = HashMap::new();
+        for item in &pending {
+            *preferred_counts
+                .entry(item.preferred_chat_name.clone())
+                .or_insert(0) += 1;
         }
-        self.seen_chat_names.insert(chat_name.clone());
-        if let Some(namespace) = spec.namespace.as_ref() {
-            self.namespace_name_to_chat_name
-                .insert((namespace.clone(), spec.name.clone()), chat_name.clone());
+
+        let mut assigned_names: Vec<Option<String>> = vec![None; pending.len()];
+
+        for (idx, item) in pending.iter().enumerate() {
+            let count = preferred_counts
+                .get(&item.preferred_chat_name)
+                .copied()
+                .unwrap_or(0);
+            let keeps_preferred = !item.preferred_chat_name.trim().is_empty()
+                && item.preferred_chat_name.len() <= CHAT_TOOL_NAME_MAX_LEN
+                && (count == 1 || item.namespace.is_none())
+                && !self.seen_chat_names.contains(&item.preferred_chat_name);
+            if keeps_preferred {
+                self.seen_chat_names
+                    .insert(item.preferred_chat_name.clone());
+                assigned_names[idx] = Some(item.preferred_chat_name.clone());
+            }
         }
-        self.chat_name_to_spec.insert(chat_name, spec);
-        self.chat_tools.push(chat_tool);
-    }
 
-    fn add_function_tool(&mut self, tool: &Value, namespace: Option<&str>) {
-        let Some(original_name) = responses_tool_name(tool) else {
-            return;
-        };
-        let chat_name = namespace
-            .map(|namespace| flatten_namespace_tool_name(namespace, &original_name))
-            .unwrap_or_else(|| original_name.clone());
-
-        let Some(chat_tool) = responses_function_tool_to_chat_tool(tool, &chat_name) else {
-            return;
-        };
-        let spec = CodexToolSpec {
-            kind: if namespace.is_some() {
-                CodexToolKind::Namespace
-            } else {
-                CodexToolKind::Function
-            },
-            name: original_name,
-            namespace: namespace.map(ToString::to_string),
-        };
-        self.add_chat_tool(chat_name, spec, chat_tool);
-    }
-
-    fn add_custom_tool(&mut self, tool: &Value) {
-        let Some(name) = responses_tool_name(tool) else {
-            return;
-        };
-        let description = json!(responses_custom_tool_description(tool));
-        let chat_tool = json!({
-            "type": "function",
-            "function": {
-                "name": name,
-                "description": description,
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        CUSTOM_TOOL_INPUT_FIELD: {
-                            "type": "string",
-                            "description": CUSTOM_TOOL_INPUT_DESCRIPTION
-                        }
-                    },
-                    "required": [CUSTOM_TOOL_INPUT_FIELD]
+        for (idx, item) in pending.iter().enumerate() {
+            if assigned_names[idx].is_some() {
+                continue;
+            }
+            let mut attempt = 0usize;
+            let chat_name = loop {
+                let candidate =
+                    disambiguated_chat_tool_name(item.namespace.as_deref(), &item.name, attempt);
+                if self.seen_chat_names.insert(candidate.clone()) {
+                    break candidate;
                 }
-            }
-        });
-        let spec = CodexToolSpec {
-            kind: CodexToolKind::Custom,
-            name: name.clone(),
-            namespace: None,
-        };
-        self.add_chat_tool(name, spec, chat_tool);
-    }
-
-    fn add_tool_search_tool(&mut self) {
-        let chat_tool = json!({
-            "type": "function",
-            "function": {
-                "name": TOOL_SEARCH_PROXY_NAME,
-                "description": "Search and load Codex tools, plugins, connectors, and MCP namespaces for the current task.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "Search query for tools or connectors to load."
-                        },
-                        "limit": {
-                            "type": "integer",
-                            "description": "Maximum number of tool groups to return."
-                        }
-                    },
-                    "required": ["query"]
-                }
-            }
-        });
-        let spec = CodexToolSpec {
-            kind: CodexToolKind::ToolSearch,
-            name: TOOL_SEARCH_PROXY_NAME.to_string(),
-            namespace: None,
-        };
-        self.add_chat_tool(TOOL_SEARCH_PROXY_NAME.to_string(), spec, chat_tool);
-    }
-
-    fn add_namespace_tool(&mut self, namespace_tool: &Value) {
-        let Some(namespace) = namespace_tool.get("name").and_then(|v| v.as_str()) else {
-            return;
-        };
-        let Some(children) = namespace_tool
-            .get("tools")
-            .or_else(|| namespace_tool.get("children"))
-            .and_then(|v| v.as_array())
-        else {
-            return;
-        };
-
-        for child in children {
-            if child.get("type").and_then(|v| v.as_str()) == Some("function") {
-                self.add_function_tool(child, Some(namespace));
-            }
+                attempt += 1;
+            };
+            assigned_names[idx] = Some(chat_name);
         }
-    }
 
-    fn add_response_tool(&mut self, tool: &Value) {
-        match tool {
-            Value::String(name) => {
-                self.add_custom_tool(&json!({
-                    "type": "custom",
-                    "name": name
-                }));
-            }
-            Value::Object(_) => match tool.get("type").and_then(|v| v.as_str()) {
-                Some("function") => self.add_function_tool(tool, None),
-                Some("custom") => self.add_custom_tool(tool),
-                Some("tool_search") => self.add_tool_search_tool(),
-                Some("namespace") => self.add_namespace_tool(tool),
-                _ => {}
-            },
-            _ => {}
+        for (item, maybe_chat_name) in pending.into_iter().zip(assigned_names) {
+            let Some(chat_name) = maybe_chat_name else {
+                continue;
+            };
+            let chat_tool = match &item.payload {
+                PendingToolPayload::Function { tool } => {
+                    let Some(chat_tool) = responses_function_tool_to_chat_tool(tool, &chat_name)
+                    else {
+                        continue;
+                    };
+                    chat_tool
+                }
+                PendingToolPayload::Custom { tool } => build_custom_chat_tool(tool, &chat_name),
+                PendingToolPayload::ToolSearch => build_tool_search_chat_tool(&chat_name),
+            };
+            let identity = (item.namespace.clone(), item.name.clone());
+            let spec = CodexToolSpec {
+                kind: item.spec_kind,
+                name: item.name,
+                namespace: item.namespace,
+            };
+            self.identity_to_chat_name
+                .insert(identity, chat_name.clone());
+            self.chat_name_to_spec.insert(chat_name, spec);
+            self.chat_tools.push(chat_tool);
         }
     }
 }
 
 pub(crate) fn build_codex_tool_context_from_request(body: &Value) -> CodexToolContext {
     let mut context = CodexToolContext::default();
+    let mut seen_identities: HashSet<(Option<String>, String)> = HashSet::new();
+    let mut pending: Vec<PendingCodexTool> = Vec::new();
 
     if let Some(tools) = body.get("tools").and_then(|v| v.as_array()) {
         for tool in tools {
-            context.add_response_tool(tool);
+            collect_response_tool(tool, &mut seen_identities, &mut pending);
         }
     }
 
     if let Some(input) = body.get("input") {
-        collect_input_declared_tools(input, &mut context);
+        collect_input_declared_tools(input, &mut seen_identities, &mut pending);
     }
 
+    context.register_pending_tools(pending);
     context
 }
 
@@ -286,7 +448,11 @@ pub fn responses_to_chat_completions_with_reasoning(
     if let Some(input) = body.get("input") {
         append_responses_input_as_chat_messages(input, &mut messages, &tool_context)?;
     }
-    let messages = collapse_system_messages_to_head(messages);
+    let mut messages = collapse_system_messages_to_head(messages);
+    let dropped = drop_empty_user_messages(&mut messages);
+    if dropped > 0 {
+        log::debug!("[Codex Chat] Dropped {dropped} empty user message(s)");
+    }
     result["messages"] = json!(messages);
 
     let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("");
@@ -564,6 +730,21 @@ fn collapse_system_messages_to_head(messages: Vec<Value>) -> Vec<Value> {
     out
 }
 
+fn drop_empty_user_messages(messages: &mut Vec<Value>) -> usize {
+    let before = messages.len();
+    messages.retain(|message| {
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            return true;
+        }
+        match message.get("content") {
+            Some(Value::String(text)) => !text.is_empty(),
+            Some(Value::Array(parts)) => !parts.is_empty(),
+            _ => true,
+        }
+    });
+    before - messages.len()
+}
+
 fn instruction_text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -669,7 +850,10 @@ fn append_responses_item_as_chat_message(
         }
         Some("custom_tool_call") => {
             append_unique_pending_reasoning(pending_reasoning, responses_item_reasoning_text(item));
-            pending_tool_calls.push(responses_custom_tool_call_to_chat_tool_call(item));
+            pending_tool_calls.push(responses_custom_tool_call_to_chat_tool_call(
+                item,
+                tool_context,
+            ));
         }
         Some("tool_search_call") => {
             append_unique_pending_reasoning(pending_reasoning, responses_item_reasoning_text(item));
@@ -1267,11 +1451,15 @@ fn responses_content_to_chat_content(_role: &str, content: &Value) -> Value {
 /// private-extension carrier). The xAI Responses passthrough already promotes
 /// the same carriers (`promote_additional_tools`); the Chat and Anthropic
 /// converters go through this registry so they keep the carried tools too.
-fn collect_input_declared_tools(value: &Value, context: &mut CodexToolContext) {
+fn collect_input_declared_tools(
+    value: &Value,
+    seen_identities: &mut HashSet<(Option<String>, String)>,
+    out: &mut Vec<PendingCodexTool>,
+) {
     match value {
         Value::Array(items) => {
             for item in items {
-                collect_input_declared_tools(item, context);
+                collect_input_declared_tools(item, seen_identities, out);
             }
         }
         Value::Object(obj) => {
@@ -1281,12 +1469,12 @@ fn collect_input_declared_tools(value: &Value, context: &mut CodexToolContext) {
             ) {
                 if let Some(tools) = obj.get("tools").and_then(|v| v.as_array()) {
                     for tool in tools {
-                        context.add_response_tool(tool);
+                        collect_response_tool(tool, seen_identities, out);
                     }
                 }
             }
             for value in obj.values() {
-                collect_input_declared_tools(value, context);
+                collect_input_declared_tools(value, seen_identities, out);
             }
         }
         _ => {}
@@ -1345,15 +1533,83 @@ fn normalize_function_parameters(params: Option<&Value>) -> Value {
         Some(Value::Object(obj)) => Value::Object(obj.clone()),
         _ => json!({"type": "object", "properties": {}}),
     };
-    if let Some(obj) = params.as_object_mut() {
-        match obj.get("type").and_then(|v| v.as_str()) {
-            Some("object") => {}
-            _ => {
-                obj.insert("type".to_string(), json!("object"));
+    sanitize_parameter_schema(&mut params, true);
+    params
+}
+
+fn sanitize_parameter_schema(schema: &mut Value, is_root: bool) {
+    let Value::Object(obj) = schema else {
+        return;
+    };
+
+    obj.remove("encrypted");
+
+    if is_root && obj.get("type").and_then(Value::as_str) != Some("object") {
+        obj.insert("type".to_string(), json!("object"));
+    }
+
+    let invalid_required = obj
+        .get("required")
+        .is_some_and(|required| !required.is_array());
+    let strict_object_without_required = obj.get("required").is_none()
+        && obj.get("additionalProperties") == Some(&Value::Bool(false));
+    if invalid_required || strict_object_without_required {
+        obj.insert("required".to_string(), json!([]));
+    }
+
+    for key in [
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+        "dependencies",
+    ] {
+        if let Some(children) = obj.get_mut(key).and_then(Value::as_object_mut) {
+            for child in children.values_mut() {
+                sanitize_parameter_schema_value(child, false);
             }
         }
     }
-    params
+
+    for key in [
+        "items",
+        "additionalItems",
+        "contains",
+        "propertyNames",
+        "additionalProperties",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+        "contentSchema",
+        "not",
+        "if",
+        "then",
+        "else",
+    ] {
+        if let Some(child) = obj.get_mut(key) {
+            sanitize_parameter_schema_value(child, false);
+        }
+    }
+
+    for key in ["prefixItems", "allOf", "anyOf", "oneOf"] {
+        if let Some(children) = obj.get_mut(key).and_then(Value::as_array_mut) {
+            for child in children {
+                sanitize_parameter_schema_value(child, false);
+            }
+        }
+    }
+}
+
+fn sanitize_parameter_schema_value(value: &mut Value, is_root: bool) {
+    match value {
+        Value::Object(_) => sanitize_parameter_schema(value, is_root),
+        Value::Array(children) => {
+            for child in children {
+                sanitize_parameter_schema_value(child, false);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn responses_function_tool_to_chat_tool(tool: &Value, chat_name: &str) -> Option<Value> {
@@ -1421,20 +1677,24 @@ fn responses_function_call_to_chat_tool_call(
     })
 }
 
-fn responses_custom_tool_call_to_chat_tool_call(item: &Value) -> Value {
+fn responses_custom_tool_call_to_chat_tool_call(
+    item: &Value,
+    tool_context: &CodexToolContext,
+) -> Value {
     let call_id = item
         .get("call_id")
         .or_else(|| item.get("id"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let chat_name = tool_context.chat_name_for_response_function(name, None);
     let input = item.get("input").cloned().unwrap_or_else(|| json!(""));
 
     json!({
         "id": call_id,
         "type": "function",
         "function": {
-            "name": name,
+            "name": chat_name,
             "arguments": canonical_json_string(&json!({ CUSTOM_TOOL_INPUT_FIELD: input }))
         }
     })
@@ -1484,10 +1744,11 @@ fn responses_tool_choice_to_chat(tool_choice: &Value, tool_context: &CodexToolCo
         }
         Value::Object(obj) if obj.get("type").and_then(|v| v.as_str()) == Some("custom") => {
             let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let chat_name = tool_context.chat_name_for_response_function(name, None);
             json!({
                 "type": "function",
                 "function": {
-                    "name": name
+                    "name": chat_name
                 }
             })
         }
@@ -1562,6 +1823,7 @@ pub(crate) fn chat_completion_to_response_with_context(
     let created_at = body.get("created").and_then(|v| v.as_u64()).unwrap_or(0);
     let finish_reason = choice.get("finish_reason").and_then(|v| v.as_str());
 
+    let (status, incomplete_reason) = chat_response_status(finish_reason);
     let reasoning = chat_reasoning_text(message);
     let mut output = Vec::new();
     if let Some(reasoning_item) =
@@ -1578,21 +1840,34 @@ pub(crate) fn chat_completion_to_response_with_context(
         tool_context,
     ));
 
+    if incomplete_reason.is_none()
+        && reasoning.is_some()
+        && !output.iter().any(is_actionable_response_item)
+    {
+        return Err(ProxyError::TransformError(
+            "Upstream returned reasoning without any assistant message or tool call".to_string(),
+        ));
+    }
+
     let mut response = json!({
         "id": response_id,
         "object": "response",
         "created_at": created_at,
-        "status": response_status_from_finish_reason(finish_reason),
+        "status": status,
         "model": model,
         "output": output,
         "usage": chat_usage_to_responses_usage(body.get("usage"))
     });
 
-    if finish_reason == Some("length") {
-        response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+    if let Some(reason) = incomplete_reason {
+        response["incomplete_details"] = json!({ "reason": reason });
     }
 
     Ok(response)
+}
+
+pub(crate) fn chat_reasoning_item_id(response_id: &str, output_index: u32) -> String {
+    format!("rs_{response_id}_{output_index}")
 }
 
 fn chat_reasoning_to_response_output_item(
@@ -1605,7 +1880,7 @@ fn chat_reasoning_to_response_output_item(
     }
 
     Some(json!({
-        "id": format!("rs_{response_id}"),
+        "id": chat_reasoning_item_id(response_id, 0),
         "type": "reasoning",
         "summary": [{
             "type": "summary_text",
@@ -1624,6 +1899,15 @@ fn chat_reasoning_text(message: &Value) -> Option<String> {
             if !reasoning.is_empty() {
                 return Some(reasoning);
             }
+        }
+    } else if let Some(parts) = message.get("content").and_then(|v| v.as_array()) {
+        let thinking: String = parts
+            .iter()
+            .filter(|part| part.get("type").and_then(|v| v.as_str()) == Some("thinking"))
+            .filter_map(chat_thinking_part_text)
+            .collect();
+        if !thinking.is_empty() {
+            return Some(thinking);
         }
     }
 
@@ -1688,7 +1972,7 @@ fn chat_message_to_response_output_item(message: &Value, response_id: &str) -> O
     }
 
     Some(json!({
-        "id": format!("{response_id}_msg"),
+        "id": response_message_item_id(response_id),
         "type": "message",
         "status": "completed",
         "role": "assistant",
@@ -1972,10 +2256,40 @@ pub(crate) fn response_id_from_chat_id(id: Option<&str>) -> String {
     }
 }
 
-pub(crate) fn response_status_from_finish_reason(finish_reason: Option<&str>) -> &'static str {
+pub(crate) fn response_message_item_id(response_id: &str) -> String {
+    let suffix = response_id.strip_prefix("resp_").unwrap_or(response_id);
+    format!("msg_{suffix}")
+}
+
+pub(crate) fn response_message_item_id_indexed(
+    response_id: &str,
+    output_index: impl std::fmt::Display,
+) -> String {
+    format!("{}_{output_index}", response_message_item_id(response_id))
+}
+
+pub(crate) fn chat_response_status(
+    finish_reason: Option<&str>,
+) -> (&'static str, Option<&'static str>) {
     match finish_reason {
-        Some("length") => "incomplete",
-        _ => "completed",
+        Some("length") => ("incomplete", Some("max_output_tokens")),
+        Some("content_filter") => ("incomplete", Some("content_filter")),
+        _ => ("completed", None),
+    }
+}
+
+pub(crate) fn is_actionable_response_item(item: &Value) -> bool {
+    match item["type"].as_str() {
+        Some("message") => item["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part.get("text")
+                    .or_else(|| part.get("refusal"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty())
+            })
+        }),
+        Some("function_call" | "custom_tool_call" | "tool_search_call") => true,
+        _ => false,
     }
 }
 
@@ -2110,8 +2424,12 @@ mod tests {
                     item["content"] = content;
                 }
                 let result = convert_test_input(vec![item]);
-                assert_eq!(result["messages"][0]["role"], role);
-                assert_eq!(result["messages"][0].get("content"), Some(&json!("")));
+                if role == "user" {
+                    assert_eq!(result["messages"], json!([]));
+                } else {
+                    assert_eq!(result["messages"][0]["role"], "assistant");
+                    assert_eq!(result["messages"][0].get("content"), Some(&json!("")));
+                }
             }
         }
     }
@@ -4657,5 +4975,98 @@ mod tests {
         assert_eq!(messages[1]["reasoning_content"], "round 1 reasoning");
         assert_eq!(messages[11]["content"], "Build fixed.");
         assert!(messages[11].get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn empty_user_messages_from_compacted_media_only_input_are_dropped() {
+        let input = json!({
+            "model": "agnes-2.5-flash",
+            "instructions": "Instructions.",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": ""}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix the bug."}]},
+                {"type": "message", "role": "user", "content": []},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Summary."}]}
+            ]
+        });
+        let result = responses_to_chat_completions(input).unwrap();
+        let messages = result["messages"].as_array().unwrap();
+
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["content"], "Fix the bug.");
+        assert_eq!(messages[2]["content"], "Summary.");
+    }
+
+    #[test]
+    fn normalize_function_parameters_cleans_required_null_and_encrypted() {
+        let params = json!({
+            "type": "object",
+            "properties": {
+                "message": { "type": "string", "encrypted": true }
+            },
+            "required": null,
+            "additionalProperties": false
+        });
+        let normalized = normalize_function_parameters(Some(&params));
+        assert_eq!(normalized["required"], json!([]));
+        assert!(normalized["properties"]["message"]
+            .get("encrypted")
+            .is_none());
+    }
+
+    #[test]
+    fn message_and_reasoning_item_ids_avoid_official_lookup_shapes() {
+        assert_eq!(
+            response_message_item_id("resp_chatcmpl_1"),
+            "msg_chatcmpl_1"
+        );
+        assert_eq!(
+            response_message_item_id_indexed("resp_msg_1", 0),
+            "msg_msg_1_0"
+        );
+        assert_eq!(
+            chat_reasoning_item_id("resp_dba7d7f2a5431337cbcef8bcb6e27b76", 0),
+            "rs_resp_dba7d7f2a5431337cbcef8bcb6e27b76_0"
+        );
+    }
+
+    #[test]
+    fn chat_completion_to_response_reads_mistral_thinking_chunks_and_rejects_reasoning_only() {
+        let mistral = json!({
+            "id": "c1",
+            "model": "mistral-large-4",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": [{"type": "text", "text": "Plan"}]},
+                        {"type": "text", "text": "Answer"}
+                    ]
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let res = chat_completion_to_response_with_context(mistral, &CodexToolContext::default())
+            .unwrap();
+        assert_eq!(res["output"][0]["type"], "reasoning");
+        assert_eq!(res["output"][0]["summary"][0]["text"], "Plan");
+        assert_eq!(res["output"][1]["type"], "message");
+        assert_eq!(res["output"][1]["id"], "msg_c1");
+        assert_eq!(res["output"][1]["content"][0]["text"], "Answer");
+
+        let reasoning_only = json!({
+            "id": "c2",
+            "model": "gemini-4-argon",
+            "choices": [{
+                "message": { "role": "assistant", "reasoning_content": "Only thinking" },
+                "finish_reason": "stop"
+            }]
+        });
+        assert!(chat_completion_to_response_with_context(
+            reasoning_only,
+            &CodexToolContext::default()
+        )
+        .is_err());
     }
 }
