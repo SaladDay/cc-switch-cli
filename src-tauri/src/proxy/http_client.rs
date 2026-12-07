@@ -193,6 +193,7 @@ fn direct_no_redirect_client() -> Result<Client, String> {
     Ok(DIRECT_NO_REDIRECT_CLIENT.get().cloned().unwrap_or(client))
 }
 
+#[cfg(test)]
 pub(crate) fn upstream_for_url(url: &str) -> (Option<String>, Client) {
     if is_loopback_url(url) {
         return (None, direct_client());
@@ -410,15 +411,6 @@ fn build_proxy_url_from_config(config: &ProviderProxyConfig) -> Option<String> {
     }
 
     Some(format!("{proxy_type}://{host}:{port}"))
-}
-
-pub fn build_client_for_provider(proxy_config: Option<&ProviderProxyConfig>) -> Option<Client> {
-    if is_proxy_enabled() {
-        return Some(get());
-    }
-    let config = proxy_config.filter(|config| config.enabled)?;
-    let proxy_url = build_proxy_url_from_config(config)?;
-    build_provider_proxy_client(&proxy_url)
 }
 
 fn build_provider_proxy_client(proxy_url: &str) -> Option<Client> {

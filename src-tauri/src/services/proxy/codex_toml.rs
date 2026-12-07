@@ -88,6 +88,7 @@ pub(super) fn remove_loopback_base_url_from_toml(toml_str: &str) -> String {
     doc.to_string()
 }
 
+#[cfg(test)]
 pub(super) fn is_loopback_proxy_url(url: &str) -> bool {
     url.contains("127.0.0.1") || url.contains("localhost") || url.contains("[::1]")
 }

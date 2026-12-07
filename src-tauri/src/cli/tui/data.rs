@@ -1372,17 +1372,6 @@ pub(crate) fn load_usage_pricing_data_from_state_for_range(
     })
 }
 
-pub(crate) fn load_usage_log_page_from_state(
-    state: &AppState,
-    app_type: &AppType,
-    range: UsageRangePreset,
-    cursor: Option<&UsageLogCursor>,
-    direction: UsageLogPageDirection,
-    limit: usize,
-) -> Result<UsageLogPage, AppError> {
-    load_usage_log_page_from_database(&state.db, app_type, range, cursor, direction, limit)
-}
-
 pub(crate) fn load_usage_log_page_from_database(
     db: &crate::Database,
     app_type: &AppType,
@@ -1406,15 +1395,6 @@ pub(crate) fn load_usage_log_page_from_database(
         direction,
         limit,
     )
-}
-
-pub(crate) fn load_usage_log_detail_from_state(
-    state: &AppState,
-    app_type: &AppType,
-    range: UsageRangePreset,
-    rowid: i64,
-) -> Result<Option<UsageLogRow>, AppError> {
-    load_usage_log_detail_from_database(&state.db, app_type, range, rowid)
 }
 
 pub(crate) fn load_usage_log_detail_from_database(

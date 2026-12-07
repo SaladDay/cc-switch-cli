@@ -590,7 +590,6 @@ pub(crate) struct RawCodexResetCredit {
 #[derive(Deserialize)]
 struct RawCodexResetCreditsResponse {
     credits: Option<Vec<RawCodexResetCredit>>,
-    available_count: Option<usize>,
 }
 
 pub(crate) fn filter_and_sort_codex_reset_credits(

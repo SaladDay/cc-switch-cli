@@ -92,6 +92,7 @@ impl McpAddFormState {
         form
     }
 
+    #[cfg(test)]
     pub fn from_server(server: &McpServer) -> Self {
         Self::from_shared_server(Arc::new(server.clone()))
     }

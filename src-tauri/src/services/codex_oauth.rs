@@ -142,10 +142,6 @@ impl CodexOAuthService {
             .await
     }
 
-    pub async fn get_valid_token() -> Result<String, CodexOAuthError> {
-        Self::manager().get_valid_token().await
-    }
-
     pub async fn default_account_id() -> Option<String> {
         Self::manager().default_account_id().await
     }

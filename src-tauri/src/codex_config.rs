@@ -39,6 +39,7 @@ pub enum CodexCatalogToolProfile {
     Anthropic,
 }
 
+#[cfg(test)]
 impl CodexCatalogToolProfile {
     pub fn from_api_format(api_format: Option<&str>) -> Self {
         match api_format {
@@ -1219,6 +1220,7 @@ fn build_simplified_catalog_from_texts(config_text: &str, catalog_text: &str) ->
     Some(json!({ "models": entries }))
 }
 
+#[cfg(test)]
 pub fn write_codex_provider_live_with_catalog(
     settings: &Value,
     category: Option<&str>,
@@ -1572,39 +1574,6 @@ pub fn strip_codex_unified_session_bucket_from_settings(
     Ok(())
 }
 
-/// Backfill helper: strip `[mcp_servers]` from a live `{ auth, config }`
-/// settings object before it is stored back to the DB.
-pub fn strip_codex_mcp_servers_from_settings(settings: &mut Value) -> Result<(), AppError> {
-    let Some(config_text) = settings
-        .get("config")
-        .and_then(|value| value.as_str())
-        .map(str::to_string)
-    else {
-        return Ok(());
-    };
-    if !config_text.contains("mcp") {
-        return Ok(());
-    }
-    let mut doc = config_text
-        .parse::<DocumentMut>()
-        .map_err(|e| AppError::Message(format!("Invalid Codex config.toml: {e}")))?;
-    let mut changed = doc.as_table_mut().remove("mcp_servers").is_some();
-    if let Some(mcp_tbl) = doc.get_mut("mcp").and_then(|item| item.as_table_like_mut()) {
-        if mcp_tbl.remove("servers").is_some() {
-            changed = true;
-        }
-        if mcp_tbl.is_empty() {
-            doc.as_table_mut().remove("mcp");
-        }
-    }
-    if changed {
-        if let Some(obj) = settings.as_object_mut() {
-            obj.insert("config".to_string(), Value::String(doc.to_string()));
-        }
-    }
-    Ok(())
-}
-
 /// Route a Codex live write between full auth+config or config-only.
 ///
 /// Official providers with usable login material own `auth.json`. Third-party
@@ -1622,22 +1591,6 @@ pub fn write_codex_provider_live_config_only_with_catalog(
     let live_config =
         prepare_codex_provider_live_config(auth, prepared_config.as_deref().unwrap_or(""))?;
     write_codex_live_config_atomic(Some(&live_config))
-}
-
-pub fn write_codex_live_for_provider(
-    category: Option<&str>,
-    auth: &Value,
-    config_text: Option<&str>,
-) -> Result<(), AppError> {
-    let plan = crate::services::provider::codex_live::prepare(
-        category == Some("official"),
-        auth,
-        config_text.unwrap_or_default(),
-        &[],
-        None,
-        None,
-    )?;
-    crate::services::provider::codex_live::apply(&plan, None, None)
 }
 
 /// Build the live Codex config for provider switching.

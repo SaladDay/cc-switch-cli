@@ -1,3 +1,4 @@
+#[cfg(test)]
 use serde_json::Value;
 
 const ONE_M_CONTEXT_MARKER: &str = "[1m]";
@@ -35,6 +36,7 @@ pub(crate) fn resolve_image_input_capability(
 
 /// Resolve a model's image-input capability from the provider settings shapes
 /// accepted by the proxy (`modelCatalog.models`, `modelCatalog`, or `models`).
+#[cfg(test)]
 pub(crate) fn image_input_capability_from_settings(
     settings: &Value,
     model: &str,
@@ -110,6 +112,7 @@ pub(crate) fn is_confirmed_text_only_model(model: &str) -> bool {
     CONFIRMED_TAILS.contains(&tail)
 }
 
+#[cfg(test)]
 fn declared_model_image_support(settings: &Value, model: &str) -> Option<bool> {
     [
         settings
@@ -123,6 +126,7 @@ fn declared_model_image_support(settings: &Value, model: &str) -> Option<bool> {
     .find_map(|value| declared_model_image_support_in_value(value, model))
 }
 
+#[cfg(test)]
 fn declared_model_image_support_in_value(value: &Value, model: &str) -> Option<bool> {
     if let Some(models) = value.as_array() {
         return models.iter().find_map(|entry| {
@@ -136,6 +140,7 @@ fn declared_model_image_support_in_value(value: &Value, model: &str) -> Option<b
     })
 }
 
+#[cfg(test)]
 fn explicit_image_support(entry: &Value) -> Option<bool> {
     if let Some(value) = entry
         .get("supportsImage")
@@ -157,6 +162,7 @@ fn explicit_image_support(entry: &Value) -> Option<bool> {
     .find_map(input_modalities_support_image)
 }
 
+#[cfg(test)]
 fn input_modalities_support_image(value: &Value) -> Option<bool> {
     let modalities = value.as_array()?;
     Some(modalities.iter().any(|item| {
@@ -166,6 +172,7 @@ fn input_modalities_support_image(value: &Value) -> Option<bool> {
     }))
 }
 
+#[cfg(test)]
 fn model_entry_matches(entry: &Value, key: Option<&str>, model: &str) -> bool {
     key.is_some_and(|key| model_ids_match(key, model))
         || ["model", "id", "name"]
@@ -174,6 +181,7 @@ fn model_entry_matches(entry: &Value, key: Option<&str>, model: &str) -> bool {
             .any(|candidate| model_ids_match(candidate, model))
 }
 
+#[cfg(test)]
 fn model_ids_match(candidate: &str, model: &str) -> bool {
     let candidate = normalize_model_id(candidate);
     let model = normalize_model_id(model);

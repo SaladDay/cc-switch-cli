@@ -4193,14 +4193,6 @@ impl SessionsState {
         retire_session_search_hits(std::mem::take(&mut self.deep_search_results));
     }
 
-    pub(crate) fn replace_deep_search_results(
-        &mut self,
-        hits: Vec<crate::session_manager::SessionSearchHit>,
-    ) {
-        let old = std::mem::replace(&mut self.deep_search_results, hits);
-        retire_session_search_hits(old);
-    }
-
     pub(crate) fn start_delete(&mut self) -> u64 {
         self.delete_seq = self.delete_seq.wrapping_add(1);
         self.delete_active.insert(self.delete_seq);

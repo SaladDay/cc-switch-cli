@@ -425,18 +425,6 @@ fn scan_sessions_in_root(root: &Path, layout: SessionLayout) -> Vec<SessionMeta>
         .collect()
 }
 
-pub fn load_messages(path: &Path) -> Result<Vec<SessionMessage>, String> {
-    match resolve_session_root() {
-        SessionRootResolution::Available { root, layout, .. } => {
-            load_messages_with_layout(&root, path, layout)
-        }
-        SessionRootResolution::RequiresProjectContext { .. } => {
-            Err("Relative Pi sessionDir cannot be globally resolved".to_string())
-        }
-        SessionRootResolution::Unavailable { reason } => Err(reason),
-    }
-}
-
 pub(crate) fn load_messages_cancellable(
     path: &Path,
     is_cancelled: &(dyn Fn() -> bool + Sync),
@@ -450,16 +438,6 @@ pub(crate) fn load_messages_cancellable(
         }
         SessionRootResolution::Unavailable { reason } => Err(reason),
     }
-}
-
-fn load_messages_with_layout(
-    root: &Path,
-    path: &Path,
-    layout: SessionLayout,
-) -> Result<Vec<SessionMessage>, String> {
-    let (_, source) = validate_source_under_root(root, path, layout)?;
-    let tree = read_tree(&source)?;
-    read_active_messages(&source, &tree)
 }
 
 fn load_messages_with_layout_cancellable(
@@ -763,16 +741,6 @@ fn update_session_summary(summary: &mut SessionSummary, value: &Value) {
         summary.first_user_message = Some(content.clone());
     }
     summary.last_message = Some(content);
-}
-
-fn read_active_messages(path: &Path, tree: &SessionTree) -> Result<Vec<SessionMessage>, String> {
-    let mut messages = Vec::new();
-    visit_active_messages_cancellable(path, tree, &|| false, &mut |message| {
-        messages.push(message);
-        ControlFlow::Continue(())
-    })?
-    .ok_or_else(|| "Pi session message read was cancelled".to_string())?;
-    Ok(messages)
 }
 
 fn read_active_message_batch(
@@ -1126,7 +1094,9 @@ mod tests {
         )
         .expect("session");
         let messages =
-            load_messages_with_layout(&root, &path, SessionLayout::Flat).expect("messages");
+            load_messages_with_layout_cancellable(&root, &path, SessionLayout::Flat, &|| false)
+                .expect("messages")
+                .messages;
         assert_eq!(
             messages
                 .into_iter()
@@ -1245,7 +1215,9 @@ mod tests {
         .expect("session");
 
         let messages =
-            load_messages_with_layout(&root, &path, SessionLayout::Flat).expect("messages");
+            load_messages_with_layout_cancellable(&root, &path, SessionLayout::Flat, &|| false)
+                .expect("messages")
+                .messages;
         assert_eq!(
             messages
                 .into_iter()
@@ -1268,8 +1240,10 @@ mod tests {
              {\"type\":\"message\",\"id\":\"orphan\",\"parentId\":\"missing\",\"message\":{\"role\":\"assistant\",\"content\":\"visible orphan\"}}\n",
         )
         .expect("missing-parent session");
-        let messages = load_messages_with_layout(&root, &missing, SessionLayout::Flat)
-            .expect("missing parent is tolerated");
+        let messages =
+            load_messages_with_layout_cancellable(&root, &missing, SessionLayout::Flat, &|| false)
+                .expect("missing parent is tolerated")
+                .messages;
         assert_eq!(messages[0].content, "visible orphan");
 
         let cycle = root.join("cycle.jsonl");
@@ -1280,8 +1254,10 @@ mod tests {
              {\"type\":\"message\",\"id\":\"b\",\"parentId\":\"a\",\"message\":{\"role\":\"assistant\",\"content\":\"b\"}}\n",
         )
         .expect("cyclic session");
-        let messages = load_messages_with_layout(&root, &cycle, SessionLayout::Flat)
-            .expect("cycle is tolerated");
+        let messages =
+            load_messages_with_layout_cancellable(&root, &cycle, SessionLayout::Flat, &|| false)
+                .expect("cycle is tolerated")
+                .messages;
         assert_eq!(
             messages
                 .into_iter()
@@ -1408,7 +1384,9 @@ mod tests {
             .is_some_and(|command| command.starts_with("pi --session ")));
 
         let messages =
-            load_messages_with_layout(&root, &path, SessionLayout::Flat).expect("load messages");
+            load_messages_with_layout_cancellable(&root, &path, SessionLayout::Flat, &|| false)
+                .expect("load messages")
+                .messages;
         assert_eq!(
             messages
                 .iter()
