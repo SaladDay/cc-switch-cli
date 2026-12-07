@@ -38,6 +38,7 @@ pub use claude::{
     transform_claude_request_for_api_format, transform_claude_request_for_api_format_with_shadow,
     transform_gemini_response_for_provider, ClaudeAdapter,
 };
+pub(crate) use codex::has_explicit_codex_third_party_upstream;
 pub use codex::CodexAdapter;
 #[allow(unused_imports)]
 pub use codex::{

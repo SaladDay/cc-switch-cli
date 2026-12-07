@@ -7,10 +7,12 @@ use chrono::Local;
 use indexmap::IndexMap;
 use json_five::parser::{FormatConfiguration, TrailingComma};
 use json_five::rt::parser::{
-    from_str as rt_from_str, JSONKeyValuePair as RtJSONKeyValuePair,
+    from_str as rt_from_str, from_tokens as rt_from_tokens, JSONKeyValuePair as RtJSONKeyValuePair,
     JSONObjectContext as RtJSONObjectContext, JSONText as RtJSONText, JSONValue as RtJSONValue,
     KeyValuePairContext as RtKeyValuePairContext,
 };
+use json_five::tokenize::TokType;
+use json_five::tokenize_rt_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -188,12 +190,7 @@ impl OpenClawConfigDocument {
         let source = original_source
             .clone()
             .unwrap_or_else(|| OPENCLAW_DEFAULT_SOURCE.to_string());
-        let text = rt_from_str(&source).map_err(|e| {
-            AppError::Config(format!(
-                "Failed to parse OpenClaw config as round-trip JSON5 document: {}",
-                e.message
-            ))
-        })?;
+        let text = parse_round_trip(&source)?;
 
         Ok(Self {
             path,
@@ -585,6 +582,38 @@ fn reindent_json5_block(source: &str, parent_indent: &str) -> String {
 
 fn normalize_json_five_output(source: &str) -> String {
     source.replace("\\/", "/")
+}
+
+fn parse_round_trip(source: &str) -> Result<RtJSONText, AppError> {
+    let mut tokens = tokenize_rt_str(source).map_err(|e| {
+        AppError::Config(format!(
+            "Failed to parse OpenClaw config as round-trip JSON5 document: {e}"
+        ))
+    })?;
+    // json-five 0.3.1 consumes the closing `/` of a block comment cleanly in source,
+    // but leaves its exclusive end offset pointing at `/`, and can leave line comments
+    // ending inside a multi-byte UTF-8 character at EOF.
+    for (start, kind, end) in &mut tokens.tok_spans {
+        if *kind == TokType::BlockComment
+            && source.as_bytes().get(*end) == Some(&b'/')
+            && source
+                .get(*start..*end)
+                .is_some_and(|text| text.ends_with('*'))
+        {
+            *end += 1;
+        }
+        if *kind == TokType::LineComment {
+            while *end < source.len() && !source.is_char_boundary(*end) {
+                *end += 1;
+            }
+        }
+    }
+    rt_from_tokens(&tokens).map_err(|e| {
+        AppError::Config(format!(
+            "Failed to parse OpenClaw config as round-trip JSON5 document: {}",
+            e.message
+        ))
+    })
 }
 
 fn make_root_pair(key: &str, value: RtJSONValue, closing_ws: String) -> RtJSONKeyValuePair {
@@ -1894,6 +1923,53 @@ mod tests {
             assert!(codes.contains(&"legacy_agents_timeout".to_string()));
             assert!(codes.contains(&"stringified_env_vars".to_string()));
             assert!(codes.contains(&"stringified_env_shell_env".to_string()));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn provider_write_keeps_block_comments_closed() {
+        let source = r#"{
+  /* my gateway */
+  gateway: { port: 18789 /* default */ },
+  /**
+   * Model providers.
+   */
+  models: {
+    mode: 'merge',
+    providers: {},
+  },
+}
+"#;
+
+        with_test_paths(source, |_| {
+            set_provider("demo", json!({ "api": "openai-completions" })).unwrap();
+
+            let written = fs::read_to_string(get_openclaw_config_path()).unwrap();
+            assert!(written.contains("  /* my gateway */\n"));
+            assert!(written.contains("{ port: 18789 /* default */ },"));
+            assert!(written.contains("  /**\n   * Model providers.\n   */\n"));
+
+            let config = read_openclaw_config().unwrap();
+            assert_eq!(config["gateway"]["port"], json!(18789));
+            assert_eq!(
+                config["models"]["providers"]["demo"]["api"],
+                json!("openai-completions")
+            );
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn provider_write_accepts_non_ascii_comment_at_end_of_file() {
+        let source = "{\n  models: {\n    mode: 'merge',\n    providers: {},\n  },\n}\n// 手动维护";
+
+        with_test_paths(source, |_| {
+            set_provider("demo", json!({ "api": "openai-completions" })).unwrap();
+
+            let written = fs::read_to_string(get_openclaw_config_path()).unwrap();
+            assert!(written.ends_with("}\n// 手动维护"));
+            assert!(read_openclaw_config().is_ok());
         });
     }
 }

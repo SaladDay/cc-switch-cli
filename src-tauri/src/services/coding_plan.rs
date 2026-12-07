@@ -4,6 +4,7 @@
 //! 复用 subscription 模块的 SubscriptionQuota / QuotaTier 类型。
 
 use super::subscription::{CredentialStatus, QuotaTier, SubscriptionQuota};
+use crate::codex_config::{codex_url_host_matches_any, url_after_scheme};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const TIER_FIVE_HOUR: &str = "five_hour";
@@ -25,24 +26,31 @@ enum CodingPlanProvider {
 }
 
 fn detect_provider(base_url: &str) -> Option<CodingPlanProvider> {
-    let url = base_url.to_lowercase();
-    if url.contains("api.kimi.com/coding") {
+    let host_is = |hosts: &[&str]| codex_url_host_matches_any(base_url, hosts);
+    let path = url_path(base_url);
+    let path_starts = |prefixes: &[&str]| prefixes.iter().any(|p| path.starts_with(p));
+    if host_is(&["api.kimi.com"]) && path_starts(&["/coding"]) {
         Some(CodingPlanProvider::Kimi)
-    } else if url.contains("open.bigmodel.cn") || url.contains("bigmodel.cn") {
+    } else if host_is(&["bigmodel.cn"]) {
         Some(CodingPlanProvider::ZhipuCn)
-    } else if url.contains("api.z.ai") {
+    } else if host_is(&["api.z.ai"]) {
         Some(CodingPlanProvider::ZhipuEn)
-    } else if url.contains("api.minimaxi.com") {
+    } else if host_is(&["api.minimaxi.com", "api.minimax.cn"]) {
         Some(CodingPlanProvider::MiniMaxCn)
-    } else if url.contains("api.minimax.io") {
+    } else if host_is(&["api.minimax.io"]) {
         Some(CodingPlanProvider::MiniMaxEn)
-    } else if url.contains("opencode.ai/zen/go") {
-        // 同时覆盖 /zen/go 与 /zen/go/v1；Zen 按量版（/zen/v1）
-        // 没有任何用量/余额 API，刻意不命中。
+    } else if host_is(&["opencode.ai"]) && path_starts(&["/zen/go", "/inference/go"]) {
         Some(CodingPlanProvider::OpencodeGo)
     } else {
         None
     }
+}
+
+fn url_path(base_url: &str) -> String {
+    let url = base_url.trim().to_ascii_lowercase();
+    let rest = url_after_scheme(&url);
+    let path = rest.find(['/', '?', '#']).map_or("", |i| &rest[i..]);
+    path.split(['?', '#']).next().unwrap_or("").to_string()
 }
 
 fn now_millis() -> i64 {
@@ -847,5 +855,33 @@ mod tests {
         assert_eq!(tiers[0].utilization, 44.0);
         assert_eq!(tiers[1].name, TIER_WEEKLY_LIMIT);
         assert_eq!(tiers[1].utilization, 53.0);
+    }
+
+    #[test]
+    fn coding_plan_is_detected_by_host_and_path() {
+        assert!(matches!(
+            detect_provider("https://api.kimi.com/coding/v1"),
+            Some(CodingPlanProvider::Kimi)
+        ));
+        assert!(matches!(
+            detect_provider("https://api.kimi.com:443/coding/v1"),
+            Some(CodingPlanProvider::Kimi)
+        ));
+        assert!(detect_provider("https://api.kimi.com/v1").is_none());
+        assert!(detect_provider("https://relay.example.com/api.kimi.com/coding/v1").is_none());
+        assert!(matches!(
+            detect_provider("https://www.bigmodel.cn/api/anthropic"),
+            Some(CodingPlanProvider::ZhipuCn)
+        ));
+        assert!(
+            detect_provider("https://relay.example.com/v1?upstream=https://open.bigmodel.cn")
+                .is_none()
+        );
+        assert!(detect_provider("https://api.z.ai.relay.example.com/api/anthropic").is_none());
+        assert!(matches!(
+            detect_provider("https://opencode.ai:8443/zen/go/v1"),
+            Some(CodingPlanProvider::OpencodeGo)
+        ));
+        assert!(detect_provider("https://relay.example.com/opencode.ai/zen/go/v1").is_none());
     }
 }
