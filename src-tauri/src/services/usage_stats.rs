@@ -2265,6 +2265,21 @@ fn find_model_pricing_entry(
     Ok(resolved)
 }
 
+#[cfg(test)]
+pub(crate) fn find_model_pricing_row_uncached(
+    conn: &Connection,
+    model_id: &str,
+) -> Result<Option<(String, String, String, String)>, AppError> {
+    Ok(find_model_pricing_raw_sql(conn, model_id)?.map(|raw| {
+        (
+            raw.input_cost_per_million,
+            raw.output_cost_per_million,
+            raw.cache_read_cost_per_million,
+            raw.cache_creation_cost_per_million,
+        )
+    }))
+}
+
 fn find_model_pricing_raw_sql(
     conn: &Connection,
     model_id: &str,
@@ -2422,7 +2437,7 @@ fn model_pricing_candidates(model_id: &str) -> Vec<PricingCandidate> {
     candidates
 }
 
-fn clean_model_id_for_pricing(model_id: &str) -> String {
+pub(crate) fn clean_model_id_for_pricing(model_id: &str) -> String {
     let normalized = model_id
         .rsplit_once('/')
         .map_or(model_id, |(_, r)| r)
@@ -2435,10 +2450,14 @@ fn clean_model_id_for_pricing(model_id: &str) -> String {
 
     const ONE_M_CONTEXT_MARKER: &str = "[1m]";
 
-    normalized
-        .trim_end_matches(ONE_M_CONTEXT_MARKER)
-        .trim()
-        .to_string()
+    let mut cleaned = normalized.as_str();
+    loop {
+        let next = cleaned.trim().trim_end_matches(ONE_M_CONTEXT_MARKER).trim();
+        if next.len() == cleaned.len() {
+            return next.to_string();
+        }
+        cleaned = next;
+    }
 }
 
 fn push_unique_candidate(
