@@ -425,6 +425,64 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn apimart_is_second_sponsor_and_patewayai_precedes_fenno_with_verified_endpoints() {
+        assert_eq!(SPONSOR_PROVIDER_PRESETS[1].id, "apimart");
+        for app_type in [
+            AppType::Claude,
+            AppType::Codex,
+            AppType::Gemini,
+            AppType::OpenCode,
+            AppType::Hermes,
+            AppType::OpenClaw,
+        ] {
+            assert_eq!(
+                sponsor_provider_presets_for_app(&app_type)
+                    .get(1)
+                    .map(|preset| preset.id),
+                Some("apimart"),
+                "APIMart should be the second sponsor preset for {app_type:?}"
+            );
+        }
+        assert_eq!(
+            APIMART.register_url,
+            "https://go.apimart.ai/gh-cc-switch-cli"
+        );
+        assert_eq!(APIMART.claude_api_key_field, ClaudeApiKeyField::ApiKey);
+        assert_eq!(APIMART.claude_base_url, "https://api.apimart.ai");
+        assert_eq!(APIMART.gemini_base_url, "https://api.apimart.ai");
+        assert_eq!(APIMART.codex_base_url, "https://api.apimart.ai/v1");
+        assert_eq!(APIMART.opencode_base_url, "https://api.apimart.ai/v1");
+        assert_eq!(APIMART.openclaw_base_url, "https://api.apimart.ai/v1");
+        assert_eq!(APIMART.hermes_base_url, "https://api.apimart.ai/v1");
+
+        for presets in [&CLAUDE_SPONSOR_PRESETS[..], &CODEX_SPONSOR_PRESETS[..]] {
+            let len = presets.len();
+            assert_eq!(presets[len - 2].id, "patewayai");
+            assert_eq!(presets[len - 1].id, "fenno");
+        }
+    }
+
+    #[test]
+    fn api88_presets_match_contract() {
+        assert_eq!(API88.register_url, "https://88api.ai/sign-up?aff=TeNl");
+        assert_eq!(API88.codex_base_url, "https://api.88api.ai/v1");
+        for app_type in [
+            AppType::Claude,
+            AppType::Gemini,
+            AppType::OpenCode,
+            AppType::OpenClaw,
+            AppType::Hermes,
+            AppType::Pi,
+        ] {
+            let settings = api88_settings(&app_type);
+            assert!(
+                settings.is_object(),
+                "88api.json should define object settings for {app_type:?}"
+            );
+        }
+    }
 }
 use crate::app_config::AppType;
 use crate::provider::ClaudeApiKeyField;

@@ -513,6 +513,7 @@ impl Database {
         }
         crate::config::create_managed_config_dir_all(&get_app_config_dir())?;
         let db_path = database_path()?;
+        crate::config::assert_safe_test_write_path(&db_path);
         let migration_probe = Self::existing_database_needs_migration(&db_path)?;
 
         // Lock order is daemon.pid -> database init lock. Probing is strictly
