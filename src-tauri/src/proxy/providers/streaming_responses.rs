@@ -4,7 +4,9 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 use crate::proxy::response::StreamCompletion;
-use crate::proxy::sse::{append_utf8_safe, strip_sse_field, take_sse_block};
+use crate::proxy::sse::{
+    append_utf8_safe, compact_sse_string, next_sse_block_range, strip_sse_field,
+};
 
 use super::streaming::hold_block_stops_until_next_event;
 use super::transform_responses::{
@@ -167,6 +169,7 @@ fn convert_responses_sse_stream(
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let mut buffer = String::new();
+        let mut consumed = 0usize;
         let mut utf8_remainder: Vec<u8> = Vec::new();
         let mut message_id: Option<String> = None;
         let mut current_model: Option<String> = None;
@@ -193,11 +196,12 @@ fn convert_responses_sse_stream(
             match chunk {
                 Ok(bytes) => {
                     append_utf8_safe(&mut buffer, &mut utf8_remainder, &bytes);
-                    if is_eof && !buffer.trim().is_empty() {
+                    if is_eof && !buffer[consumed..].trim().is_empty() {
                         buffer.push_str("\n\n");
                     }
 
-                    while let Some(block) = take_sse_block(&mut buffer) {
+                    while let Some(range) = next_sse_block_range(&buffer, &mut consumed) {
+                        let block = &buffer[range];
                         if block.trim().is_empty() {
                             continue;
                         }
@@ -730,6 +734,7 @@ fn convert_responses_sse_stream(
                             _ => {}
                         }
                     }
+                    compact_sse_string(&mut buffer, &mut consumed);
                 }
                 Err(error) => {
                     stream_completion.record_error(error.to_string());

@@ -30,7 +30,7 @@ use super::{
     },
     response_handler::{proxy_error_response, ResponseHandler, SuccessSyncInfo},
     server::ProxyServerState,
-    sse::{strip_sse_field, take_sse_block},
+    sse::{iter_sse_blocks, strip_sse_field},
     types::RectifierConfig,
     usage::{log_error_request, RequestLogContext, UsageLogPolicy},
 };
@@ -501,52 +501,81 @@ where
 }
 
 fn responses_sse_to_response_value(body: &str) -> Result<Value, ProxyError> {
-    let mut buffer = body.to_string();
     let mut completed_response: Option<Value> = None;
     let mut output_items = Vec::new();
+    let mut data_lines = Vec::new();
 
-    while let Some(block) = take_sse_block(&mut buffer) {
+    for block in iter_sse_blocks(body) {
         let mut event_name = "";
-        let mut data_lines = Vec::new();
+        let mut first_data: Option<&str> = None;
+        data_lines.clear();
 
-        for line in block.lines() {
+        for line in block.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
             if let Some(event) = strip_sse_field(line, "event") {
                 event_name = event.trim();
             } else if let Some(data) = strip_sse_field(line, "data") {
-                data_lines.push(data);
-            }
-        }
-
-        if data_lines.is_empty() {
-            continue;
-        }
-
-        let data = data_lines.join("\n");
-        if data.trim() == "[DONE]" {
-            continue;
-        }
-
-        let data: Value = serde_json::from_str(&data).map_err(|error| {
-            ProxyError::TransformError(format!("Failed to parse upstream SSE event: {error}"))
-        })?;
-
-        match event_name {
-            "response.output_item.done" => {
-                if let Some(item) = data.get("item") {
-                    output_items.push(item.clone());
+                if first_data.is_none() {
+                    first_data = Some(data);
+                } else {
+                    if data_lines.is_empty() {
+                        data_lines.push(first_data.unwrap());
+                    }
+                    data_lines.push(data);
                 }
             }
-            "response.completed" | "response.incomplete" => {
-                completed_response = Some(data.get("response").cloned().unwrap_or(data));
+        }
+
+        let joined;
+        let data_str = if !data_lines.is_empty() {
+            joined = data_lines.join("\n");
+            joined.as_str()
+        } else if let Some(single) = first_data {
+            single
+        } else {
+            continue;
+        };
+
+        if data_str.trim() == "[DONE]" {
+            continue;
+        }
+
+        match event_name {
+            "response.output_item.done"
+            | "response.completed"
+            | "response.incomplete"
+            | "response.failed" => {
+                let data: Value = serde_json::from_str(data_str).map_err(|error| {
+                    ProxyError::TransformError(format!(
+                        "Failed to parse upstream SSE event: {error}"
+                    ))
+                })?;
+                match event_name {
+                    "response.output_item.done" => {
+                        if let Some(item) = data.get("item") {
+                            output_items.push(item.clone());
+                        }
+                    }
+                    "response.completed" | "response.incomplete" => {
+                        completed_response = Some(data.get("response").cloned().unwrap_or(data));
+                    }
+                    "response.failed" => {
+                        let message = data
+                            .pointer("/response/error/message")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("response.failed event received");
+                        return Err(ProxyError::TransformError(message.to_string()));
+                    }
+                    _ => {}
+                }
             }
-            "response.failed" => {
-                let message = data
-                    .pointer("/response/error/message")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("response.failed event received");
-                return Err(ProxyError::TransformError(message.to_string()));
+            _ => {
+                serde_json::from_str::<serde::de::IgnoredAny>(data_str).map_err(|error| {
+                    ProxyError::TransformError(format!(
+                        "Failed to parse upstream SSE event: {error}"
+                    ))
+                })?;
             }
-            _ => {}
         }
     }
 
@@ -1980,5 +2009,38 @@ data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_inc\",\"stat
         .err()
         .expect("response.failed SSE should error");
         assert!(err_failed.to_string().contains("synthetic SSE failure"));
+    }
+
+    #[test]
+    #[ignore = "phase3 baseline benchmark; run explicitly in --release"]
+    fn perf_bench_sse_responses_aggregation() {
+        use std::fmt::Write;
+        let events = 8_000usize;
+        let mut body = String::with_capacity(events * 160);
+        body.push_str(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_bench\"}}\n\n",
+        );
+        for i in 0..events {
+            let _ = write!(
+                body,
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"chunk-{i:04} \"}}\n\n"
+            );
+        }
+        body.push_str(
+            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}}\n\n",
+        );
+        body.push_str(
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bench\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}}\n\n",
+        );
+
+        let started = std::time::Instant::now();
+        let value = responses_sse_to_response_value(&body).expect("aggregate SSE benchmark");
+        let elapsed = started.elapsed();
+        eprintln!(
+            "BENCH_SSE_AGG events={events} body_bytes={} elapsed_ms={:.3}",
+            body.len(),
+            elapsed.as_secs_f64() * 1_000.0
+        );
+        assert_eq!(value["status"], "completed");
     }
 }

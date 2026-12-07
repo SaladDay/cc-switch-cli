@@ -18,7 +18,7 @@ use super::transform_codex_chat::{
 use super::transform_responses::{sanitize_anthropic_tool_use_input, TOOL_RESULT_ERROR_MARKER};
 use crate::proxy::error::ProxyError;
 use crate::proxy::json_canonical::canonical_json_string;
-use crate::proxy::sse::{strip_sse_field, take_sse_block};
+use crate::proxy::sse::{iter_sse_blocks, strip_sse_field};
 use crate::proxy::tool_media::{
     strip_and_clamp_media_from_tool_value, ToolMediaScope, TOOL_RESULT_MEDIA_ATTACHED_MARKER,
 };
@@ -1396,28 +1396,43 @@ pub fn anthropic_sse_to_message_value(body: &str) -> Result<Value, ProxyError> {
     let mut delta_output_tokens: Option<u64> = None;
     let mut saw_message_stop = false;
 
-    let mut buffer = body.to_string();
-    let process_block = |block: &str,
-                         message: &mut Option<Value>,
-                         blocks: &mut BTreeMap<u64, Value>,
-                         json_accum: &mut BTreeMap<u64, String>,
-                         stop_reason: &mut Option<String>,
-                         delta_output_tokens: &mut Option<u64>,
-                         saw_message_stop: &mut bool|
+    let mut data_scratch = String::new();
+    let mut process_block = |block: &str,
+                             message: &mut Option<Value>,
+                             blocks: &mut BTreeMap<u64, Value>,
+                             json_accum: &mut BTreeMap<u64, String>,
+                             stop_reason: &mut Option<String>,
+                             delta_output_tokens: &mut Option<u64>,
+                             saw_message_stop: &mut bool|
      -> Result<(), ProxyError> {
-        let mut data = String::new();
-        for line in block.lines() {
+        let mut first_data: Option<&str> = None;
+        data_scratch.clear();
+        for line in block.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
             if let Some(chunk) = strip_sse_field(line, "data") {
-                if !data.is_empty() {
-                    data.push('\n');
+                if data_scratch.is_empty() {
+                    if let Some(prev) = first_data.replace(chunk) {
+                        data_scratch.push_str(prev);
+                        data_scratch.push('\n');
+                        data_scratch.push_str(chunk);
+                    }
+                } else {
+                    data_scratch.push('\n');
+                    data_scratch.push_str(chunk);
                 }
-                data.push_str(chunk);
             }
         }
-        if data.trim().is_empty() || data.trim() == "[DONE]" {
+        let data = if !data_scratch.is_empty() {
+            data_scratch.trim()
+        } else if let Some(single) = first_data {
+            single.trim()
+        } else {
+            return Ok(());
+        };
+        if data.is_empty() || data == "[DONE]" {
             return Ok(());
         }
-        let value: Value = match serde_json::from_str(data.trim()) {
+        let value: Value = match serde_json::from_str(data) {
             Ok(v) => v,
             Err(_) => return Ok(()), // Skip events that cannot be parsed (ping, etc.)
         };
@@ -1511,9 +1526,10 @@ pub fn anthropic_sse_to_message_value(body: &str) -> Result<Value, ProxyError> {
         Ok(())
     };
 
-    while let Some(block) = take_sse_block(&mut buffer) {
+    let mut sse_blocks = iter_sse_blocks(body);
+    while let Some(block) = sse_blocks.next() {
         process_block(
-            &block,
+            block,
             &mut message,
             &mut blocks,
             &mut json_accum,
@@ -1523,9 +1539,10 @@ pub fn anthropic_sse_to_message_value(body: &str) -> Result<Value, ProxyError> {
         )?;
     }
     // Tolerate the last event missing a trailing blank line (truncated stream).
-    if !buffer.trim().is_empty() {
+    let tail = sse_blocks.remainder();
+    if !tail.trim().is_empty() {
         process_block(
-            &buffer.clone(),
+            tail,
             &mut message,
             &mut blocks,
             &mut json_accum,
@@ -1570,12 +1587,13 @@ pub fn anthropic_sse_to_message_value(body: &str) -> Result<Value, ProxyError> {
 
 /// Appends content to a string field of a JSON object (creating it if absent).
 fn append_str_field(block: &mut Value, field: &str, text: &str) {
-    let existing = block
-        .get(field)
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    block[field] = json!(format!("{existing}{text}"));
+    if let Some(obj) = block.as_object_mut() {
+        if let Some(Value::String(existing)) = obj.get_mut(field) {
+            existing.push_str(text);
+            return;
+        }
+    }
+    block[field] = json!(text);
 }
 
 #[cfg(test)]
