@@ -46,6 +46,8 @@ mod usage_events;
 mod usage_script;
 
 #[cfg(test)]
+mod formal_repro_tests;
+#[cfg(test)]
 mod property_bug_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
