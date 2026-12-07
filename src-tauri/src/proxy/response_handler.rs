@@ -28,6 +28,7 @@ pub struct SuccessSyncInfo {
     pub app_type: AppType,
     pub provider: Provider,
     pub current_provider_id_at_start: String,
+    pub route_revision: Option<u64>,
 }
 
 impl ResponseHandler {
@@ -58,10 +59,11 @@ impl ResponseHandler {
                 if status.is_success() {
                     if let Some(success_sync) = success_sync {
                         state
-                            .sync_successful_provider_selection(
+                            .sync_successful_provider_selection_with_revision(
                                 &success_sync.app_type,
                                 &success_sync.provider,
                                 &success_sync.current_provider_id_at_start,
+                                success_sync.route_revision,
                             )
                             .await;
                     }
@@ -93,9 +95,14 @@ impl ResponseHandler {
         match response_result {
             Ok(response) => {
                 if let Some(success_sync) = success_sync.as_ref() {
-                    state
-                        .record_active_target(&success_sync.app_type, &success_sync.provider)
-                        .await;
+                    if state.is_route_revision_current(
+                        &success_sync.app_type,
+                        success_sync.route_revision,
+                    ) {
+                        state
+                            .record_active_target(&success_sync.app_type, &success_sync.provider)
+                            .await;
+                    }
                 }
                 track_streaming_response(state.clone(), response, status, success_sync, request_log)
             }
@@ -122,6 +129,7 @@ fn track_streaming_response(
         stream_completion,
         upstream_error_summary,
         body_bytes,
+        force_response_model,
         ..
     } = response;
     let (parts, body) = response.into_parts();
@@ -134,14 +142,56 @@ fn track_streaming_response(
         success_sync,
         request_log,
     );
+    let force_model = force_response_model
+        .map(|model| model.trim().to_string())
+        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("unknown"));
     let tracked_stream = async_stream::stream! {
         let mut stream = body.into_data_stream();
+        let mut rewrite_sse = force_model.as_ref().map(|_| {
+            super::sse::SseBuffer::with_max_pending_bytes(super::sse::MAX_SSE_EVENT_BYTES)
+        });
 
         while let Some(next) = stream.next().await {
             match next {
                 Ok(chunk) => {
                     recorder.record_chunk(&chunk);
-                    yield Ok(chunk)
+                    if let (Some(sse), Some(client_model)) =
+                        (rewrite_sse.as_mut(), force_model.as_deref())
+                    {
+                        if let Err(err) = sse.try_push_bytes(&chunk) {
+                            recorder.finish();
+                            yield Err(std::io::Error::other(err));
+                            return;
+                        }
+                        let mut finished_rewrite = false;
+                        while let Some(block) = sse.next_block() {
+                            let is_message_start =
+                                super::sse::split_sse_lines(block)
+                                    .iter()
+                                    .find_map(|line| super::sse::strip_sse_field(line, "event"))
+                                    == Some("message_start")
+                                    || block.contains("\"message_start\"");
+                            let mut out = super::model_mapper::rewrite_anthropic_sse_event_block(
+                                block,
+                                client_model,
+                            );
+                            out.push_str("\n\n");
+                            yield Ok(bytes::Bytes::from(out));
+                            if is_message_start {
+                                finished_rewrite = true;
+                                break;
+                            }
+                        }
+                        if finished_rewrite {
+                            let remainder = sse.take_pending_bytes();
+                            rewrite_sse = None;
+                            if !remainder.is_empty() {
+                                yield Ok(bytes::Bytes::from(remainder));
+                            }
+                        }
+                    } else {
+                        yield Ok(chunk);
+                    }
                 }
                 Err(error) => {
                     recorder.finish();
@@ -152,6 +202,19 @@ fn track_streaming_response(
         }
 
         recorder.finish();
+        if let (Some(mut sse), Some(client_model)) = (rewrite_sse.take(), force_model.as_deref()) {
+            let tail = sse.take_tail();
+            if !tail.trim().is_empty() {
+                let body = tail.trim_end_matches(['\r', '\n']);
+                let trailing = &tail[body.len()..];
+                let mut out =
+                    super::model_mapper::rewrite_anthropic_sse_event_block(body, client_model);
+                out.push_str(trailing);
+                yield Ok(bytes::Bytes::from(out));
+            } else if !tail.is_empty() {
+                yield Ok(bytes::Bytes::from(tail));
+            }
+        }
     };
 
     Response::from_parts(parts, Body::from_stream(tracked_stream))
@@ -288,10 +351,11 @@ impl StreamingOutcomeRecorder {
                         .await;
                     if let Some(success_sync) = success_sync {
                         state
-                            .sync_successful_provider_selection(
+                            .sync_successful_provider_selection_with_revision(
                                 &success_sync.app_type,
                                 &success_sync.provider,
                                 &success_sync.current_provider_id_at_start,
+                                success_sync.route_revision,
                             )
                             .await;
                     }
@@ -313,10 +377,11 @@ impl StreamingOutcomeRecorder {
                         .await;
                     if let Some(success_sync) = success_sync {
                         state
-                            .sync_successful_provider_selection(
+                            .sync_successful_provider_selection_with_revision(
                                 &success_sync.app_type,
                                 &success_sync.provider,
                                 &success_sync.current_provider_id_at_start,
+                                success_sync.route_revision,
                             )
                             .await;
                     }

@@ -20,6 +20,8 @@ pub mod streaming_responses;
 pub mod transform;
 pub mod transform_codex_anthropic;
 pub mod transform_codex_chat;
+pub mod transform_codex_chat_gemini_schema;
+pub mod transform_codex_responses_reorder;
 pub mod transform_gemini;
 pub mod transform_responses;
 
@@ -36,6 +38,7 @@ pub use claude::{
     transform_claude_request_for_api_format, transform_claude_request_for_api_format_with_shadow,
     transform_gemini_response_for_provider, ClaudeAdapter,
 };
+pub(crate) use codex::has_explicit_codex_third_party_upstream;
 pub use codex::CodexAdapter;
 #[allow(unused_imports)]
 pub use codex::{

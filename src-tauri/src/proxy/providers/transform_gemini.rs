@@ -50,14 +50,25 @@ pub fn anthropic_to_gemini_with_shadow(
     session_id: Option<&str>,
 ) -> Result<Value, ProxyError> {
     let mut result = json!({});
-    let shadow_turns = shadow_store
+    let messages = body.get("messages").and_then(|value| value.as_array());
+    let (shadow_turns, retained_signatures) = shadow_store
         .zip(provider_id)
         .zip(session_id)
-        .and_then(|((store, provider_id), session_id)| store.get_session(provider_id, session_id))
-        .map(|snapshot| snapshot.turns)
+        .and_then(|((store, provider_id), session_id)| {
+            let tool_call_ids: HashSet<_> = messages
+                .into_iter()
+                .flatten()
+                .filter(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
+                .filter_map(|message| message.get("content").and_then(Value::as_array))
+                .flatten()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+                .filter_map(|block| block.get("id").and_then(Value::as_str))
+                .filter(|id| !id.is_empty())
+                .collect();
+            store.get_session(provider_id, session_id, tool_call_ids)
+        })
+        .map(|snapshot| (snapshot.turns, snapshot.thought_signatures))
         .unwrap_or_default();
-
-    let messages = body.get("messages").and_then(|value| value.as_array());
 
     let system_instruction = build_system_instruction(
         body.get("system"),
@@ -68,7 +79,11 @@ pub fn anthropic_to_gemini_with_shadow(
     }
 
     if let Some(messages) = messages {
-        result["contents"] = json!(convert_messages_to_contents(messages, &shadow_turns)?);
+        result["contents"] = json!(convert_messages_to_contents(
+            messages,
+            &shadow_turns,
+            retained_signatures,
+        )?);
     }
 
     if let Some(generation_config) = build_generation_config(&body) {
@@ -356,6 +371,7 @@ fn build_generation_config(body: &Value) -> Option<Value> {
 fn convert_messages_to_contents(
     messages: &[Value],
     shadow_turns: &[GeminiAssistantTurn],
+    mut thought_signature_by_id: HashMap<String, String>,
 ) -> Result<Vec<Value>, ProxyError> {
     let mut contents = Vec::new();
     let mut used_shadow_indices = HashSet::new();
@@ -373,7 +389,7 @@ fn convert_messages_to_contents(
     // These are used to resolve tool_result→functionResponse names and to
     // attach thought signatures when replaying tool_use→functionCall.
     let mut tool_name_by_id = build_tool_name_map_from_shadow_turns(shadow_turns);
-    let mut thought_signature_by_id = build_thought_signature_map_from_shadow_turns(shadow_turns);
+    thought_signature_by_id.extend(build_thought_signature_map_from_shadow_turns(shadow_turns));
 
     // Pre-scan all assistant messages in the request body to seed
     // tool_name_by_id with every tool_use id mentioned in the conversation
@@ -416,10 +432,20 @@ fn convert_messages_to_contents(
         let gemini_role = if role == "assistant" { "model" } else { "user" };
 
         let parts = if role == "assistant" {
+            let (tool_ids, tool_names) = extract_assistant_tool_use_keys(message.get("content"));
+            let has_tools = !tool_ids.is_empty() || !tool_names.is_empty();
             let positional_shadow_index = assistant_seen_index
                 .checked_sub(shadow_start_index)
                 .filter(|index| *index < effective_shadow_turns.len())
-                .filter(|index| !used_shadow_indices.contains(index));
+                .filter(|index| !used_shadow_indices.contains(index))
+                .filter(|index| {
+                    !has_tools
+                        && effective_shadow_turns[*index].tool_calls.is_empty()
+                        && !stored_parts(&effective_shadow_turns[*index].assistant_content)
+                            .is_some_and(|parts| {
+                                parts.iter().any(|part| part.get("functionCall").is_some())
+                            })
+                });
             let tool_use_match_index = find_matching_shadow_turn_for_assistant_message(
                 message.get("content"),
                 effective_shadow_turns,
@@ -490,16 +516,22 @@ fn find_matching_shadow_turn_for_assistant_message(
     // resolution. Only fall back to name matching when id-based lookup fails
     // or when the incoming message carries no ids at all.
     if !tool_use_ids.is_empty() {
-        if let Some(index) = shadow_turns.iter().position(|turn| {
-            turn.tool_calls.iter().any(|tool_call| {
-                tool_call
-                    .id
-                    .as_deref()
-                    .is_some_and(|id| tool_use_ids.contains(id))
-            })
-        }) {
-            return Some(index);
-        }
+        return shadow_turns.iter().position(|turn| {
+            let mut ids = turn
+                .tool_calls
+                .iter()
+                .filter_map(|call| call.id.as_deref())
+                .filter(|id| !id.is_empty())
+                .collect::<HashSet<_>>();
+            if let Some(parts) = stored_parts(&turn.assistant_content) {
+                ids.extend(parts.iter().filter_map(|part| {
+                    part.pointer("/functionCall/id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                }));
+            }
+            ids.len() == tool_use_ids.len() && ids.iter().all(|id| tool_use_ids.contains(*id))
+        });
     }
 
     shadow_turns.iter().enumerate().find_map(|(index, turn)| {
@@ -608,6 +640,10 @@ fn convert_message_content_to_parts(
                 }));
             }
             "document" => {
+                if let Some(text) = super::transform::anthropic_text_document_as_text(block) {
+                    parts.push(json!({ "text": text }));
+                    continue;
+                }
                 let source = block.get("source").ok_or_else(|| {
                     ProxyError::TransformError("Gemini document block missing source".to_string())
                 })?;
@@ -740,12 +776,16 @@ fn normalize_tool_result_response(content: Option<&Value>) -> Value {
     }
 }
 
-fn shadow_parts(content: &Value) -> Option<Vec<Value>> {
-    let mut parts = content
+fn stored_parts(content: &Value) -> Option<&[Value]> {
+    content
         .get("parts")
         .and_then(|value| value.as_array())
-        .cloned()
-        .or_else(|| content.as_array().cloned())?;
+        .or_else(|| content.as_array())
+        .map(Vec::as_slice)
+}
+
+fn shadow_parts(content: &Value) -> Option<Vec<Value>> {
+    let mut parts = stored_parts(content)?.to_vec();
     // Strip synthesized ids before these parts are replayed into a Gemini
     // request body. The shadow store records the Anthropic-facing id so that
     // a tool_result round-trip can find the tool's name, but sending the
@@ -984,7 +1024,9 @@ fn merge_thought_signatures_from_shadow(
 ) {
     for tool_call in &turn.tool_calls {
         if let (Some(id), Some(sig)) = (&tool_call.id, &tool_call.thought_signature) {
-            thought_signature_by_id.insert(id.clone(), sig.clone());
+            if !id.is_empty() && !sig.is_empty() {
+                thought_signature_by_id.insert(id.clone(), sig.clone());
+            }
         }
     }
 }
@@ -2036,7 +2078,9 @@ mod tests {
             "client-facing id must be synthesized for no-id Gemini responses"
         );
 
-        let snapshot = store.get_session("prov", "sess").expect("shadow recorded");
+        let snapshot = store
+            .get_session("prov", "sess", [])
+            .expect("shadow recorded");
         // (c) tool_calls metadata must agree with the client-visible id.
         let shadow_tool_call_id = snapshot.turns[0].tool_calls[0]
             .id
@@ -2221,7 +2265,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(response["content"][0]["id"], "call_real_1");
-        let snapshot = store.get_session("prov", "sess").unwrap();
+        let snapshot = store.get_session("prov", "sess", []).unwrap();
         assert_eq!(
             snapshot.turns[0].tool_calls[0].id.as_deref(),
             Some("call_real_1")
@@ -2296,5 +2340,29 @@ mod tests {
                 .is_none(),
             "functionResponse.id must also be omitted for synthesized ids"
         );
+    }
+
+    #[test]
+    fn anthropic_to_gemini_sends_text_document_as_text_part() {
+        let input = json!({
+            "model": "gemini-3.8-flash",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "document", "title": "app.log", "source": {
+                        "type": "text", "media_type": "text/plain", "data": "boot ok\n"
+                    }},
+                    {"type": "text", "text": "Read the log."}
+                ]
+            }]
+        });
+
+        let result = anthropic_to_gemini_with_shadow(input, None, None, None).unwrap();
+        let parts = result["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(
+            parts[0],
+            json!({"text": "<document title=\"app.log\">\nboot ok\n</document>"})
+        );
+        assert_eq!(parts[1], json!({"text": "Read the log."}));
     }
 }

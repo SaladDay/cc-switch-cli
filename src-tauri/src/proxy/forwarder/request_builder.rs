@@ -190,10 +190,11 @@ impl RequestForwarder {
                 classification.is_subagent
             );
 
-            mapped_body = copilot_optimizer::sanitize_orphan_tool_results(mapped_body);
+            (mapped_body, _) =
+                copilot_optimizer::sanitize_orphan_tool_results_with_changes(mapped_body);
 
             if self.copilot_optimizer_config.tool_result_merging {
-                mapped_body = copilot_optimizer::merge_tool_results(mapped_body);
+                (mapped_body, _) = copilot_optimizer::merge_tool_results_with_changes(mapped_body);
             }
 
             if self.copilot_optimizer_config.strip_thinking {
@@ -301,6 +302,15 @@ impl RequestForwarder {
                 mapped_body,
                 reasoning_config.as_ref(),
             )?;
+            let gemini_schema_tools =
+                super::super::providers::transform_codex_chat_gemini_schema::adapt_chat_tools_for_gemini(
+                    &mut chat_body,
+                );
+            if gemini_schema_tools > 0 {
+                log::debug!(
+                    "[Codex] Dropped non-string enums from {gemini_schema_tools} tool schema(s) for a Gemini model"
+                );
+            }
             super::super::providers::inject_codex_chat_prompt_cache_key(
                 provider,
                 &mut chat_body,
@@ -354,6 +364,16 @@ impl RequestForwarder {
                 adapter.transform_request(mapped_body, provider)?
             }
         } else {
+            if matches!(app_type, AppType::Codex)
+                && !provider.is_codex_official()
+                && super::super::providers::transform_codex_responses_reorder::normalize_tool_output_grouping(
+                    &mut mapped_body,
+                )
+            {
+                log::debug!(
+                    "[Codex] Regrouped interleaved item(s) out of parallel tool-call batch"
+                );
+            }
             mapped_body
         };
         let mut filtered_body = prepare_upstream_request_body(request_body);
@@ -372,9 +392,19 @@ impl RequestForwarder {
             || codex_responses_to_chat
             || codex_responses_to_anthropic
             || is_streaming_request(&upstream_endpoint, &filtered_body, headers);
+        let provider_uses_custom_proxy = !http_client::is_proxy_enabled()
+            && provider
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.proxy_config.as_ref())
+                .is_some_and(|config| config.enabled);
+        let loopback_direct = (!provider_uses_custom_proxy
+            && http_client::is_loopback_url(&base_url))
+        .then(http_client::direct_client);
+        let effective_client = loopback_direct.as_ref().unwrap_or(client);
 
         build_request(
-            client,
+            effective_client,
             &*adapter,
             provider,
             &base_url,
@@ -464,6 +494,19 @@ impl RequestForwarder {
         app_type: &AppType,
         provider: &Provider,
     ) -> reqwest::Client {
+        let provider_uses_custom_proxy = !http_client::is_proxy_enabled()
+            && provider
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.proxy_config.as_ref())
+                .is_some_and(|config| config.enabled);
+        if !provider_uses_custom_proxy
+            && get_adapter(app_type)
+                .and_then(|adapter| adapter.extract_base_url(provider).ok())
+                .is_some_and(|url| http_client::is_loopback_url(&url))
+        {
+            return http_client::direct_client();
+        }
         http_client::get_for_provider(
             app_type.as_str(),
             &provider.id,

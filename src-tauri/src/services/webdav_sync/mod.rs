@@ -867,6 +867,8 @@ mod tests {
             ("skills", "enabled_codebuddy"),
             ("mcp_servers", "enabled_zcode"),
             ("skills", "enabled_zcode"),
+            ("mcp_servers", "enabled_qoder"),
+            ("skills", "enabled_qoder"),
             ("session_log_sync", "parser_state"),
             ("skills", "repo_host"),
             ("skill_repos", "host"),

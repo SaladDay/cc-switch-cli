@@ -459,6 +459,9 @@ impl Database {
         }
 
         tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
+        if let Ok(app) = app_type.parse::<crate::app_config::AppType>() {
+            self.advance_route_revision(&app);
+        }
         Ok(())
     }
 
@@ -525,6 +528,9 @@ impl Database {
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
+        if let Ok(app) = app_type.parse::<crate::app_config::AppType>() {
+            self.advance_route_revision(&app);
+        }
         Ok(())
     }
 

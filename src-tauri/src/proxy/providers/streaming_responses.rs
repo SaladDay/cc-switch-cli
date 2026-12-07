@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use crate::proxy::response::StreamCompletion;
 use crate::proxy::sse::{append_utf8_safe, strip_sse_field, take_sse_block};
 
+use super::streaming::hold_block_stops_until_next_event;
 use super::transform_responses::{
     build_anthropic_usage_from_responses, map_responses_stop_reason,
     sanitize_anthropic_tool_use_input_json,
@@ -154,6 +155,13 @@ fn resolve_content_index(
 }
 
 pub fn create_anthropic_sse_stream_from_responses(
+    stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+    stream_completion: StreamCompletion,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    hold_block_stops_until_next_event(convert_responses_sse_stream(stream, stream_completion))
+}
+
+fn convert_responses_sse_stream(
     stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     stream_completion: StreamCompletion,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
@@ -500,6 +508,7 @@ pub fn create_anthropic_sse_stream_from_responses(
                                         let raw = data
                                             .get("arguments")
                                             .and_then(|value| value.as_str())
+                                            .filter(|value| !value.is_empty())
                                             .map(str::to_string)
                                             .unwrap_or_else(|| {
                                                 tool_args_by_index
@@ -1167,5 +1176,102 @@ data: {\"response\":{\"status\":\"completed\"}}\r\n\
 
         assert!(merged.contains("\"usage\":{\"input_tokens\":0,\"output_tokens\":0}"));
         assert!(!merged.contains("\"usage\":null"));
+    }
+
+    #[tokio::test]
+    async fn test_last_block_stop_is_sent_with_the_usage_message_delta() {
+        use futures::FutureExt;
+
+        let responses_event = |data: Value| {
+            format!(
+                "event: {}\ndata: {data}\n\n",
+                data["type"].as_str().unwrap()
+            )
+        };
+        let function_call = json!({"id":"fc_1","type":"function_call","call_id":"call_1","name":"get_time","arguments":"{}","status":"completed"});
+        let message = json!({"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"It is noon.","annotations":[]}]});
+
+        for (item_events, item, stop_reason) in [
+            (
+                vec![
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"get_time","arguments":""}}),
+                    json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{}"}),
+                    json!({"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{}"}),
+                    json!({"type":"response.output_item.done","output_index":0,"item":function_call}),
+                ],
+                function_call,
+                "tool_use",
+            ),
+            (
+                vec![
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}),
+                    json!({"type":"response.content_part.added","item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
+                    json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"It is noon."}),
+                    json!({"type":"response.output_text.done","item_id":"msg_1","output_index":0,"content_index":0,"text":"It is noon."}),
+                    json!({"type":"response.content_part.done","item_id":"msg_1","output_index":0,"content_index":0,"part":message["content"][0]}),
+                    json!({"type":"response.output_item.done","output_index":0,"item":message}),
+                ],
+                message,
+                "end_turn",
+            ),
+        ] {
+            let mut before = responses_event(
+                json!({"type":"response.created","response":{"id":"resp_1","model":"gpt-5","status":"in_progress","output":[],"usage":null}}),
+            );
+            for event in item_events {
+                before.push_str(&responses_event(event));
+            }
+            let after = responses_event(json!({
+                "type":"response.completed",
+                "response":{
+                    "id":"resp_1",
+                    "model":"gpt-5",
+                    "status":"completed",
+                    "output":[item],
+                    "usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":900},"output_tokens":20}
+                }
+            }));
+
+            let (release, released) = futures::channel::oneshot::channel::<()>();
+            let upstream = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(Bytes::from(before));
+                let _ = released.await;
+                yield Ok(Bytes::from(after));
+            };
+            let converted =
+                create_anthropic_sse_stream_from_responses(upstream, StreamCompletion::default());
+            tokio::pin!(converted);
+            let mut sent_before_release = String::new();
+            while let Some(Some(chunk)) = converted.next().now_or_never() {
+                sent_before_release.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+            }
+            release.send(()).unwrap();
+            let sent_after_release: String = converted
+                .map(|chunk| String::from_utf8_lossy(&chunk.unwrap()).into_owned())
+                .collect()
+                .await;
+
+            let before_events = parse_anthropic_events(&sent_before_release);
+            let after_events = parse_anthropic_events(&sent_after_release);
+            assert!(before_events
+                .iter()
+                .any(|e| e["type"] == "content_block_delta"));
+            assert!(!before_events
+                .iter()
+                .any(|e| e["type"] == "content_block_stop"));
+            let after_types: Vec<_> = after_events
+                .iter()
+                .filter_map(|e| e["type"].as_str())
+                .collect();
+            assert_eq!(
+                after_types,
+                ["content_block_stop", "message_delta", "message_stop"]
+            );
+            assert_eq!(after_events[1]["delta"]["stop_reason"], stop_reason);
+            assert_eq!(
+                after_events[1]["usage"],
+                json!({"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 900})
+            );
+        }
     }
 }

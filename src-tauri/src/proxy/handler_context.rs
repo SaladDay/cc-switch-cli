@@ -28,6 +28,7 @@ pub struct HandlerContext {
     pub session_id: String,
     pub session_client_provided: bool,
     pub current_provider_id_at_start: String,
+    pub route_revision: u64,
 }
 
 impl HandlerContext {
@@ -37,6 +38,7 @@ impl HandlerContext {
         headers: &HeaderMap,
         body: &Value,
     ) -> Result<Self, ProxyError> {
+        let route_revision = state.db.route_revision(&app_type);
         let _ = crate::settings::reload_settings();
         let current_provider_id_at_start =
             crate::settings::get_effective_current_provider(&state.db, &app_type)
@@ -83,6 +85,7 @@ impl HandlerContext {
             session_id: session_result.session_id,
             session_client_provided: session_result.client_provided,
             current_provider_id_at_start,
+            route_revision,
         })
     }
 

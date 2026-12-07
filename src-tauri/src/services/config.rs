@@ -123,10 +123,34 @@ impl ConfigService {
         Ok(Self::restore_from_backup_id_with_warning(backup_id, state)?.0)
     }
 
+    pub(crate) fn validate_backup_id(backup_id: &str) -> Result<(), AppError> {
+        let mut components = Path::new(backup_id).components();
+        let is_single_normal = matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(part)), None) if part == backup_id
+        );
+        if !is_single_normal
+            || backup_id.is_empty()
+            || backup_id.contains("..")
+            || backup_id.contains('/')
+            || backup_id.contains('\\')
+            || (cfg!(windows) && backup_id.contains(':'))
+            || backup_id.contains('\0')
+        {
+            return Err(AppError::InvalidInput(format!(
+                "无效的备份 ID: {}",
+                backup_id
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn restore_from_backup_id_with_warning(
         backup_id: &str,
         state: &AppState,
     ) -> Result<(String, Option<String>), AppError> {
+        Self::validate_backup_id(backup_id)?;
+
         let config_path = crate::config::get_app_config_path();
         let backup_dir = config_path
             .parent()
@@ -262,10 +286,33 @@ impl ConfigService {
                 backup_id
             };
             state.refresh_config_from_db()?;
-            let warning = crate::services::sync_protocol::project_restored_state_best_effort(
-                state,
-                "Configuration import",
-            );
+            let mut warnings = Vec::new();
+            if let Err(error) =
+                crate::services::global_proxy::reload_global_proxy_from_db(&state.db)
+            {
+                warnings.push(format!("global proxy: {error}"));
+            }
+            #[cfg(unix)]
+            {
+                if let Err(error) = crate::daemon::notify_outbound_proxy_reload() {
+                    warnings.push(format!("daemon proxy reload: {error}"));
+                }
+                if let Err(error) = state
+                    .proxy_service
+                    .notify_foreground_outbound_proxy_reload()
+                {
+                    warnings.push(format!("foreground proxy reload: {error}"));
+                }
+            }
+            if let Some(projection_warning) =
+                crate::services::sync_protocol::project_restored_state_best_effort(
+                    state,
+                    "Configuration import",
+                )
+            {
+                warnings.push(projection_warning);
+            }
+            let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
             Ok((backup_id, warning))
         })
     }
@@ -481,5 +528,21 @@ impl ConfigService {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConfigService;
+
+    #[test]
+    fn validate_backup_id_rejects_traversal_and_separators() {
+        assert!(ConfigService::validate_backup_id("backup_20260101_120000").is_ok());
+        for bad in ["", ".", "..", "../secret", "a/b", r"a\b", "id\0suffix"] {
+            assert!(
+                ConfigService::validate_backup_id(bad).is_err(),
+                "expected invalid backup_id: {bad:?}"
+            );
+        }
     }
 }

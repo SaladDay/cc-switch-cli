@@ -58,10 +58,10 @@ const USAGE_MAINTENANCE_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// 每次修改表结构时递增，并在 schema.rs 中添加相应的迁移逻辑
 ///
 /// 注意：本库 schema 与上游项目保持一致（WebDAV 亦会整库同步），只跟随上游
-/// 已有的迁移推进版本（当前 v27），
+/// 已有的迁移推进版本（当前 v31），
 /// 本仓库不得自行加表/加列或提升版本号；本地新增的持久化需求一律放独立
 /// sidecar 存储（如 session_manager::scan_cache_store）。
-pub(crate) const SCHEMA_VERSION: i32 = 30;
+pub(crate) const SCHEMA_VERSION: i32 = 31;
 
 fn database_open_flags() -> OpenFlags {
     OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -383,9 +383,17 @@ pub struct Database {
     pub(crate) conn: Mutex<Connection>,
     runtime_key: String,
     db_path: Option<PathBuf>,
+    pub(crate) route_revisions: Arc<[AtomicU64; 7]>,
 }
 
 impl Database {
+    pub(crate) fn route_revision(&self, app: &crate::app_config::AppType) -> u64 {
+        self.route_revisions[app.clone() as usize].load(Ordering::Acquire)
+    }
+
+    pub(crate) fn advance_route_revision(&self, app: &crate::app_config::AppType) {
+        self.route_revisions[app.clone() as usize].fetch_add(1, Ordering::AcqRel);
+    }
     fn configure_connection(conn: &Connection) -> Result<(), AppError> {
         conn.execute("PRAGMA foreign_keys = ON;", [])
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -624,6 +632,7 @@ impl Database {
             conn: Mutex::new(conn),
             runtime_key: format!("file:{}", db_path.display()),
             db_path: Some(db_path.clone()),
+            route_revisions: Arc::default(),
         };
 
         let version = {
@@ -773,6 +782,7 @@ impl Database {
             conn: Mutex::new(conn),
             runtime_key: format!("file:{}", db_path.display()),
             db_path: Some(db_path),
+            route_revisions: Arc::default(),
         })
     }
 
@@ -794,6 +804,7 @@ impl Database {
                 NEXT_MEMORY_DB_ID.fetch_add(1, Ordering::Relaxed)
             ),
             db_path: None,
+            route_revisions: Arc::default(),
         };
         db.create_tables()?;
         db.ensure_model_pricing_seeded()?;
@@ -978,6 +989,7 @@ impl Database {
             conn: Mutex::new(conn),
             runtime_key: self.runtime_key.clone(),
             db_path: Some(db_path),
+            route_revisions: self.route_revisions.clone(),
         })
     }
 

@@ -166,7 +166,7 @@ pub(crate) fn plan(input: AuthInput<'_>) -> AuthPlan {
         .filter(|auth| !managed && !residue && codex_auth_has_login_material(auth));
 
     if let Some(row_auth) = input.leaving_official {
-        if native.is_none() && !managed {
+        if native.is_none() && !managed && !residue {
             match oauth_identity(row_auth) {
                 Some(id) => {
                     stash.take(&id);
@@ -485,5 +485,36 @@ mod tests {
         let plan = plan(input(Some(&alice), AuthTarget::ProxyThirdParty, ready()));
         assert_eq!(plan.auth, None);
         assert!(plan.login_on_disk);
+    }
+
+    #[test]
+    fn third_party_residue_does_not_invalidate_stashed_oauth_when_leaving_official() {
+        let alice = login("alice");
+        let relay_key = "sk-relay";
+        let residue = json!({ "OPENAI_API_KEY": relay_key });
+        let official_row_auth = residue.clone();
+        let third_party_keys = vec![relay_key.to_string()];
+
+        let mut stash = ready();
+        stash.put(&alice);
+        let stash_before = stash.clone();
+        let alice_id = oauth_identity(&alice).expect("alice identity");
+
+        let away = plan(AuthInput {
+            third_party_keys: &third_party_keys,
+            leaving_official: Some(&official_row_auth),
+            ..input(
+                Some(&residue),
+                AuthTarget::ThirdParty { preserve: true },
+                stash,
+            )
+        });
+
+        assert_eq!(away.auth, Some(None));
+        assert!(!away.login_on_disk);
+
+        let resulting_stash = away.stash.as_ref().unwrap_or(&stash_before);
+        assert_eq!(resulting_stash.logins.get(&alice_id), Some(&alice));
+        assert_eq!(resulting_stash.last.as_deref(), Some(alice_id.as_str()));
     }
 }

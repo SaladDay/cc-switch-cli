@@ -2,14 +2,15 @@
 
 use super::{
     codex_chat_common::{
-        extract_reasoning_field_text, split_leading_think_block, strip_leading_think_open_tag,
+        chat_content_segments, extract_reasoning_field_text, split_leading_think_block,
+        strip_leading_think_open_tag, ChatContentSegment,
     },
     codex_responses_sse::response_terminal,
     transform_codex_chat::{
-        chat_usage_to_responses_usage, custom_tool_input_from_chat_arguments,
-        response_id_from_chat_id, response_status_from_finish_reason,
-        response_tool_call_item_from_chat_name, response_tool_call_item_id_from_chat_name,
-        CodexToolContext,
+        chat_reasoning_item_id, chat_response_status, chat_usage_to_responses_usage,
+        custom_tool_input_from_chat_arguments, is_actionable_response_item,
+        response_id_from_chat_id, response_message_item_id, response_tool_call_item_from_chat_name,
+        response_tool_call_item_id_from_chat_name, CodexToolContext,
     },
 };
 use crate::proxy::json_canonical::canonicalize_tool_arguments_str;
@@ -146,9 +147,16 @@ impl ChatToResponsesState {
                 events.extend(self.push_reasoning_delta(&reasoning));
             }
 
-            if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
-                if !content.is_empty() {
-                    events.extend(self.push_content_delta(content));
+            if let Some(content) = delta.get("content") {
+                for segment in chat_content_segments(content) {
+                    match segment {
+                        ChatContentSegment::Thinking(thinking) => {
+                            events.extend(self.push_reasoning_delta(&thinking));
+                        }
+                        ChatContentSegment::Text(text) => {
+                            events.extend(self.push_content_delta(&text));
+                        }
+                    }
                 }
             }
 
@@ -294,7 +302,7 @@ impl ChatToResponsesState {
 
         if !self.reasoning.added {
             let output_index = self.next_output_index();
-            let item_id = format!("rs_{}", self.response_id);
+            let item_id = chat_reasoning_item_id(&self.response_id, output_index);
             self.reasoning.output_index = Some(output_index);
             self.reasoning.item_id = item_id.clone();
             self.reasoning.added = true;
@@ -348,7 +356,7 @@ impl ChatToResponsesState {
 
         if !self.text.added {
             let output_index = self.next_output_index();
-            let item_id = format!("{}_msg", self.response_id);
+            let item_id = response_message_item_id(&self.response_id);
             self.text.output_index = Some(output_index);
             self.text.item_id = item_id.clone();
             self.text.added = true;
@@ -557,7 +565,8 @@ impl ChatToResponsesState {
         // failed with stream_truncated).
         if self.finish_reason.is_none() {
             let output = self.completed_output_items();
-            if output.is_empty() {
+            let has_actionable_output = output.iter().any(is_actionable_response_item);
+            if !has_actionable_output {
                 events.push(self.failed_event(
                     "Stream truncated before any output was produced".to_string(),
                     Some("stream_truncated".to_string()),
@@ -571,10 +580,24 @@ impl ChatToResponsesState {
             return events;
         }
 
-        let status = response_status_from_finish_reason(self.finish_reason.as_deref());
-        let mut response = self.base_response(status, self.completed_output_items());
-        if status == "incomplete" {
-            response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+        let (status, incomplete_reason) = chat_response_status(self.finish_reason.as_deref());
+        let output = self.completed_output_items();
+        let has_actionable_output = output.iter().any(is_actionable_response_item);
+        if status == "completed" && self.reasoning.added && !has_actionable_output {
+            events.push(
+                self.failed_event(
+                    "Upstream returned reasoning without any assistant message or tool call"
+                        .to_string(),
+                    Some("upstream_reasoning_only_turn".to_string()),
+                ),
+            );
+            self.completed = true;
+            return events;
+        }
+
+        let mut response = self.base_response(status, output);
+        if let Some(reason) = incomplete_reason {
+            response["incomplete_details"] = json!({ "reason": reason });
         }
 
         events.push(response_terminal(&response));
@@ -1510,5 +1533,50 @@ mod tests {
         assert!(output.contains("quota exceeded"));
         assert!(output.contains("rate_limit_exceeded"));
         assert!(!output.contains("event: response.completed"));
+    }
+
+    #[tokio::test]
+    async fn streamed_message_and_reasoning_item_ids_avoid_official_lookup_shapes() {
+        let output = collect(vec![
+            "data: {\"id\":\"dba7d7f2a5431337cbcef8bcb6e27b76\",\"created\":1,\"model\":\"glm-5\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Think.\"}}]}\n\n",
+            "data: {\"id\":\"dba7d7f2a5431337cbcef8bcb6e27b76\",\"created\":1,\"model\":\"glm-5\",\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        let events = parse_sse_events(&output);
+        let reasoning = events
+            .iter()
+            .find(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "reasoning")
+            .unwrap();
+        assert_eq!(
+            reasoning["item"]["id"],
+            "rs_resp_dba7d7f2a5431337cbcef8bcb6e27b76_0"
+        );
+        let msg = events
+            .iter()
+            .find(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "message")
+            .unwrap();
+        assert_eq!(msg["item"]["id"], "msg_dba7d7f2a5431337cbcef8bcb6e27b76");
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_turns_emit_failed_or_incomplete_without_completed() {
+        let completed_reasoning_only = collect(vec![
+            "data: {\"id\":\"chatcmpl_think_stop\",\"model\":\"gemini-4-argon\",\"choices\":[{\"delta\":{\"reasoning_content\":\"only thinking\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        assert!(completed_reasoning_only.contains("event: response.failed"));
+        assert!(completed_reasoning_only.contains("upstream_reasoning_only_turn"));
+        assert!(!completed_reasoning_only.contains("event: response.completed"));
+
+        let truncated_reasoning_only = collect(vec![
+            "data: {\"id\":\"chatcmpl_think_cap\",\"model\":\"gemini-4-argon\",\"choices\":[{\"delta\":{\"reasoning_content\":\"looping thought\"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl_think_cap\",\"model\":\"gemini-4-argon\",\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":65536,\"total_tokens\":65636}}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        assert!(truncated_reasoning_only.contains("event: response.incomplete"));
+        assert!(!truncated_reasoning_only.contains("event: response.completed"));
     }
 }

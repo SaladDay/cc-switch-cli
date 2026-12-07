@@ -121,15 +121,27 @@ fn current_timestamp() -> i64 {
 }
 
 fn detect_coding_plan_provider_id(base_url: &str) -> Option<&'static str> {
-    let url = base_url.to_lowercase();
-    if url.contains("api.kimi.com/coding") {
-        Some("kimi")
-    } else if url.contains("bigmodel.cn") || url.contains("api.z.ai") {
-        Some("zhipu")
-    } else if url.contains("api.minimaxi.com")
-        || url.contains("api.minimax.com")
-        || url.contains("api.minimax.io")
+    let url = base_url.trim().to_ascii_lowercase();
+    let rest = crate::codex_config::url_after_scheme(&url);
+    let path = rest
+        .find(['/', '?', '#'])
+        .map_or("", |i| &rest[i..])
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    if crate::codex_config::codex_url_host_matches_any(base_url, &["api.kimi.com"])
+        && path.starts_with("/coding")
     {
+        Some("kimi")
+    } else if crate::codex_config::codex_url_host_matches_any(
+        base_url,
+        &["bigmodel.cn", "api.z.ai"],
+    ) {
+        Some("zhipu")
+    } else if crate::codex_config::codex_url_host_matches_any(
+        base_url,
+        &["api.minimaxi.com", "api.minimax.cn", "api.minimax.io"],
+    ) {
         Some("minimax")
     } else {
         None

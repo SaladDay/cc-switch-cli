@@ -11,7 +11,7 @@ use crate::services::sql_helpers::{
 use chrono::{Local, NaiveDate, TimeZone, Timelike};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
 
 /// 使用量汇总
@@ -144,6 +144,7 @@ pub struct RequestLogDetail {
     /// Internal storage semantics; omitted from serialized CLI/TUI payloads.
     #[serde(skip)]
     pub input_token_semantics: i64,
+    pub fresh_input_tokens: u32,
     pub input_cost_usd: String,
     pub output_cost_usd: String,
     pub cache_read_cost_usd: String,
@@ -160,15 +161,15 @@ pub struct RequestLogDetail {
     pub data_source: Option<String>,
 }
 
-/// 把 26 列的查询结果映射为 `RequestLogDetail`。
+/// 把 27 列的查询结果映射为 `RequestLogDetail`。
 ///
-/// 调用方的 SELECT **必须**按以下顺序返回 26 列：
+/// 调用方的 SELECT **必须**按以下顺序返回 27 列：
 /// `request_id, provider_id, provider_name, app_type, model, request_model,
 ///  pricing_model, cost_multiplier, input_tokens, output_tokens, cache_read_tokens,
 ///  cache_creation_tokens, input_cost_usd, output_cost_usd, cache_read_cost_usd,
 ///  cache_creation_cost_usd, total_cost_usd, is_streaming, latency_ms,
 ///  first_token_ms, duration_ms, status_code, error_message, created_at,
-///  data_source, input_token_semantics`
+///  data_source, input_token_semantics, fresh_input_sql(..)`
 ///
 /// 不需要 provider_name 时（如 backfill）SELECT `NULL AS provider_name` 占位即可。
 fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLogDetail> {
@@ -201,6 +202,7 @@ fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reques
         created_at: row.get(23)?,
         data_source: row.get(24)?,
         input_token_semantics: row.get::<_, i64>(25)?,
+        fresh_input_tokens: row.get::<_, i64>(26)? as u32,
     })
 }
 
@@ -231,9 +233,67 @@ fn data_source_expr(log_alias: &str) -> String {
     format!("COALESCE({log_alias}.data_source, 'proxy')")
 }
 
+fn strip_model_prefix_sql(expr: &str) -> String {
+    format!("REPLACE(TRIM({expr}), RTRIM(TRIM({expr}), REPLACE(TRIM({expr}), '/', '')), '')")
+}
+
+/// 跨来源去重的模型匹配条件。
+///
+/// 常规路径按上游回显模型匹配（支持剥离 `provider/` 等命名空间前缀，如 `antigravity/`）。
+/// Claude / Codex 会话允许再匹配代理记录的请求模型：代理 `model` 可能已被改写，
+/// 而会话日志保留了客户端或归一化后的请求模型。空白或 `unknown` 请求模型不放宽匹配。
+fn session_proxy_model_match_sql(
+    proxy_model: &str,
+    proxy_request_model: &str,
+    proxy_request_id: &str,
+    session_model: &str,
+    session_app_type: &str,
+    session_data_source: Option<&str>,
+) -> String {
+    let p_model = strip_model_prefix_sql(proxy_model);
+    let s_model = strip_model_prefix_sql(session_model);
+    let p_req_model = strip_model_prefix_sql(proxy_request_model);
+    let fallback_source = match session_data_source {
+        Some(ds) => format!(
+            "(({session_app_type} = 'claude' AND {ds} = 'session_log' AND {proxy_request_id} NOT LIKE 'session:%') \
+             OR ({session_app_type} = 'codex' AND {ds} = 'codex_session'))"
+        ),
+        None => format!(
+            "(({session_app_type} = 'claude' AND {proxy_request_id} NOT LIKE 'session:%') \
+             OR {session_app_type} = 'codex')"
+        ),
+    };
+    format!(
+        "(
+            (
+                NULLIF({p_model}, '') IS NOT NULL
+                AND NULLIF({s_model}, '') IS NOT NULL
+                AND LOWER({p_model}) = LOWER({s_model})
+            )
+            OR LOWER(TRIM({proxy_model})) = 'unknown'
+            OR LOWER(TRIM({session_model})) = 'unknown'
+            OR (
+                {fallback_source}
+                AND NULLIF({p_req_model}, '') IS NOT NULL
+                AND LOWER({p_req_model}) <> 'unknown'
+                AND NULLIF({s_model}, '') IS NOT NULL
+                AND LOWER({p_req_model}) = LOWER({s_model})
+            )
+        )"
+    )
+}
+
 pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
     let data_source = data_source_expr(log_alias);
     let proxy_data_source = data_source_expr("proxy_dedup");
+    let model_match = session_proxy_model_match_sql(
+        "proxy_dedup.model",
+        "proxy_dedup.request_model",
+        "proxy_dedup.request_id",
+        &format!("{log_alias}.model"),
+        &format!("{log_alias}.app_type"),
+        Some(&data_source),
+    );
     format!(
         "NOT (
             {data_source} IN ('session_log', 'codex_session', 'gemini_session', 'opencode_session')
@@ -257,11 +317,7 @@ pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
                   AND proxy_dedup.created_at BETWEEN
                       {log_alias}.created_at - {SESSION_PROXY_DEDUP_WINDOW_SECONDS}
                       AND {log_alias}.created_at + {SESSION_PROXY_DEDUP_WINDOW_SECONDS}
-                  AND (
-                      LOWER(proxy_dedup.model) = LOWER({log_alias}.model)
-                      OR LOWER(proxy_dedup.model) = 'unknown'
-                      OR LOWER({log_alias}.model) = 'unknown'
-                  )
+                  AND {model_match}
             )
         )"
     )
@@ -314,6 +370,14 @@ pub(crate) fn has_matching_proxy_usage_log(
         matches!(key.app_type, "codex" | "gemini" | "opencode") && key.cache_creation_tokens == 0;
 
     let l_data_source = data_source_expr("l");
+    let model_match = session_proxy_model_match_sql(
+        "l.model",
+        "l.request_model",
+        "l.request_id",
+        "?2",
+        "?1",
+        None,
+    );
     let sql = format!(
         "SELECT EXISTS (
             SELECT 1
@@ -327,11 +391,7 @@ pub(crate) fn has_matching_proxy_usage_log(
               AND l.cache_read_tokens = ?5
               AND (l.cache_creation_tokens = ?6 OR ?9 = 1)
               AND l.created_at BETWEEN ?7 - ?8 AND ?7 + ?8
-              AND (
-                  LOWER(l.model) = LOWER(?2)
-                  OR LOWER(l.model) = 'unknown'
-                  OR LOWER(?2) = 'unknown'
-              )
+              AND {model_match}
         )"
     );
 
@@ -784,16 +844,17 @@ impl Database {
             }
 
             let app_type_filter = if app_type.is_some() {
-                "AND l.app_type = ?4"
+                "AND l.app_type = ?5"
             } else {
                 ""
             };
 
             let effective_filter = effective_usage_log_filter("l");
             let fresh_input = fresh_input_sql("l");
+            // Fold an inclusive end on an hour boundary into the last bucket before summing.
             let sql = format!(
                 "SELECT
-                    CAST((l.created_at - ?1) / ?3 AS INTEGER) as bucket_idx,
+                    MIN(CAST((l.created_at - ?1) / ?3 AS INTEGER), ?4) as bucket_idx,
                     COUNT(*) as request_count,
                     COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0) as total_cost,
                     COALESCE(SUM({fresh_input} + l.output_tokens), 0) as total_tokens,
@@ -828,18 +889,18 @@ impl Database {
             let mut map: HashMap<i64, DailyStats> = HashMap::new();
 
             let rows = if let Some(at) = app_type {
-                stmt.query_map(params![start_ts, end_ts, bucket_seconds, at], row_mapper)?
+                stmt.query_map(
+                    params![start_ts, end_ts, bucket_seconds, bucket_count - 1, at],
+                    row_mapper,
+                )?
             } else {
-                stmt.query_map(params![start_ts, end_ts, bucket_seconds], row_mapper)?
+                stmt.query_map(
+                    params![start_ts, end_ts, bucket_seconds, bucket_count - 1],
+                    row_mapper,
+                )?
             };
             for row in rows {
-                let (mut bucket_idx, stat) = row?;
-                if bucket_idx < 0 {
-                    continue;
-                }
-                if bucket_idx >= bucket_count {
-                    bucket_idx = bucket_count - 1;
-                }
+                let (bucket_idx, stat) = row?;
                 map.insert(bucket_idx, stat);
             }
 
@@ -1332,6 +1393,7 @@ impl Database {
         params.push(Box::new(offset as i64));
 
         let logs_pname = provider_name_coalesce("l", "p");
+        let logs_fresh_input = fresh_input_sql("l");
         let sql = format!(
             "SELECT l.request_id, l.provider_id, {logs_pname} as provider_name, l.app_type, l.model,
                     l.request_model, l.pricing_model, l.cost_multiplier,
@@ -1339,7 +1401,7 @@ impl Database {
                     l.input_cost_usd, l.output_cost_usd, l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
                     l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
                     l.status_code, l.error_message, l.created_at, l.data_source,
-                    l.input_token_semantics
+                    l.input_token_semantics, {logs_fresh_input} AS fresh_input_tokens
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              {where_clause}
@@ -1376,14 +1438,15 @@ impl Database {
         let conn = lock_conn!(self.conn);
 
         let detail_pname = provider_name_coalesce("l", "p");
+        let detail_fresh_input = fresh_input_sql("l");
         let detail_sql = format!(
             "SELECT l.request_id, l.provider_id, {detail_pname} as provider_name, l.app_type, l.model,
                     l.request_model, l.pricing_model, l.cost_multiplier,
-                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-                    input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
-                    is_streaming, latency_ms, first_token_ms, duration_ms,
-                    status_code, error_message, created_at, l.data_source,
-                    l.input_token_semantics
+                    l.input_tokens, l.output_tokens, l.cache_read_tokens, l.cache_creation_tokens,
+                    l.input_cost_usd, l.output_cost_usd, l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
+                    l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
+                    l.status_code, l.error_message, l.created_at, l.data_source,
+                    l.input_token_semantics, {detail_fresh_input} AS fresh_input_tokens
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              WHERE l.request_id = ?"
@@ -1532,30 +1595,32 @@ impl Database {
         conn: &Connection,
         only_model_id: Option<&str>,
     ) -> Result<u64, AppError> {
-        const BASE_SQL: &str =
+        let fresh_input = fresh_input_sql("");
+        let base_sql = format!(
             "SELECT request_id, provider_id, NULL AS provider_name, app_type, model, request_model,
                         pricing_model, cost_multiplier,
                         input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                         input_cost_usd, output_cost_usd, cache_read_cost_usd,
                         cache_creation_cost_usd, total_cost_usd, is_streaming, latency_ms,
                         first_token_ms, duration_ms, status_code, error_message, created_at,
-                        data_source, input_token_semantics
+                        data_source, input_token_semantics, {fresh_input} AS fresh_input_tokens
              FROM proxy_request_logs
              WHERE CAST(total_cost_usd AS REAL) <= 0
                AND (input_tokens > 0 OR output_tokens > 0
                     OR cache_read_tokens > 0 OR cache_creation_tokens > 0)
-               AND (pricing_model IS NULL OR TRIM(pricing_model) = '')";
+               AND (pricing_model IS NULL OR TRIM(pricing_model) = '')"
+        );
 
         let mut logs = {
             match only_model_id {
                 Some(model) => {
-                    let sql = format!("{BASE_SQL} AND (model = ?1 OR request_model = ?1)");
+                    let sql = format!("{base_sql} AND (model = ?1 OR request_model = ?1)");
                     let mut stmt = conn.prepare(&sql)?;
                     let rows = stmt.query_map([model], row_to_request_log_detail)?;
                     rows.collect::<Result<Vec<_>, _>>()?
                 }
                 None => {
-                    let mut stmt = conn.prepare(BASE_SQL)?;
+                    let mut stmt = conn.prepare(&base_sql)?;
                     let rows = stmt.query_map([], row_to_request_log_detail)?;
                     rows.collect::<Result<Vec<_>, _>>()?
                 }
@@ -1656,11 +1721,21 @@ impl Database {
         let base_total = input_cost + output_cost + cache_read_cost + cache_creation_cost;
         let total_cost = base_total * multiplier;
 
-        log.input_cost_usd = format!("{input_cost:.6}");
-        log.output_cost_usd = format!("{output_cost:.6}");
-        log.cache_read_cost_usd = format!("{cache_read_cost:.6}");
-        log.cache_creation_cost_usd = format!("{cache_creation_cost:.6}");
-        log.total_cost_usd = format!("{total_cost:.6}");
+        // 至少 6 位小数、不截断：只存 6 位会把极小额（几个 token、低倍率）写成 0，
+        // 下次读取又被当成缺价重算。界面显示时再舍入。
+        fn cost_string(value: rust_decimal::Decimal) -> String {
+            let value = value.normalize();
+            if value.scale() < 6 {
+                format!("{value:.6}")
+            } else {
+                value.to_string()
+            }
+        }
+        log.input_cost_usd = cost_string(input_cost);
+        log.output_cost_usd = cost_string(output_cost);
+        log.cache_read_cost_usd = cost_string(cache_read_cost);
+        log.cache_creation_cost_usd = cost_string(cache_creation_cost);
+        log.total_cost_usd = cost_string(total_cost);
         log.pricing_model = Some(pricing_model.clone());
 
         conn.execute(
@@ -1794,6 +1869,12 @@ struct RawModelPricingMatch {
     cache_creation_cost_per_million: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PricingCandidate {
+    model_id: String,
+    allow_prefix_match: bool,
+}
+
 fn find_model_pricing_raw(
     conn: &Connection,
     model_id: &str,
@@ -1804,14 +1885,14 @@ fn find_model_pricing_raw(
     }
 
     for candidate in &candidates {
-        if let Some(row) = query_model_pricing_exact(conn, candidate)? {
+        if let Some(row) = query_model_pricing_exact(conn, &candidate.model_id)? {
             return Ok(Some(row));
         }
     }
 
     for candidate in &candidates {
-        if should_try_pricing_prefix_match(candidate) {
-            if let Some(row) = query_model_pricing_prefix(conn, candidate)? {
+        if candidate.allow_prefix_match && should_try_pricing_prefix_match(&candidate.model_id) {
+            if let Some(row) = query_model_pricing_prefix(conn, &candidate.model_id)? {
                 return Ok(Some(row));
             }
         }
@@ -1876,37 +1957,75 @@ fn query_model_pricing_prefix(
     .map_err(|e| AppError::Database(format!("查询模型前缀定价失败: {e}")))
 }
 
-fn model_pricing_candidates(model_id: &str) -> Vec<String> {
+fn model_pricing_candidates(model_id: &str) -> Vec<PricingCandidate> {
     let cleaned = clean_model_id_for_pricing(model_id);
     if is_placeholder_pricing_model(&cleaned) {
         return Vec::new();
     }
 
     let mut candidates = Vec::new();
-    let mut queue = vec![cleaned];
+    let mut queue = VecDeque::from([PricingCandidate {
+        model_id: cleaned,
+        allow_prefix_match: true,
+    }]);
 
-    while let Some(candidate) = queue.pop() {
+    while let Some(candidate) = queue.pop_front() {
+        let allow_prefix_match = candidate.allow_prefix_match;
         if !push_unique_candidate(&mut candidates, candidate.clone()) {
             continue;
         }
+        let candidate = candidate.model_id;
+        let push_derived = |queue: &mut VecDeque<PricingCandidate>, model_id: String| {
+            queue.push_back(PricingCandidate {
+                model_id,
+                allow_prefix_match,
+            });
+        };
 
         if let Some(stripped) = strip_known_model_namespace(&candidate) {
-            queue.push(stripped);
+            push_derived(&mut queue, stripped);
         }
         if let Some(stripped) = strip_claude_desktop_non_anthropic_prefix(&candidate) {
-            queue.push(stripped);
+            push_derived(&mut queue, stripped);
         }
         if let Some(stripped) = strip_bedrock_model_version_suffix(&candidate) {
-            queue.push(stripped);
+            push_derived(&mut queue, stripped);
         }
         if let Some(stripped) = strip_model_date_suffix(&candidate) {
-            queue.push(stripped);
+            push_derived(&mut queue, stripped);
         }
         if let Some(stripped) = strip_reasoning_effort_suffix(&candidate) {
-            queue.push(stripped);
+            push_derived(&mut queue, stripped);
         }
-        if candidate.starts_with("claude-") && candidate.contains('.') {
-            queue.push(candidate.replace('.', "-"));
+        if candidate.starts_with("claude-")
+            && candidate.contains('.')
+            && strip_claude_desktop_non_anthropic_prefix(&candidate).is_none()
+        {
+            push_derived(&mut queue, candidate.replace('.', "-"));
+        }
+        if let Some(stripped) = strip_gemini_flash_tiered_suffix(&candidate) {
+            queue.push_back(PricingCandidate {
+                model_id: stripped,
+                allow_prefix_match: false,
+            });
+        }
+        if candidate == "gemini-4-hydrogen-tiered" {
+            queue.push_back(PricingCandidate {
+                model_id: "gemini-4-hydrogen".to_string(),
+                allow_prefix_match: false,
+            });
+        }
+        if matches!(
+            candidate.as_str(),
+            "gemini-4-hydrogen-orchestrator" | "gemini-flash-worker-agy"
+        ) {
+            queue.push_back(PricingCandidate {
+                model_id: "gemini-4-hydrogen".to_string(),
+                allow_prefix_match: false,
+            });
+        }
+        if let Some(stripped) = strip_claude_thinking_suffix(&candidate) {
+            push_derived(&mut queue, stripped);
         }
     }
 
@@ -1932,8 +2051,21 @@ fn clean_model_id_for_pricing(model_id: &str) -> String {
         .to_string()
 }
 
-fn push_unique_candidate(candidates: &mut Vec<String>, candidate: String) -> bool {
-    if candidate.is_empty() || candidates.iter().any(|existing| existing == &candidate) {
+fn push_unique_candidate(
+    candidates: &mut Vec<PricingCandidate>,
+    candidate: PricingCandidate,
+) -> bool {
+    if candidate.model_id.is_empty() {
+        return false;
+    }
+    if let Some(existing) = candidates
+        .iter_mut()
+        .find(|existing| existing.model_id == candidate.model_id)
+    {
+        if !existing.allow_prefix_match && candidate.allow_prefix_match {
+            existing.allow_prefix_match = true;
+            return true;
+        }
         return false;
     }
     candidates.push(candidate);
@@ -2049,7 +2181,36 @@ fn strip_reasoning_effort_suffix(model_id: &str) -> Option<String> {
     None
 }
 
+fn strip_gemini_flash_tiered_suffix(model_id: &str) -> Option<String> {
+    let version = model_id
+        .strip_prefix("gemini-")?
+        .strip_suffix("-flash-tiered")?;
+    (!version.is_empty()
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+    .then(|| format!("gemini-{version}-flash"))
+}
+
+fn strip_claude_thinking_suffix(model_id: &str) -> Option<String> {
+    if !model_id.starts_with("claude-")
+        || strip_claude_desktop_non_anthropic_prefix(model_id).is_some()
+    {
+        return None;
+    }
+    let base = model_id.strip_suffix("-thinking")?;
+    (base.len() > "claude-".len()).then(|| base.to_string())
+}
+
 fn should_try_pricing_prefix_match(model_id: &str) -> bool {
+    if matches!(
+        model_id,
+        "gemini-4-hydrogen-tiered" | "gemini-4-hydrogen-orchestrator" | "gemini-flash-worker-agy"
+    ) || strip_gemini_flash_tiered_suffix(model_id).is_some()
+    {
+        return false;
+    }
+
     let dash_count = model_id.matches('-').count();
 
     if model_id.starts_with("claude-") {
@@ -2139,6 +2300,7 @@ mod tests {
                 request_id TEXT PRIMARY KEY,
                 app_type TEXT NOT NULL,
                 model TEXT NOT NULL,
+                request_model TEXT,
                 input_tokens INTEGER NOT NULL,
                 output_tokens INTEGER NOT NULL,
                 cache_read_tokens INTEGER NOT NULL,
@@ -2318,9 +2480,9 @@ mod tests {
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        assert_eq!(input_cost, "4.000000");
-        assert_eq!(output_cost, "20.000000");
-        assert_eq!(total_cost, "24.000000");
+        assert_eq!(input_cost, "5.000000");
+        assert_eq!(output_cost, "30.000000");
+        assert_eq!(total_cost, "35.000000");
 
         Ok(())
     }
@@ -3582,6 +3744,494 @@ mod tests {
         // 测试不存在的模型
         let result = find_model_pricing_row(&conn, "unknown-model-123")?;
         assert!(result.is_none(), "不应该匹配不存在的模型");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_backfill_keeps_sub_micro_dollar_costs() -> Result<(), AppError> {
+        let db = Database::memory()?;
+
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT OR REPLACE INTO model_pricing
+                 (model_id, display_name, input_cost_per_million, output_cost_per_million)
+                 VALUES ('tiny-model', 'Tiny', '2', '0')",
+                [],
+            )?;
+            insert_usage_log(
+                &conn,
+                "tiny-request",
+                "claude",
+                "relay",
+                "tiny-model",
+                "proxy",
+                1000,
+                3,
+                0,
+                0,
+                0,
+                200,
+                "0",
+            )?;
+            conn.execute(
+                "UPDATE proxy_request_logs SET cost_multiplier = '0.07'
+                 WHERE request_id = 'tiny-request'",
+                [],
+            )?;
+        }
+
+        // 3 token × $2/M × 0.07 = $0.00000042：按 6 位小数存会变成 0，下次读取又被当成缺价重算。
+        assert_eq!(db.backfill_missing_usage_costs()?, 1);
+        let conn = lock_conn!(db.conn);
+        let (input_cost, total_cost): (String, String) = conn.query_row(
+            "SELECT input_cost_usd, total_cost_usd
+             FROM proxy_request_logs WHERE request_id = 'tiny-request'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(input_cost, "0.000006");
+        assert_eq!(total_cost, "0.00000042");
+        drop(conn);
+        assert_eq!(db.backfill_missing_usage_costs()?, 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_tiered_and_thinking_pricing_preserves_exact_overrides() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+
+        let flash = find_model_pricing_row(&conn, "gemini-3.8-flash")?;
+        assert!(flash.is_some());
+        assert_eq!(
+            find_model_pricing_row(&conn, "gemini-3.8-flash-tiered")?,
+            flash
+        );
+        assert_eq!(
+            find_model_pricing_row(&conn, "google.gemini-3.8-flash-tiered-high")?,
+            flash
+        );
+
+        let hydrogen = find_model_pricing_row(&conn, "gemini-4-hydrogen")?;
+        assert!(hydrogen.is_some());
+        for model in [
+            "gemini-4-hydrogen-tiered",
+            "gemini-4-hydrogen-tiered-high",
+            "gemini-4-hydrogen-orchestrator",
+            "gemini-4-hydrogen-orchestrator-high",
+            "gemini-flash-worker-agy",
+        ] {
+            assert_eq!(find_model_pricing_row(&conn, model)?, hydrogen, "{model}");
+        }
+        assert!(find_model_pricing_row(&conn, "gemini-4-hydrogen-tiered-preview")?.is_none());
+        assert!(find_model_pricing_row(&conn, "gemini-4-carbon-orchestrator")?.is_none());
+
+        let opus = find_model_pricing_row(&conn, "claude-opus-4-6")?;
+        assert!(opus.is_some());
+        assert_eq!(
+            find_model_pricing_row(&conn, "claude-opus-4.6-thinking")?,
+            opus
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_matching_proxy_log_matches_claude_request_model_after_response_rewrite(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        insert_usage_log(
+            &conn,
+            "claude-proxy-rewritten",
+            "claude",
+            "provider-cpa",
+            "grok-4.5-build-free",
+            "proxy",
+            1_000,
+            100,
+            20,
+            10,
+            5,
+            200,
+            "0.02",
+        )?;
+        conn.execute(
+            "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+            params!["claude-fable-5", "claude-proxy-rewritten"],
+        )?;
+
+        let key = DedupKey {
+            app_type: "claude",
+            model: "claude-fable-5",
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 10,
+            cache_creation_tokens: 5,
+            created_at: 1_005,
+        };
+        assert!(has_matching_proxy_usage_log(&conn, &key)?);
+        assert!(should_skip_session_insert(
+            &conn,
+            "session:msg_rewritten",
+            &key
+        )?);
+
+        for invalid_request_model in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("unknown"),
+            Some(" UNKNOWN "),
+        ] {
+            conn.execute(
+                "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+                params![invalid_request_model, "claude-proxy-rewritten"],
+            )?;
+            assert!(!has_matching_proxy_usage_log(&conn, &key)?);
+        }
+
+        conn.execute(
+            "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+            params!["claude-fable-5", "claude-proxy-rewritten"],
+        )?;
+        insert_usage_log(
+            &conn,
+            "session:msg_rewritten",
+            "claude",
+            "session_log",
+            "claude-fable-5",
+            "session_log",
+            1_005,
+            100,
+            20,
+            10,
+            5,
+            200,
+            "0.05",
+        )?;
+        let filter = effective_usage_log_filter("l");
+        let visible_count: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM proxy_request_logs l WHERE {filter}"),
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(visible_count, 1);
+
+        conn.execute("DELETE FROM proxy_request_logs", [])?;
+        insert_usage_log(
+            &conn,
+            "session:msg_proxied",
+            "claude",
+            "provider-cpa",
+            "grok-4.5-build-free",
+            "proxy",
+            2_000,
+            100,
+            20,
+            10,
+            5,
+            200,
+            "0.02",
+        )?;
+        conn.execute(
+            "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+            params!["claude-fable-5", "session:msg_proxied"],
+        )?;
+        let distinct_native = DedupKey {
+            created_at: 2_005,
+            ..key
+        };
+        assert!(!has_matching_proxy_usage_log(&conn, &distinct_native)?);
+        assert!(should_skip_session_insert(
+            &conn,
+            "session:msg_proxied",
+            &distinct_native
+        )?);
+        assert!(!should_skip_session_insert(
+            &conn,
+            "session:msg_native",
+            &distinct_native
+        )?);
+
+        insert_usage_log(
+            &conn,
+            "session:msg_native",
+            "claude",
+            "session_log",
+            "claude-fable-5",
+            "session_log",
+            2_005,
+            100,
+            20,
+            10,
+            5,
+            200,
+            "0.05",
+        )?;
+        let distinct_visible: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM proxy_request_logs l WHERE {filter}"),
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(distinct_visible, 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn hourly_trends_keep_last_hour_usage_when_a_request_lands_at_the_inclusive_end(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let start = local_ts(2026, 6, 15, 10, 0, 0);
+        let end = start + 7200;
+        {
+            let conn = lock_conn!(db.conn);
+            for (offset, tokens, cost) in [
+                (0, 10, "0.10"),
+                (3600, 20, "0.20"),
+                (7199, 30, "0.30"),
+                (7200, 40, "0.40"),
+                (7201, 80, "0.80"),
+            ] {
+                insert_usage_log(
+                    &conn,
+                    &format!("boundary-{offset}"),
+                    "claude",
+                    "p1",
+                    "example",
+                    "proxy",
+                    start + offset,
+                    tokens,
+                    tokens,
+                    0,
+                    0,
+                    200,
+                    cost,
+                )?;
+            }
+        }
+        let summary = db.get_usage_summary(Some(start), Some(end), Some("claude"))?;
+        let trend = db.get_daily_trends(Some(start), Some(end), Some("claude"))?;
+        assert_eq!(summary.total_requests, 4);
+        assert_eq!(
+            trend
+                .iter()
+                .map(|point| point.request_count)
+                .collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(trend[1].total_input_tokens, 90);
+        assert_eq!(trend[1].total_output_tokens, 90);
+        assert_eq!(trend[1].total_cost, "0.900000");
+        assert_eq!(summary.total_cost, "1.000000");
+        Ok(())
+    }
+
+    #[test]
+    fn test_matching_proxy_log_matches_codex_prefix_model() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        insert_usage_log(
+            &conn,
+            "codex-proxy-prefix",
+            "codex",
+            "provider-cpa",
+            "antigravity/gemini-3.8-flash-high",
+            "proxy",
+            1_000,
+            2_341,
+            228,
+            116_000,
+            0,
+            200,
+            "0.08",
+        )?;
+        conn.execute(
+            "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+            params!["antigravity/gemini-3.8-flash-high", "codex-proxy-prefix"],
+        )?;
+
+        let key = DedupKey {
+            app_type: "codex",
+            model: "gemini-3.8-flash-high",
+            input_tokens: 2_341,
+            output_tokens: 228,
+            cache_read_tokens: 116_000,
+            cache_creation_tokens: 0,
+            created_at: 1_001,
+        };
+
+        assert!(has_matching_proxy_usage_log(&conn, &key)?);
+        assert!(should_skip_session_insert(
+            &conn,
+            "codex-session-prefix",
+            &key
+        )?);
+
+        conn.execute(
+            "UPDATE proxy_request_logs SET model = ?1, request_model = ?2 WHERE request_id = ?3",
+            params![
+                "upstream-routed-model",
+                "antigravity/gemini-3.8-flash-high",
+                "codex-proxy-prefix"
+            ],
+        )?;
+        assert!(has_matching_proxy_usage_log(&conn, &key)?);
+
+        conn.execute(
+            "UPDATE proxy_request_logs SET model = ?1, request_model = ?2 WHERE request_id = ?3",
+            params![
+                "upstream-routed-model",
+                "cpa/antigravity/gemini-3.8-flash-high",
+                "codex-proxy-prefix"
+            ],
+        )?;
+        assert!(has_matching_proxy_usage_log(&conn, &key)?);
+
+        conn.execute(
+            "UPDATE proxy_request_logs SET model = ?1, request_model = ?2 WHERE request_id = ?3",
+            params!["upstream-routed-model", "cpa/unknown", "codex-proxy-prefix"],
+        )?;
+        assert!(!has_matching_proxy_usage_log(&conn, &key)?);
+
+        conn.execute(
+            "UPDATE proxy_request_logs SET model = ?1, request_model = ?1 WHERE request_id = ?2",
+            params![
+                "cpa/antigravity/gemini-3.8-flash-high",
+                "codex-proxy-prefix"
+            ],
+        )?;
+        assert!(has_matching_proxy_usage_log(&conn, &key)?);
+        assert!(should_skip_session_insert(
+            &conn,
+            "codex-session-prefix",
+            &key
+        )?);
+
+        let mut different_model = key;
+        different_model.model = "gemini-2.5-pro";
+        assert!(!has_matching_proxy_usage_log(&conn, &different_model)?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_effective_filter_dedups_codex_prefix_model() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        insert_usage_log(
+            &conn,
+            "codex-proxy-prefix",
+            "codex",
+            "provider-cpa",
+            "antigravity/gemini-3.8-flash-high",
+            "proxy",
+            1_000,
+            2_341,
+            228,
+            116_000,
+            0,
+            200,
+            "0.08",
+        )?;
+        conn.execute(
+            "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+            params!["antigravity/gemini-3.8-flash-high", "codex-proxy-prefix"],
+        )?;
+        insert_usage_log(
+            &conn,
+            "codex-session-prefix",
+            "codex",
+            "_codex_session",
+            "gemini-3.8-flash-high",
+            "codex_session",
+            1_001,
+            2_341,
+            228,
+            116_000,
+            0,
+            200,
+            "0.08",
+        )?;
+
+        let filter = effective_usage_log_filter("l");
+        let sql = format!(
+            "SELECT request_id FROM proxy_request_logs l WHERE {filter} ORDER BY request_id"
+        );
+        let request_ids = conn
+            .prepare(&sql)?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(request_ids, vec!["codex-proxy-prefix".to_string()]);
+
+        conn.execute(
+            "UPDATE proxy_request_logs SET model = ?1, request_model = ?1 WHERE request_id = ?2",
+            params![
+                "cpa/antigravity/gemini-3.8-flash-high",
+                "codex-proxy-prefix"
+            ],
+        )?;
+        let request_ids = conn
+            .prepare(&sql)?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(request_ids, vec!["codex-proxy-prefix".to_string()]);
+
+        conn.execute(
+            "UPDATE proxy_request_logs SET model = ?1, request_model = ?2 WHERE request_id = ?3",
+            params![
+                "upstream-routed-model",
+                "cpa/antigravity/gemini-3.8-flash-high",
+                "codex-proxy-prefix"
+            ],
+        )?;
+        let request_ids = conn
+            .prepare(&sql)?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(request_ids, vec!["codex-proxy-prefix".to_string()]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_codex_request_log_fresh_input_subtracts_cache_writes() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            insert_usage_log(
+                &conn,
+                "codex-cache-write-log",
+                "codex",
+                "p1",
+                "gpt-5.4",
+                "proxy",
+                1_000,
+                1_000,
+                120,
+                600,
+                150,
+                200,
+                "0.05",
+            )?;
+            conn.execute(
+                "UPDATE proxy_request_logs SET input_token_semantics = ?1 WHERE request_id = ?2",
+                params![INPUT_TOKEN_SEMANTICS_TOTAL, "codex-cache-write-log"],
+            )?;
+        }
+
+        let detail = db
+            .get_request_detail("codex-cache-write-log")?
+            .expect("detail row");
+        assert_eq!(detail.fresh_input_tokens, 250);
+
+        let page = db.get_request_logs(&LogFilters::default(), 0, 10)?;
+        assert_eq!(page.data.len(), 1);
+        assert_eq!(page.data[0].fresh_input_tokens, 250);
 
         Ok(())
     }

@@ -53,15 +53,6 @@ fn extract_codex_managed_oauth_account_id(auth: &Value) -> Option<String> {
 
     let tokens = auth.get("tokens").and_then(|value| value.as_object())?;
 
-    if tokens.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "access_token" | "account_id" | "id_token" | "refresh_token"
-        )
-    }) {
-        return None;
-    }
-
     let account_id = tokens
         .get("account_id")
         .and_then(|value| value.as_str())
@@ -509,5 +500,14 @@ mod tests {
         assert!(
             ensure_codex_live_auth_unchanged_for_managed_account("local-a", "refresh-a").is_err()
         );
+
+        // Codex CLI 0.172 bookkeeping keys in `tokens` must not break ownership.
+        let mut cli_refreshed = refreshed.clone();
+        cli_refreshed["tokens"]["login_owner_id"] = json!("owner");
+        cli_refreshed["tokens"]["oauth_provenance"] = json!("codex-cli");
+        assert!(codex_live_auth_is_managed_chatgpt_login(
+            &cli_refreshed,
+            "local-a"
+        ));
     }
 }

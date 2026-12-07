@@ -134,42 +134,70 @@ pub fn error_message_from_stream_events(events: &[Value]) -> Option<String> {
     events.iter().find_map(error_message_from_value)
 }
 
+const MAX_HEAD_USAGE_EVENTS: usize = 32;
+const MAX_TAIL_USAGE_EVENTS: usize = 256;
+
+#[derive(Clone, Default)]
+struct CollectedSseEvents {
+    head: Vec<Value>,
+    tail: std::collections::VecDeque<Value>,
+    dropped: usize,
+}
+
+impl CollectedSseEvents {
+    fn push(&mut self, event: Value) {
+        if self.head.len() < MAX_HEAD_USAGE_EVENTS {
+            self.head.push(event);
+            return;
+        }
+        if self.tail.len() == MAX_TAIL_USAGE_EVENTS {
+            self.tail.pop_front();
+            self.dropped += 1;
+        }
+        self.tail.push_back(event);
+    }
+
+    fn to_vec(&self) -> Vec<Value> {
+        let mut events = Vec::with_capacity(self.head.len() + self.tail.len());
+        events.extend(self.head.iter().cloned());
+        events.extend(self.tail.iter().cloned());
+        events
+    }
+}
+
 #[derive(Clone)]
 pub struct StreamLogCollector {
-    buffer: String,
-    events: Vec<Value>,
+    buffer: crate::proxy::sse::SseBuffer,
+    events: CollectedSseEvents,
     started_at: Instant,
     first_event_ms: Option<u64>,
 }
 
 impl StreamLogCollector {
     pub fn new(started_at: Instant) -> Self {
+        Self::with_max_pending_bytes(started_at, crate::proxy::sse::MAX_SSE_EVENT_BYTES)
+    }
+
+    pub(crate) fn with_max_pending_bytes(started_at: Instant, max_pending_bytes: usize) -> Self {
         Self {
-            buffer: String::new(),
-            events: Vec::new(),
+            buffer: crate::proxy::sse::SseBuffer::with_max_pending_bytes(max_pending_bytes),
+            events: CollectedSseEvents::default(),
             started_at,
             first_event_ms: None,
         }
     }
 
     pub fn record_chunk(&mut self, chunk: &Bytes) {
-        self.buffer.push_str(&String::from_utf8_lossy(chunk));
+        self.buffer.push_bytes(chunk);
 
-        while let Some((pos, delimiter_len)) = next_sse_block_boundary(&self.buffer) {
-            let block = self.buffer[..pos].to_string();
-            self.buffer = self.buffer[pos + delimiter_len..].to_string();
-
+        while let Some(block) = self.buffer.next_block() {
             if block.trim().is_empty() {
                 continue;
             }
 
             let mut data_lines = Vec::new();
-            for line in block.lines() {
-                if let Some(data) = line.strip_prefix("data:") {
-                    let data = data
-                        .strip_prefix(' ')
-                        .unwrap_or(data)
-                        .trim_end_matches('\r');
+            for line in crate::proxy::sse::split_sse_lines(block) {
+                if let Some(data) = crate::proxy::sse::strip_sse_field(line, "data") {
                     if data.trim() == "[DONE]" {
                         continue;
                     }
@@ -193,15 +221,15 @@ impl StreamLogCollector {
 
     #[expect(dead_code, reason = "kept for Claude-only stream collector callers")]
     pub fn parsed_usage(&self) -> Option<ParsedUsage> {
-        parse_claude_stream_usage(&self.events)
+        parse_claude_stream_usage(&self.events.to_vec())
     }
 
     pub fn parsed_usage_for_app(&self, app_type: &AppType) -> Option<ParsedUsage> {
-        parse_stream_usage(app_type, &self.events)
+        parse_stream_usage(app_type, &self.events.to_vec())
     }
 
     pub fn fallback_model(&self, request_model: &str) -> String {
-        fallback_model_from_stream_events(&self.events, request_model)
+        fallback_model_from_stream_events(&self.events.to_vec(), request_model)
     }
 
     pub fn first_event_ms(&self) -> Option<u64> {
@@ -209,19 +237,7 @@ impl StreamLogCollector {
     }
 
     pub fn error_message(&self) -> Option<String> {
-        error_message_from_stream_events(&self.events)
-    }
-}
-
-fn next_sse_block_boundary(buffer: &str) -> Option<(usize, usize)> {
-    let lf = buffer.find("\n\n").map(|pos| (pos, 2));
-    let crlf = buffer.find("\r\n\r\n").map(|pos| (pos, 4));
-
-    match (lf, crlf) {
-        (Some(left), Some(right)) => Some(if left.0 <= right.0 { left } else { right }),
-        (Some(left), None) => Some(left),
-        (None, Some(right)) => Some(right),
-        (None, None) => None,
+        error_message_from_stream_events(&self.events.to_vec())
     }
 }
 
@@ -572,10 +588,13 @@ impl TokenUsage {
     pub fn from_codex_stream_events_auto(events: &[Value]) -> Option<Self> {
         log::debug!("[Codex] 智能解析流式事件，共 {} 个事件", events.len());
 
-        // 先尝试 Codex Responses API 格式 (response.completed / response.incomplete 事件)
+        // 先尝试 Codex Responses API 终态事件 (response.completed / response.incomplete / response.failed)
         for event in events {
             if let Some(event_type) = event.get("type").and_then(|v| v.as_str()) {
-                if matches!(event_type, "response.completed" | "response.incomplete") {
+                if matches!(
+                    event_type,
+                    "response.completed" | "response.incomplete" | "response.failed"
+                ) {
                     if let Some(response) = event.get("response") {
                         log::debug!("[Codex] 找到 {event_type} 事件");
                         return Self::from_codex_response_auto(response);
@@ -1279,5 +1298,83 @@ mod tests {
         assert_eq!(usage.input_tokens, 100);
         assert_eq!(usage.output_tokens, 50);
         assert_eq!(usage.model, Some("gpt-4o".to_string()));
+    }
+
+    #[test]
+    fn stream_log_collector_bounds_events_and_skips_oversized_events() {
+        let mut collector = StreamLogCollector::with_max_pending_bytes(Instant::now(), 1024);
+        collector.record_chunk(&Bytes::from(
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":123}}}\n\n",
+        ));
+        let giant = format!(
+            "data: {{\"type\":\"content_block_delta\",\"blob\":\"{}\"}}\n\n",
+            "a".repeat(2048)
+        );
+        collector.record_chunk(&Bytes::from(giant));
+        for i in 0..400 {
+            let chunk = format!("data: {{\"type\":\"content_block_delta\",\"index\":{i}}}\n\n");
+            collector.record_chunk(&Bytes::from(chunk));
+        }
+        collector.record_chunk(&Bytes::from(
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":45}}\n\n",
+        ));
+
+        let retained = collector.events.to_vec();
+        assert_eq!(
+            retained.len(),
+            MAX_HEAD_USAGE_EVENTS + MAX_TAIL_USAGE_EVENTS
+        );
+        assert_eq!(retained[0]["type"], "message_start");
+        assert_eq!(retained.last().unwrap()["type"], "message_delta");
+
+        let usage = collector
+            .parsed_usage_for_app(&AppType::Claude)
+            .expect("usage parsed");
+        assert_eq!(usage.usage.input_tokens, 123);
+        assert_eq!(usage.usage.output_tokens, 45);
+        assert_eq!(usage.model, "claude-sonnet-4-5");
+        assert_eq!(usage.usage.message_id.as_deref(), Some("msg_1"));
+    }
+
+    #[test]
+    fn test_codex_stream_events_auto_incomplete_and_failed_record_usage() {
+        for terminal_type in ["response.incomplete", "response.failed"] {
+            let events = vec![
+                json!({
+                    "type": "response.created",
+                    "response": {
+                        "id": "resp_think",
+                        "model": "gemini-4-argon",
+                        "usage": {
+                            "input_tokens": 0,
+                            "output_tokens": 0,
+                            "input_tokens_details": { "cached_tokens": 0 }
+                        }
+                    }
+                }),
+                json!({
+                    "type": terminal_type,
+                    "response": {
+                        "id": "resp_think",
+                        "model": "gemini-4-argon",
+                        "status": if terminal_type == "response.incomplete" { "incomplete" } else { "failed" },
+                        "usage": {
+                            "input_tokens": 252770,
+                            "output_tokens": 65536,
+                            "input_tokens_details": {
+                                "cached_tokens": 250708
+                            }
+                        }
+                    }
+                }),
+            ];
+
+            let usage = TokenUsage::from_codex_stream_events_auto(&events)
+                .unwrap_or_else(|| panic!("{terminal_type} usage should be parsed"));
+            assert_eq!(usage.input_tokens, 252770);
+            assert_eq!(usage.output_tokens, 65536);
+            assert_eq!(usage.cache_read_tokens, 250708);
+            assert_eq!(usage.model, Some("gemini-4-argon".to_string()));
+        }
     }
 }

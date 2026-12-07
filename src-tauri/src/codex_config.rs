@@ -52,7 +52,8 @@ impl CodexCatalogToolProfile {
 /// Native Responses gateways used by the migrated presets that reject Codex's
 /// hosted web-search tool.
 const CODEX_WEB_SEARCH_REJECT_HOSTS: &[&str] = &["xiaomimimo.com", "minimaxi.com"];
-const CODEX_WEB_SEARCH_REJECT_MODEL_PREFIXES: &[&str] = &["mimo", "minimax"];
+const CODEX_WEB_SEARCH_REJECT_MODEL_PREFIXES: &[&str] =
+    &["mimo", "longcat", "minimax", "qwen3-coder", "glm", "gemini"];
 
 fn codex_top_level_model(config_text: &str) -> Option<String> {
     let doc = config_text.parse::<toml::Value>().ok()?;
@@ -63,13 +64,46 @@ fn codex_top_level_model(config_text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+pub(crate) fn url_after_scheme(url: &str) -> &str {
+    match url.split_once("://") {
+        Some((scheme, rest))
+            if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+        {
+            rest
+        }
+        _ => url,
+    }
+}
+
+pub(crate) fn codex_url_host(url_or_host: &str) -> String {
+    let rest = url_after_scheme(url_or_host.trim());
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(ipv6) = host_port.strip_prefix('[') {
+        ipv6.split(']').next().unwrap_or(ipv6)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+pub(crate) fn codex_url_host_matches_any(url_or_host: &str, hosts: &[&str]) -> bool {
+    let host = codex_url_host(url_or_host);
+    if host.is_empty() {
+        return false;
+    }
+    hosts.iter().any(|candidate| {
+        let candidate = candidate.trim_start_matches('.').to_ascii_lowercase();
+        host == candidate || host.ends_with(&format!(".{candidate}"))
+    })
+}
+
 fn codex_native_gateway_rejects_web_search(config_text: &str) -> bool {
     if let Some(base_url) = extract_codex_base_url(config_text) {
-        let base_url = base_url.to_ascii_lowercase();
-        if CODEX_WEB_SEARCH_REJECT_HOSTS
-            .iter()
-            .any(|host| base_url.contains(host))
-        {
+        if codex_url_host_matches_any(&base_url, CODEX_WEB_SEARCH_REJECT_HOSTS) {
             return true;
         }
     }
@@ -564,6 +598,30 @@ fn apply_codex_reasoning_level_override(
     true
 }
 
+fn apply_catalog_base_instructions_override(
+    entry: &mut serde_json::Map<String, Value>,
+    spec: &CodexCatalogModelSpec,
+) {
+    let Some(base_instructions) = spec
+        .base_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    entry.insert("base_instructions".to_string(), json!(base_instructions));
+    if let Some(messages) = entry
+        .get_mut("model_messages")
+        .and_then(Value::as_object_mut)
+    {
+        messages.insert(
+            "instructions_template".to_string(),
+            json!(base_instructions),
+        );
+    }
+}
+
 fn codex_catalog_model_entry(
     template: &Value,
     spec: &CodexCatalogModelSpec,
@@ -598,6 +656,8 @@ fn codex_catalog_model_entry(
         )),
     );
 
+    apply_catalog_base_instructions_override(entry_obj, spec);
+
     if profile != CodexCatalogToolProfile::ProxyChat {
         // Native `/responses` and Anthropic gateways reject or drop Codex's
         // freeform `apply_patch` (type=="custom") tool. Strip any key that would
@@ -607,8 +667,9 @@ fn codex_catalog_model_entry(
         //
         // NOTE: `base_instructions` is NOT stripped — Codex's catalog parser
         // treats it as a REQUIRED field and refuses to load the file without
-        // it ("missing field `base_instructions`"). The template carries a
-        // neutral identity default; per-vendor official text overrides below.
+        // it ("missing field `base_instructions`"). Explicit per-row overrides
+        // were applied above; the template keeps its neutral identity default
+        // otherwise.
         for key in [
             "apply_patch_tool_type",
             "web_search_tool_type",
@@ -619,14 +680,6 @@ fn codex_catalog_model_entry(
         }
         entry_obj.insert("shell_type".to_string(), json!("shell_command"));
 
-        if let Some(base_instructions) = spec
-            .base_instructions
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            entry_obj.insert("base_instructions".to_string(), json!(base_instructions));
-        }
         if let Some(parallel) = spec.supports_parallel_tool_calls {
             entry_obj.insert("supports_parallel_tool_calls".to_string(), json!(parallel));
         }
@@ -2206,6 +2259,11 @@ model = "mimo-v2.5-pro"
 [model_providers.custom]
 base_url = "https://relay.example.com/v1"
 "#,
+            r#"model_provider = "custom"
+model = "gemini-3.5-pro"
+[model_providers.custom]
+base_url = "https://relay.example.com/v1"
+"#,
         ] {
             let prepared = prepare_codex_config_text_with_model_catalog_payload(
                 &settings,
@@ -2739,6 +2797,26 @@ experimental_bearer_token = "PROXY_MANAGED"
             template.get("model_messages"),
             "custom catalog entries should keep the gpt-5.5 agent template"
         );
+
+        let overridden_settings = json!({
+            "modelCatalog": {
+                "models": [{
+                    "model": "kimi-k2",
+                    "baseInstructions": "You are Kimi."
+                }]
+            }
+        });
+        let overridden_specs = codex_catalog_model_specs(&overridden_settings, "");
+        let overridden_catalog = codex_model_catalog_from_specs(
+            &overridden_specs,
+            &template,
+            CodexCatalogToolProfile::ProxyChat,
+        );
+        let overridden_entry = &overridden_catalog["models"][0];
+        assert_eq!(overridden_entry["base_instructions"], "You are Kimi.");
+        if let Some(msg) = overridden_entry.get("model_messages") {
+            assert_eq!(msg["instructions_template"], "You are Kimi.");
+        }
         assert_eq!(
             models[0].get("additional_speed_tiers"),
             Some(&json!([])),

@@ -16,7 +16,10 @@ use super::{
     providers::gemini_shadow::GeminiShadowStore,
     providers::get_adapter,
     response::decode_buffered_response_body,
-    thinking_budget_rectifier::{rectify_thinking_budget, should_rectify_thinking_budget},
+    thinking_budget_rectifier::{
+        rectify_thinking_budget, rectify_thinking_disabled, should_rectify_thinking_budget,
+        should_rectify_thinking_disabled,
+    },
     thinking_rectifier::{
         normalize_thinking_type, rectify_anthropic_request, should_rectify_thinking_signature,
     },
@@ -720,6 +723,7 @@ impl RequestForwarder {
         let allow_transport_retry = uses_internal_transport_retry(app_type);
         let mut request_body = body.clone();
         let mut rectifier_retried = false;
+        let mut optional_param_retried = false;
 
         'request_loop: loop {
             let base_request = self
@@ -735,6 +739,7 @@ impl RequestForwarder {
                 .await
                 .map_err(StreamingRequestError::BeforeResponse)?;
             let mut attempt = 0u32;
+            let mut system_proxy_retried = false;
 
             loop {
                 let attempt_started_at = if allow_transport_retry {
@@ -762,14 +767,15 @@ impl RequestForwarder {
                 let request =
                     clone_request(&base_request).map_err(StreamingRequestError::BeforeResponse)?;
 
-                match match remaining_timeout {
-                    Some(remaining_timeout) => {
-                        tokio::time::timeout(remaining_timeout, request.send())
-                            .await
-                            .map_err(|_| ())
-                    }
-                    None => Ok(request.send().await),
-                } {
+                match send_with_system_proxy_retry(
+                    request,
+                    &base_request,
+                    provider,
+                    remaining_timeout,
+                    &mut system_proxy_retried,
+                )
+                .await
+                {
                     Ok(Ok(response)) => {
                         if response.status().is_success() {
                             if uses_codex_anthropic_protocol(app_type, provider, endpoint)
@@ -823,6 +829,18 @@ impl RequestForwarder {
                             )
                             .await
                             .map_err(StreamingRequestError::AfterResponse)?;
+
+                            if !optional_param_retried
+                                && maybe_strip_rejected_optional_sampling_param(
+                                    app_type,
+                                    provider,
+                                    &buffered_response,
+                                    &mut request_body,
+                                )
+                            {
+                                optional_param_retried = true;
+                                continue 'request_loop;
+                            }
 
                             if !rectifier_retried {
                                 if let Some(rectified_body) = maybe_rectify_claude_buffered_request(
@@ -915,6 +933,7 @@ impl RequestForwarder {
         let client = self.client_for_provider(app_type, provider);
         let mut request_body = body.clone();
         let mut rectifier_retried = false;
+        let mut optional_param_retried = false;
         let request_started_at = Instant::now();
         let allow_transport_retry = uses_internal_transport_retry(app_type);
 
@@ -932,6 +951,7 @@ impl RequestForwarder {
                 .await
                 .map_err(BufferedRequestError::BeforeResponse)?;
             let mut attempt = 0u32;
+            let mut system_proxy_retried = false;
 
             loop {
                 let attempt_started_at = if allow_transport_retry {
@@ -959,14 +979,15 @@ impl RequestForwarder {
                 let request =
                     clone_request(&base_request).map_err(BufferedRequestError::BeforeResponse)?;
 
-                match match remaining_timeout {
-                    Some(remaining_timeout) => {
-                        tokio::time::timeout(remaining_timeout, request.send())
-                            .await
-                            .map_err(|_| ())
-                    }
-                    None => Ok(request.send().await),
-                } {
+                match send_with_system_proxy_retry(
+                    request,
+                    &base_request,
+                    provider,
+                    remaining_timeout,
+                    &mut system_proxy_retried,
+                )
+                .await
+                {
                     Ok(Ok(response)) => {
                         let status = response.status();
                         let mut response_headers = response.headers().clone();
@@ -1031,6 +1052,18 @@ impl RequestForwarder {
                                     }
                                 },
                             )?;
+                        }
+
+                        if !optional_param_retried
+                            && maybe_strip_rejected_optional_sampling_param(
+                                app_type,
+                                provider,
+                                &buffered_response,
+                                &mut request_body,
+                            )
+                        {
+                            optional_param_retried = true;
+                            continue 'request_loop;
                         }
 
                         if !rectifier_retried {
@@ -1166,7 +1199,140 @@ fn maybe_rectify_claude_buffered_request(
         }
     }
 
+    if should_rectify_thinking_disabled(error_message.as_deref(), rectifier_config) {
+        let mut rectified_body = request_body.clone();
+        let result = rectify_thinking_disabled(&mut rectified_body);
+        if result.applied {
+            return Some(normalize_thinking_type(rectified_body));
+        }
+    }
+
     None
+}
+
+fn maybe_strip_rejected_optional_sampling_param(
+    app_type: &AppType,
+    provider: &Provider,
+    response: &BufferedResponse,
+    request_body: &mut Value,
+) -> bool {
+    if *app_type != AppType::Claude
+        || super::providers::get_claude_api_format(provider) != "openai_responses"
+        || !matches!(response.status.as_u16(), 400 | 422)
+    {
+        return false;
+    }
+
+    let body_text = String::from_utf8_lossy(&response.body);
+    let Some(field) =
+        rejected_optional_sampling_param(response.status.as_u16(), Some(body_text.as_ref()))
+    else {
+        return false;
+    };
+
+    let removed = request_body
+        .as_object_mut()
+        .is_some_and(|object| object.remove(field).is_some());
+    if removed {
+        log::warn!(
+            "[Claude] upstream rejected optional parameter {field}; retrying once without it"
+        );
+    }
+    removed
+}
+
+const MAX_OPTIONAL_PARAM_ERROR_BYTES: usize = 64 * 1024;
+
+#[derive(serde::Deserialize)]
+struct OptionalParamErrorEnvelope<'a> {
+    #[serde(borrow)]
+    error: Option<OptionalParamErrorFields<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct OptionalParamErrorFields<'a> {
+    #[serde(borrow)]
+    param: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    code: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow, rename = "type")]
+    error_type: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    message: Option<std::borrow::Cow<'a, str>>,
+}
+
+pub(super) fn rejected_optional_sampling_param(
+    status: u16,
+    body: Option<&str>,
+) -> Option<&'static str> {
+    if !matches!(status, 400 | 422) {
+        return None;
+    }
+
+    let body = body.filter(|text| text.len() <= MAX_OPTIONAL_PARAM_ERROR_BYTES)?;
+    let error = serde_json::from_str::<OptionalParamErrorEnvelope<'_>>(body)
+        .ok()?
+        .error?;
+    let param = match error.param.as_deref()? {
+        "temperature" => "temperature",
+        "top_p" => "top_p",
+        _ => return None,
+    };
+    is_unsupported_parameter_error(&error).then_some(param)
+}
+
+fn is_unsupported_parameter_error(error: &OptionalParamErrorFields<'_>) -> bool {
+    let code = error
+        .code
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(
+        code.as_str(),
+        "invalid_value" | "invalid_parameter_value" | "invalid_enum_value" | "unsupported_value"
+    ) {
+        return false;
+    }
+    if matches!(
+        code.as_str(),
+        "unsupported_parameter" | "unknown_parameter" | "unrecognized_parameter"
+    ) {
+        return true;
+    }
+
+    let error_type = error
+        .error_type
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if error_type.contains("unsupported")
+        && error_type.contains("parameter")
+        && !error_type.contains("value")
+    {
+        return true;
+    }
+
+    let message = error
+        .message
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let has_value_qualifier = message
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| {
+            matches!(
+                w,
+                "value" | "values" | "range" | "between" | "minimum" | "maximum"
+            )
+        })
+        || message.contains("must be")
+        || message.contains("only the default")
+        || message.contains("only 1");
+    !has_value_qualifier
+        && (message.contains("unsupported parameter")
+            || message.contains("unknown parameter")
+            || message.contains("parameter is not supported")
+            || message.contains("parameter not supported"))
 }
 
 fn should_buffer_streaming_error_response(app_type: &AppType, status: reqwest::StatusCode) -> bool {
@@ -1559,6 +1725,93 @@ fn uses_internal_transport_retry(app_type: &AppType) -> bool {
 
 fn is_retryable_transport_error(error: &reqwest::Error) -> bool {
     error.is_timeout() || error.is_connect()
+}
+
+fn provider_has_custom_proxy(provider: &Provider) -> bool {
+    !super::http_client::is_proxy_enabled()
+        && provider
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.proxy_config.as_ref())
+            .is_some_and(|config| config.enabled)
+}
+
+fn is_connection_refused_reqwest(error: &reqwest::Error) -> bool {
+    if !error.is_connect() || error.is_timeout() {
+        return false;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(err) = source {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
+                return true;
+            }
+        }
+        source = err.source();
+    }
+    false
+}
+
+async fn send_once_with_deadline(
+    send: impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Result<reqwest::Response, reqwest::Error>, ()> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, send)
+            .await
+            .map_err(|_| ()),
+        None => Ok(send.await),
+    }
+}
+
+async fn send_with_system_proxy_retry(
+    request: reqwest::RequestBuilder,
+    base_request: &reqwest::RequestBuilder,
+    provider: &Provider,
+    remaining_timeout: Option<Duration>,
+    system_proxy_retried: &mut bool,
+) -> Result<Result<reqwest::Response, reqwest::Error>, ()> {
+    let deadline = remaining_timeout.map(|d| tokio::time::Instant::now() + d);
+    let initial = send_once_with_deadline(request.send(), deadline).await;
+    let Ok(Err(error)) = initial else {
+        return initial;
+    };
+
+    if *system_proxy_retried
+        || !is_connection_refused_reqwest(&error)
+        || provider_has_custom_proxy(provider)
+        || deadline.is_some_and(|at| at <= tokio::time::Instant::now())
+    {
+        return Ok(Err(error));
+    }
+
+    let Some(cloned) = base_request.try_clone() else {
+        return Ok(Err(error));
+    };
+    let Ok(mut built) = cloned.build() else {
+        return Ok(Err(error));
+    };
+    if super::http_client::is_loopback_url(built.url().as_str()) {
+        return Ok(Err(error));
+    }
+    let Some((candidate, seen_generation)) = super::http_client::system_proxy_candidate() else {
+        return Ok(Err(error));
+    };
+
+    *system_proxy_retried = true;
+    if let Some(deadline) = deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(());
+        }
+        *built.timeout_mut() = Some(remaining);
+    }
+
+    let retry_result = send_once_with_deadline(candidate.execute(built), deadline).await;
+    if matches!(retry_result, Ok(Ok(_))) {
+        super::http_client::adopt_system_proxy_candidate(candidate, seen_generation);
+    }
+    retry_result
 }
 
 fn map_request_send_error(error: reqwest::Error, request_timeout: Option<Duration>) -> ProxyError {

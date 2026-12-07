@@ -2457,4 +2457,63 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn test_insert_claude_session_skips_matching_proxy_log_via_request_model(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, latency_ms, status_code, created_at, data_source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rusqlite::params![
+                    "proxy-rewritten-model-id",
+                    "cpa-provider",
+                    "claude",
+                    "grok-4.5-build-free",
+                    "claude-fable-5",
+                    100,
+                    20,
+                    10,
+                    5,
+                    "0.02",
+                    100,
+                    200,
+                    1000,
+                    "proxy"
+                ],
+            )?;
+        }
+
+        let msg = ParsedAssistantUsage {
+            message_id: "msg_rewritten_1".to_string(),
+            model: "claude-fable-5".to_string(),
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 10,
+            cache_creation_tokens: 5,
+            stop_reason: Some("end_turn".to_string()),
+            timestamp: Some("1970-01-01T00:16:45Z".to_string()),
+            session_id: Some("session-1".to_string()),
+        };
+
+        let inserted = {
+            let conn = lock_conn!(db.conn);
+            let mut pricing_cache = PricingCache::new();
+            insert_session_log_entry(&conn, &mut pricing_cache, "session:msg_rewritten_1", &msg)?
+        };
+        assert!(!inserted);
+
+        let conn = lock_conn!(db.conn);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| {
+            row.get(0)
+        })?;
+        assert_eq!(count, 1);
+
+        Ok(())
+    }
 }

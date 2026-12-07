@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
@@ -73,22 +74,46 @@ fn sqlite_table_exists(conn: &Connection, table: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// Read the V1→V2 migration marker timestamp (`migration.v1-v2`) from the `kv` table.
-fn get_v2_migration_marker_ts(conn: &Connection) -> Option<i64> {
+/// Read the V1→V2 migration cutoff timestamp (`migration.v1-v2`) from the `kv` table.
+///
+/// If migration completed (`phase == "completed"`), returns the marker timestamp
+/// so pre-migration sessions that were subsequently deleted in 2.x remain hidden.
+/// If migration was interrupted (phase is not "completed") or absent, returns 0 so
+/// unmigrated V1 sessions are not hidden.
+fn get_v2_migration_cutoff_ts(conn: &Connection) -> i64 {
     if !sqlite_table_exists(conn, "kv") {
-        return None;
+        return 0;
     }
-    conn.query_row(
-        "SELECT max(coalesce(time_created, 0), coalesce(time_updated, 0)) \
-         FROM kv WHERE key = 'migration.v1-v2'",
-        [],
-        |row| row.get(0),
-    )
-    .ok()
-    .filter(|&ts| ts > 0)
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT value, max(coalesce(time_created, 0), coalesce(time_updated, 0)) \
+             FROM kv WHERE key = 'migration.v1-v2'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    match row {
+        Some((value, ts)) => {
+            let is_completed = serde_json::from_str::<Value>(&value)
+                .ok()
+                .and_then(|v| {
+                    v.get("phase")
+                        .and_then(Value::as_str)
+                        .map(|p| p == "completed")
+                })
+                .unwrap_or(false);
+            if is_completed {
+                ts
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
 }
 
-// Match upstream's per-session fallback for databases containing both layouts.
+// Match upstream's per-session fallback for databases containing both layouts,
+// comparing actual message/part timestamps when a session exists in both.
 pub(crate) fn sqlite_session_uses_v2(conn: &Connection, session_id: &str) -> bool {
     if detect_schema(conn) != OpenCodeSchema::V2 {
         return false;
@@ -100,7 +125,51 @@ pub(crate) fn sqlite_session_uses_v2(conn: &Connection, session_id: &str) -> boo
             |row| row.get::<_, bool>(0),
         )
         .unwrap_or(false);
-    in_v2 || !sqlite_table_exists(conn, "message")
+    if !in_v2 {
+        return !sqlite_table_exists(conn, "message");
+    }
+    if !sqlite_table_exists(conn, "message") {
+        return true;
+    }
+    let v1_msg_ts: Option<i64> = if sqlite_table_exists(conn, "part") {
+        conn.query_row(
+            "SELECT MAX(ts) FROM ( \
+                 SELECT MAX(time_created) AS ts FROM message WHERE session_id = ?1 \
+                 UNION ALL \
+                 SELECT MAX(time_created) AS ts FROM part WHERE session_id = ?1 \
+             )",
+            [session_id],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten()
+    } else {
+        conn.query_row(
+            "SELECT MAX(time_created) FROM message WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten()
+    };
+    let v2_msg_ts: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(ts) FROM ( \
+                 SELECT MAX(time_updated) AS ts FROM session_message WHERE session_id = ?1 \
+                 UNION ALL \
+                 SELECT MAX(time_created) AS ts FROM session_message WHERE session_id = ?1 \
+             )",
+            [session_id],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    let prefer_v1 = match (v1_msg_ts, v2_msg_ts) {
+        (Some(v1), Some(v2)) => v1 > v2,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    !prefer_v1
 }
 
 pub(crate) fn stream_sessions_cancellable(
@@ -246,13 +315,21 @@ fn sqlite_stream_decodable_contains(
 ) -> Result<bool, ()> {
     // Probe only this session's primary key, not the full message aggregation.
     let (table, filter) = if detect_schema(conn) == OpenCodeSchema::V2 {
-        if sqlite_session_uses_v2(conn, session_id) {
+        let in_v2 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id = ?1)",
+                [session_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+        if in_v2 {
             ("session_v2", String::new())
         } else {
-            let Some(marker) = get_v2_migration_marker_ts(conn) else {
+            if !sqlite_table_exists(conn, "session") {
                 return Ok(false);
-            };
-            ("session", format!(" AND s.time_updated > {marker}"))
+            }
+            let cutoff = get_v2_migration_cutoff_ts(conn);
+            ("session", format!(" AND s.time_updated > {cutoff}"))
         }
     } else {
         ("session", String::new())
@@ -278,10 +355,11 @@ fn sqlite_metadata_select_list(session_alias: &str, updated_expression: &str) ->
               THEN {session_alias}.id
               ELSE printf('oversized-rowid-%lld', {session_alias}.rowid) END AS id,
          CASE WHEN length(CAST({session_alias}.title AS BLOB)) <= {limit}
-              THEN {session_alias}.title ELSE '' END,
+              THEN {session_alias}.title ELSE '' END AS title,
          CASE WHEN length(CAST({session_alias}.directory AS BLOB)) <= {limit}
-              THEN {session_alias}.directory ELSE '' END,
-         {session_alias}.time_created, {updated_expression}"
+              THEN {session_alias}.directory ELSE '' END AS directory,
+         {session_alias}.time_created AS time_created,
+         {updated_expression} AS last_active"
     )
 }
 
@@ -291,6 +369,37 @@ fn sqlite_session_metadata_query(conn: &Connection, ordered: bool) -> rusqlite::
             "SELECT {} FROM session s",
             sqlite_metadata_select_list("s", "s.time_updated")
         ),
+        OpenCodeSchema::V2 if sqlite_table_exists(conn, "session") => {
+            let cutoff_ts = get_v2_migration_cutoff_ts(conn);
+            format!(
+                "WITH v2_rows AS (
+                    SELECT {} FROM session_v2 s
+                    LEFT JOIN session_message m ON m.session_id = s.id GROUP BY s.id
+                 ),
+                 v1_rows AS (
+                    SELECT {} FROM session s
+                    WHERE s.time_updated > {cutoff_ts}
+                 )
+                 SELECT v2.id, v2.title, v2.directory, v2.time_created, v2.last_active
+                 FROM v2_rows v2
+                 LEFT JOIN v1_rows v1 ON v1.id = v2.id
+                 WHERE v1.id IS NULL OR v2.last_active >= v1.last_active
+                 UNION ALL
+                 SELECT v1.id,
+                        CASE WHEN TRIM(v1.title) != '' THEN v1.title ELSE COALESCE(v2.title, '') END,
+                        v1.directory,
+                        v1.time_created,
+                        v1.last_active
+                 FROM v1_rows v1
+                 LEFT JOIN v2_rows v2 ON v2.id = v1.id
+                 WHERE v2.id IS NULL OR v1.last_active > v2.last_active",
+                sqlite_metadata_select_list(
+                    "s",
+                    "MAX(s.time_updated, COALESCE(MAX(m.time_updated), s.time_updated))"
+                ),
+                sqlite_metadata_select_list("s", "s.time_updated"),
+            )
+        }
         OpenCodeSchema::V2 => format!(
             "SELECT {} FROM session_v2 s
              LEFT JOIN session_message m ON m.session_id = s.id GROUP BY s.id",
@@ -300,17 +409,6 @@ fn sqlite_session_metadata_query(conn: &Connection, ordered: bool) -> rusqlite::
             )
         ),
     };
-    // Upstream only includes V1-only sessions updated after the migration marker.
-    if detect_schema(conn) == OpenCodeSchema::V2 && sqlite_table_exists(conn, "session") {
-        if let Some(marker_ts) = get_v2_migration_marker_ts(conn) {
-            sql.push_str(&format!(
-                " UNION ALL SELECT {} FROM session s
-                  WHERE NOT EXISTS (SELECT 1 FROM session_v2 WHERE session_v2.id = s.id)
-                    AND s.time_updated > {marker_ts}",
-                sqlite_metadata_select_list("s", "s.time_updated")
-            ));
-        }
-    }
     if ordered {
         sql.push_str(" ORDER BY 5 DESC");
     }
@@ -713,11 +811,11 @@ fn load_messages_sqlite_from_connection(
     Ok(batch)
 }
 
-// SQL and payload semantics follow upstream #7755 and its seq-ordering fix.
+// SQL and payload semantics follow upstream #7755 and its seq-ordering / session_part fixes.
 // Bounds and cancellation adapt those reads to the CLI preview/page interfaces.
 fn v2_message_select() -> String {
     format!(
-        "SELECT type, time_created,
+        "SELECT id, type, time_created,
                 CASE WHEN length(CAST(data AS BLOB)) <= {MAX_METADATA_FILE_BYTES}
                      THEN CAST(data AS TEXT) ELSE NULL END,
                 length(CAST(data AS BLOB))
@@ -725,25 +823,77 @@ fn v2_message_select() -> String {
     )
 }
 
-fn decode_v2_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Option<SessionMessage>, bool)> {
-    decode_v2_message_with_limit(row, SESSION_MESSAGE_PREVIEW_MAX_MESSAGE_BYTES)
+/// OpenCode 2.4+ (`20261029002625_session_part`) stores each assistant part as a
+/// row in `session_part` keyed by `(message_id, ordinal)` and leaves an empty
+/// `content: []` envelope in `session_message`. Returns `(parts_by_msg, truncated)`.
+fn load_session_parts(conn: &Connection, session_id: &str) -> (HashMap<String, Vec<String>>, bool) {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut truncated = false;
+    if !sqlite_table_exists(conn, "session_part") {
+        return (map, truncated);
+    }
+    let Ok(mut stmt) = conn.prepare(&format!(
+        "SELECT message_id, type,
+                CASE WHEN length(CAST(data AS BLOB)) <= {MAX_METADATA_FILE_BYTES}
+                     THEN CAST(data AS TEXT) ELSE NULL END,
+                length(CAST(data AS BLOB))
+         FROM session_part
+         WHERE session_id = ?1
+         ORDER BY message_id ASC, ordinal ASC"
+    )) else {
+        return (map, truncated);
+    };
+    let Ok(rows) = stmt.query_map([session_id], |row| {
+        let message_id: String = row.get(0)?;
+        let part_type: String = row.get(1)?;
+        let data: Option<String> = row.get(2)?;
+        let bytes: Option<i64> = row.get(3)?;
+        Ok((message_id, part_type, data, bytes))
+    }) else {
+        return (map, truncated);
+    };
+    for (message_id, part_type, data, bytes) in rows.flatten() {
+        if bytes.is_some_and(|n| n > MAX_METADATA_FILE_BYTES as i64) {
+            truncated = true;
+            continue;
+        }
+        let Some(mut part) = data.and_then(|d| serde_json::from_str::<Value>(&d).ok()) else {
+            continue;
+        };
+        if let Value::Object(obj) = &mut part {
+            obj.insert("type".to_string(), Value::String(part_type));
+        }
+        if let Some(text) = extract_part_text(&part) {
+            map.entry(message_id).or_default().push(text);
+        }
+    }
+    (map, truncated)
+}
+
+fn decode_v2_message(
+    row: &rusqlite::Row<'_>,
+    split_parts: &HashMap<String, Vec<String>>,
+) -> rusqlite::Result<(Option<SessionMessage>, bool)> {
+    decode_v2_message_with_limit(row, split_parts, SESSION_MESSAGE_PREVIEW_MAX_MESSAGE_BYTES)
 }
 
 fn decode_v2_message_with_limit(
     row: &rusqlite::Row<'_>,
+    split_parts: &HashMap<String, Vec<String>>,
     content_limit: usize,
 ) -> rusqlite::Result<(Option<SessionMessage>, bool)> {
-    let role: String = row.get(0)?;
-    let ts: i64 = row.get(1)?;
-    let data: Option<String> = row.get(2)?;
-    let bytes: Option<i64> = row.get(3)?;
+    let message_id: String = row.get(0)?;
+    let role: String = row.get(1)?;
+    let ts: i64 = row.get(2)?;
+    let data: Option<String> = row.get(3)?;
+    let bytes: Option<i64> = row.get(4)?;
     let truncated = bytes.is_some_and(|n| n > MAX_METADATA_FILE_BYTES as i64);
     let Some(value) = data.and_then(|data| serde_json::from_str::<Value>(&data).ok()) else {
         return Ok((None, truncated));
     };
     // Same text/content precedence and supported roles as upstream OpenCode V2.
     let text = value.get("text").and_then(Value::as_str);
-    let parts: Vec<String> = match (role.as_str(), text, value.get("content")) {
+    let mut parts: Vec<String> = match (role.as_str(), text, value.get("content")) {
         ("user" | "system", Some(text), _) => vec![text.to_string()],
         ("user" | "assistant", _, Some(Value::Array(items))) => {
             items.iter().filter_map(extract_part_text).collect()
@@ -752,6 +902,15 @@ fn decode_v2_message_with_limit(
         ("assistant", Some(text), _) => vec![text.to_string()],
         _ => Vec::new(),
     };
+    if role == "assistant" {
+        if let Some(split) = split_parts.get(&message_id) {
+            let mut combined = split.clone();
+            if matches!(value.get("content"), Some(Value::Array(_))) {
+                combined.append(&mut parts);
+            }
+            parts = combined;
+        }
+    }
     let mut content = String::new();
     let mut truncated = truncated;
     for part in parts {
@@ -779,6 +938,7 @@ fn load_messages_sqlite_v2(
     session_id: &str,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<SessionMessageBatch, String> {
+    let (split_parts, split_truncated) = load_session_parts(conn, session_id);
     let mut stmt = conn
         .prepare(&format!(
             "{} AND type IN ('user', 'assistant', 'system') ORDER BY seq DESC, rowid DESC LIMIT {}",
@@ -787,9 +947,12 @@ fn load_messages_sqlite_v2(
         ))
         .map_err(|e| format!("Failed to prepare V2 message query: {e}"))?;
     let rows = stmt
-        .query_map([session_id], decode_v2_message)
+        .query_map([session_id], |row| decode_v2_message(row, &split_parts))
         .map_err(|e| format!("Failed to query V2 messages: {e}"))?;
     let mut batch = SessionMessageBatchBuilder::new();
+    if split_truncated {
+        batch.mark_truncated();
+    }
     for (index, row) in rows.enumerate() {
         if index >= SESSION_MESSAGE_PREVIEW_MAX_MESSAGES {
             batch.mark_truncated();
@@ -819,17 +982,20 @@ fn load_transcript_sqlite_v2(
     rowids: &[i64],
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(Vec<Option<SessionMessage>>, bool), String> {
+    let (split_parts, split_truncated) = load_session_parts(conn, session_id);
     let mut stmt = conn
         .prepare(&format!("{} AND rowid = ?2", v2_message_select()))
         .map_err(|e| format!("Failed to prepare V2 message query: {e}"))?;
     let mut messages = Vec::with_capacity(rowids.len());
-    let mut truncated = false;
+    let mut truncated = split_truncated;
     for rowid in rowids {
         if is_cancelled() {
             return Err("Session message page was cancelled".to_string());
         }
         let (message, row_truncated) = stmt
-            .query_row(rusqlite::params![session_id, rowid], decode_v2_message)
+            .query_row(rusqlite::params![session_id, rowid], |row| {
+                decode_v2_message(row, &split_parts)
+            })
             .optional()
             .map_err(|e| format!("Failed to query V2 message: {e}"))?
             .unwrap_or((None, true));
@@ -845,6 +1011,7 @@ fn search_session_sqlite_v2(
     needle: &str,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<Vec<SearchSnippet>> {
+    let (split_parts, _) = load_session_parts(conn, session_id);
     let mut stmt = conn
         .prepare(&format!(
             "{} ORDER BY seq ASC, rowid ASC",
@@ -853,7 +1020,7 @@ fn search_session_sqlite_v2(
         .ok()?;
     let rows = stmt
         .query_map([session_id], |row| {
-            decode_v2_message_with_limit(row, MAX_METADATA_FILE_BYTES)
+            decode_v2_message_with_limit(row, &split_parts, MAX_METADATA_FILE_BYTES)
         })
         .ok()?;
     let mut snippets = Vec::new();
@@ -1513,6 +1680,7 @@ pub fn delete_session_sqlite(session_id: &str, source: &str) -> Result<bool, Str
 
             // Best-effort cleanup of auxiliary V2 tables whose schema may evolve
             for child in [
+                "session_part",
                 "session_pending",
                 "session_inbox",
                 "instruction_entry",
@@ -2796,6 +2964,7 @@ mod tests {
         let db_path = base_dir.join("opencode.db");
         let conn = Connection::open(&db_path).expect("open sqlite db");
         create_sqlite_schema_v2(&conn);
+        create_sqlite_schema_session_part(&conn);
 
         conn.execute(
             "INSERT INTO session_v2 (id, title, directory, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2807,6 +2976,11 @@ mod tests {
             ("msg_1", "ses_v2_1", "user", 1_i64, r#"{"text":"Hello"}"#, 1000_i64, 1000_i64),
         )
         .expect("insert message");
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES ('msg_1', 'ses_v2_1', 0, 'text', NULL, 1, 1, '{}')",
+            [],
+        )
+        .expect("insert part");
         drop(conn);
 
         let source = format!("sqlite:{}:ses_v2_1", db_path.display());
@@ -2828,9 +3002,366 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("count v2 messages");
+        let remaining_parts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_part WHERE session_id = 'ses_v2_1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count v2 parts");
 
         assert_eq!(remaining_sessions, 0);
         assert_eq!(remaining_messages, 0);
+        assert_eq!(remaining_parts, 0);
+
+        if let Some(value) = original_xdg {
+            std::env::set_var("XDG_DATA_HOME", value);
+        } else {
+            std::env::remove_var("XDG_DATA_HOME");
+        }
+    }
+
+    fn create_sqlite_schema_session_part(conn: &Connection) {
+        conn.execute_batch(
+            "
+            CREATE TABLE session_part (
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                call_id TEXT,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                CONSTRAINT session_part_pk PRIMARY KEY(message_id, ordinal),
+                FOREIGN KEY(message_id) REFERENCES session_message(id) ON DELETE CASCADE,
+                FOREIGN KEY(session_id) REFERENCES session_v2(id) ON DELETE CASCADE
+            );
+            ",
+        )
+        .expect("create session_part table");
+    }
+
+    #[test]
+    fn load_messages_sqlite_v2_reads_assistant_parts_from_session_part() {
+        let temp = tempdir().expect("tempdir");
+        let db_path = temp.path().join("opencode.db");
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        create_sqlite_schema_v2(&conn);
+        create_sqlite_schema_session_part(&conn);
+
+        conn.execute(
+            "INSERT INTO session_v2 (id, title, directory, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5)",
+            ("ses_p", "Split parts", "/tmp/project-p", 1000_i64, 5000_i64),
+        )
+        .expect("insert session_v2");
+        let insert_message = |id: &str, msg_type: &str, seq: i64, data: &str| {
+            conn.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, data, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                (id, "ses_p", msg_type, seq, data, 1000 + seq),
+            )
+            .expect("insert session_message");
+        };
+        let insert_part = |message_id: &str, ordinal: i64, part_type: &str, data: &str| {
+            conn.execute(
+                "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5, ?6)",
+                (message_id, "ses_p", ordinal, part_type, 2000 + ordinal, data),
+            )
+            .expect("insert session_part");
+        };
+        insert_message("msg_1", "user", 1, r#"{"text":"Hello parts"}"#);
+        insert_message("msg_2", "assistant", 2, r#"{"content":[]}"#);
+        insert_part(
+            "msg_2",
+            1,
+            "text",
+            r#"{"type":"text","text":"Answer from parts"}"#,
+        );
+        insert_part("msg_2", 0, "reasoning", r#"{"text":"thinking first"}"#);
+        insert_message(
+            "msg_3",
+            "assistant",
+            3,
+            r#"{"content":[{"type":"text","text":"inline tail"}]}"#,
+        );
+        insert_part("msg_3", 0, "text", r#"{"type":"text","text":"split head"}"#);
+        insert_message(
+            "msg_4",
+            "assistant",
+            4,
+            r#"{"content":[{"type":"text","text":"legacy inline"}]}"#,
+        );
+        drop(conn);
+
+        let source = format!("sqlite:{}:ses_p", db_path.display());
+        let messages = load_messages_sqlite_cancellable(&source, &|| false)
+            .map(|batch| batch.messages)
+            .expect("load split-part messages");
+
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].content, "Hello parts");
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].content, "Answer from parts");
+        assert_eq!(messages[2].content, "split head\ninline tail");
+        assert_eq!(messages[3].content, "legacy inline");
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn session_in_both_tables_continued_in_v1_reads_newer_v1_messages_and_meta() {
+        let _guard = opencode_env_lock().lock().expect("lock");
+        let temp = tempdir().expect("tempdir");
+        let original_xdg = std::env::var_os("XDG_DATA_HOME");
+        std::env::set_var("XDG_DATA_HOME", temp.path());
+
+        let base_dir = temp.path().join("opencode");
+        std::fs::create_dir_all(&base_dir).expect("create base dir");
+        let db_path = base_dir.join("opencode.db");
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        create_sqlite_schema(&conn);
+        create_sqlite_schema_v2(&conn);
+
+        conn.execute_batch(
+            "CREATE TABLE kv (
+                key TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );",
+        )
+        .expect("create kv table");
+        conn.execute(
+            "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?4)",
+            (
+                "migration.v1-v2",
+                r#"{"phase":"completed"}"#,
+                1900_i64,
+                2000_i64,
+            ),
+        )
+        .expect("insert migration marker");
+        conn.execute(
+            "INSERT INTO session_v2 (id, title, directory, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5)",
+            ("ses_both", "Session Title", "/tmp/project", 1000_i64, 2000_i64),
+        )
+        .expect("insert v2 session");
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, data, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            ("msg_v2", "ses_both", "user", 1_i64, r#"{"text":"Old V2 message"}"#, 1000_i64, 2000_i64),
+        )
+        .expect("insert v2 message");
+        conn.execute(
+            "INSERT INTO session (id, title, directory, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5)",
+            ("ses_both", "Session Title Updated in 1.x", "/tmp/project", 1000_i64, 3000_i64),
+        )
+        .expect("insert v1 session");
+        conn.execute(
+            "INSERT INTO message (id, session_id, time_created, data) VALUES (?1, ?2, ?3, ?4)",
+            ("msg_v1", "ses_both", 3000_i64, r#"{"role":"user"}"#),
+        )
+        .expect("insert v1 message");
+        conn.execute(
+            "INSERT INTO part (id, session_id, message_id, time_created, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+            ("prt_v1", "ses_both", "msg_v1", 3000_i64, r#"{"type":"text","text":"Continued in V1"}"#),
+        )
+        .expect("insert v1 part");
+        drop(conn);
+
+        let sessions = scan_sqlite_for_test();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "ses_both");
+        assert_eq!(sessions[0].last_active_at, Some(3000));
+        assert_eq!(
+            sessions[0].title.as_deref(),
+            Some("Session Title Updated in 1.x")
+        );
+
+        let source = format!("sqlite:{}:ses_both", db_path.display());
+        let messages = load_messages_sqlite_cancellable(&source, &|| false)
+            .map(|batch| batch.messages)
+            .expect("load messages");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "Continued in V1");
+
+        if let Some(value) = original_xdg {
+            std::env::set_var("XDG_DATA_HOME", value);
+        } else {
+            std::env::remove_var("XDG_DATA_HOME");
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn session_in_both_tables_v1_metadata_update_only_preserves_newer_v2_messages() {
+        let _guard = opencode_env_lock().lock().expect("lock");
+        let temp = tempdir().expect("tempdir");
+        let original_xdg = std::env::var_os("XDG_DATA_HOME");
+        std::env::set_var("XDG_DATA_HOME", temp.path());
+
+        let base_dir = temp.path().join("opencode");
+        std::fs::create_dir_all(&base_dir).expect("create base dir");
+        let db_path = base_dir.join("opencode.db");
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        create_sqlite_schema(&conn);
+        create_sqlite_schema_v2(&conn);
+
+        conn.execute_batch(
+            "CREATE TABLE kv (
+                key TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );",
+        )
+        .expect("create kv table");
+        conn.execute(
+            "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?4)",
+            (
+                "migration.v1-v2",
+                r#"{"phase":"completed"}"#,
+                1900_i64,
+                2000_i64,
+            ),
+        )
+        .expect("insert migration marker");
+        conn.execute(
+            "INSERT INTO session (id, title, directory, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5)",
+            ("ses_perm_update", "Original Session Title", "/tmp/project", 1000_i64, 1000_i64),
+        )
+        .expect("insert v1 session");
+        conn.execute(
+            "INSERT INTO message (id, session_id, time_created, data) VALUES (?1, ?2, ?3, ?4)",
+            ("msg_v1", "ses_perm_update", 1000_i64, r#"{"role":"user"}"#),
+        )
+        .expect("insert v1 message");
+        conn.execute(
+            "INSERT INTO part (id, session_id, message_id, time_created, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+            ("prt_v1", "ses_perm_update", "msg_v1", 1000_i64, r#"{"type":"text","text":"Old V1 message"}"#),
+        )
+        .expect("insert v1 part");
+        conn.execute(
+            "INSERT INTO session_v2 (id, title, directory, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5)",
+            ("ses_perm_update", "V2 Active Session", "/tmp/project", 1000_i64, 2000_i64),
+        )
+        .expect("insert v2 session");
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, data, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            ("msg_v2", "ses_perm_update", "user", 1_i64, r#"{"text":"Newer V2 message"}"#, 2000_i64, 2000_i64),
+        )
+        .expect("insert v2 message");
+        conn.execute(
+            "UPDATE session SET time_updated = 3000 WHERE id = 'ses_perm_update'",
+            [],
+        )
+        .expect("update v1 session time_updated");
+        drop(conn);
+
+        let sessions = scan_sqlite_for_test();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "ses_perm_update");
+        assert_eq!(sessions[0].last_active_at, Some(3000));
+
+        let source = format!("sqlite:{}:ses_perm_update", db_path.display());
+        let messages = load_messages_sqlite_cancellable(&source, &|| false)
+            .map(|batch| batch.messages)
+            .expect("load messages");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "Newer V2 message");
+
+        if let Some(value) = original_xdg {
+            std::env::set_var("XDG_DATA_HOME", value);
+        } else {
+            std::env::remove_var("XDG_DATA_HOME");
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn interrupted_migration_incomplete_phase_does_not_hide_unmigrated_v1_sessions() {
+        let _guard = opencode_env_lock().lock().expect("lock");
+        let temp = tempdir().expect("tempdir");
+        let original_xdg = std::env::var_os("XDG_DATA_HOME");
+        std::env::set_var("XDG_DATA_HOME", temp.path());
+
+        let base_dir = temp.path().join("opencode");
+        std::fs::create_dir_all(&base_dir).expect("create base dir");
+        let db_path = base_dir.join("opencode.db");
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        create_sqlite_schema(&conn);
+        create_sqlite_schema_v2(&conn);
+
+        conn.execute_batch(
+            "CREATE TABLE kv (
+                key TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );",
+        )
+        .expect("create kv table");
+        conn.execute(
+            "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?4)",
+            (
+                "migration.v1-v2",
+                r#"{"phase":"running"}"#,
+                1900_i64,
+                2000_i64,
+            ),
+        )
+        .expect("insert interrupted migration marker");
+        conn.execute(
+            "INSERT INTO session (id, title, directory, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5)",
+            ("ses_migrated", "Migrated", "/tmp/p1", 1000_i64, 1500_i64),
+        )
+        .expect("insert migrated v1");
+        conn.execute(
+            "INSERT INTO session_v2 (id, title, directory, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5)",
+            ("ses_migrated", "Migrated", "/tmp/p1", 1000_i64, 1500_i64),
+        )
+        .expect("insert migrated v2");
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, data, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            ("msg_mig", "ses_migrated", "user", 1_i64, r#"{"text":"V2 Msg"}"#, 1000_i64, 1500_i64),
+        )
+        .expect("insert migrated message");
+        conn.execute(
+            "INSERT INTO session (id, title, directory, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5)",
+            ("ses_unmigrated", "Unmigrated Session", "/tmp/p2", 800_i64, 1200_i64),
+        )
+        .expect("insert unmigrated v1 session");
+        conn.execute(
+            "INSERT INTO message (id, session_id, time_created, data) VALUES (?1, ?2, ?3, ?4)",
+            ("msg_unmig", "ses_unmigrated", 800_i64, r#"{"role":"user"}"#),
+        )
+        .expect("insert unmigrated message");
+        conn.execute(
+            "INSERT INTO part (id, session_id, message_id, time_created, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+            ("prt_unmig", "ses_unmigrated", "msg_unmig", 800_i64, r#"{"type":"text","text":"V1 Unmigrated"}"#),
+        )
+        .expect("insert unmigrated part");
+        drop(conn);
+
+        let mut sessions = scan_sqlite_for_test();
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.last_active_at));
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].session_id, "ses_migrated");
+        assert_eq!(sessions[0].last_active_at, Some(1500));
+        assert_eq!(sessions[1].session_id, "ses_unmigrated");
+        assert_eq!(sessions[1].last_active_at, Some(1200));
+
+        let unmig_source = format!("sqlite:{}:ses_unmigrated", db_path.display());
+        let unmig_msgs = load_messages_sqlite_cancellable(&unmig_source, &|| false)
+            .map(|batch| batch.messages)
+            .expect("load unmigrated messages");
+        assert_eq!(unmig_msgs.len(), 1);
+        assert_eq!(unmig_msgs[0].content, "V1 Unmigrated");
+
+        let mig_source = format!("sqlite:{}:ses_migrated", db_path.display());
+        let mig_msgs = load_messages_sqlite_cancellable(&mig_source, &|| false)
+            .map(|batch| batch.messages)
+            .expect("load migrated messages");
+        assert_eq!(mig_msgs.len(), 1);
+        assert_eq!(mig_msgs[0].content, "V2 Msg");
 
         if let Some(value) = original_xdg {
             std::env::set_var("XDG_DATA_HOME", value);

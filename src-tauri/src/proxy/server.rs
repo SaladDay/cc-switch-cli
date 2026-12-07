@@ -1,4 +1,10 @@
-use std::{collections::HashMap, io::ErrorKind, net::SocketAddr, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    io::ErrorKind,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Instant,
+};
 
 use axum::{
     extract::DefaultBodyLimit,
@@ -16,6 +22,7 @@ use crate::{
 };
 
 use super::{
+    browser_guard,
     circuit_breaker::CircuitBreakerConfig,
     error::ProxyError,
     handlers,
@@ -102,24 +109,61 @@ impl ProxyServerState {
         status.current_provider_id = Some(provider.id.clone());
     }
 
+    pub(crate) fn is_route_revision_current(
+        &self,
+        app_type: &AppType,
+        expected_route_revision: Option<u64>,
+    ) -> bool {
+        expected_route_revision.is_none_or(|revision| self.db.route_revision(app_type) == revision)
+    }
+
     pub async fn sync_successful_provider_selection(
         &self,
         app_type: &AppType,
         provider: &Provider,
         current_provider_id_at_start: &str,
     ) {
+        self.sync_successful_provider_selection_with_revision(
+            app_type,
+            provider,
+            current_provider_id_at_start,
+            None,
+        )
+        .await;
+    }
+
+    pub async fn sync_successful_provider_selection_with_revision(
+        &self,
+        app_type: &AppType,
+        provider: &Provider,
+        current_provider_id_at_start: &str,
+        expected_route_revision: Option<u64>,
+    ) {
+        if !self.is_route_revision_current(app_type, expected_route_revision) {
+            return;
+        }
         self.record_active_target(app_type, provider).await;
 
         if provider.id == current_provider_id_at_start {
             return;
         }
 
-        let takeover_enabled = self
+        let app_proxy = self
             .db
             .get_proxy_config_for_app(app_type.as_str())
             .await
-            .map(|config| config.enabled)
-            .unwrap_or(false);
+            .ok();
+        if expected_route_revision.is_some()
+            && !app_proxy
+                .as_ref()
+                .is_some_and(|config| config.auto_failover_enabled)
+        {
+            return;
+        }
+        if !self.is_route_revision_current(app_type, expected_route_revision) {
+            return;
+        }
+        let takeover_enabled = app_proxy.is_some_and(|config| config.enabled);
 
         self.db
             .set_current_provider(app_type.as_str(), &provider.id)
@@ -227,10 +271,7 @@ impl ProxyServer {
         }
 
         let bind_config = self.state.config.read().await.clone();
-        let addr: SocketAddr =
-            format!("{}:{}", bind_config.listen_address, bind_config.listen_port)
-                .parse()
-                .map_err(|e| format!("invalid bind address: {e}"))?;
+        let addr = listen_socket_addr(&bind_config.listen_address, bind_config.listen_port)?;
 
         let listener = match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => listener,
@@ -256,6 +297,10 @@ impl ProxyServer {
             .map_err(|e| format!("read proxy listener address failed: {e}"))?;
 
         super::http_client::set_proxy_port(local_addr.port());
+        let active_listener_guard = super::http_client::register_active_proxy_listener(
+            bind_config.listen_address.clone(),
+            local_addr.port(),
+        );
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         *self.shutdown_tx.write().await = Some(shutdown_tx);
@@ -271,11 +316,15 @@ impl ProxyServer {
         let app = self.build_router();
         let state = self.state.clone();
         let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
+            let _active_listener_guard = active_listener_guard;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<browser_guard::ConnectionAddrs>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
 
             state.status.write().await.running = false;
             *state.start_time.write().await = None;
@@ -324,6 +373,13 @@ impl ProxyServer {
         self.state
             .provider_router
             .reset_provider_breaker(provider_id, app_type)
+            .await;
+    }
+
+    pub async fn forget_circuit_breakers(&self, app_type: &str, provider_id: Option<&str>) {
+        self.state
+            .provider_router
+            .forget(app_type, provider_id)
             .await;
     }
 
@@ -382,8 +438,27 @@ impl ProxyServer {
             .route("/gemini/v1beta/*path", post(handlers::handle_gemini))
             .layer(DefaultBodyLimit::max(200 * 1024 * 1024))
             .layer(cors)
+            .layer(axum::middleware::from_fn_with_state(
+                self.state.clone(),
+                browser_guard::reject_browser_requests,
+            ))
             .with_state(self.state.clone())
     }
+}
+
+fn listen_socket_addr(listen_address: &str, port: u16) -> Result<SocketAddr, String> {
+    let host = listen_address.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        host.parse::<IpAddr>()
+            .map_err(|e| format!("invalid bind address: {e}"))?
+    };
+    Ok(SocketAddr::new(ip, port))
 }
 
 #[cfg(test)]
@@ -819,5 +894,159 @@ model = "gpt-5.4"
         assert_eq!(status.failover_count, 1);
         assert_eq!(status.active_targets.len(), 1);
         assert_eq!(status.active_targets[0].provider_id, "claude-failover");
+    }
+
+    #[tokio::test]
+    async fn wildcard_listener_still_rejects_loopback_dns_rebinding() {
+        let db = Arc::new(Database::memory().expect("memory database"));
+        let proxy = ProxyServer::new(
+            ProxyConfig {
+                listen_address: "0.0.0.0".to_string(),
+                listen_port: 0,
+                ..ProxyConfig::default()
+            },
+            db,
+        );
+        let info = proxy.start().await.expect("start wildcard proxy");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let rebinding = client
+            .get(format!("http://127.0.0.1:{}/status", info.port))
+            .header(
+                reqwest::header::HOST,
+                format!("rebind.evil.example:{}", info.port),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            rebinding.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "0.0.0.0 listener must still reject DNS rebinding Host headers from loopback peers"
+        );
+
+        let local_cli = client
+            .get(format!("http://127.0.0.1:{}/health", info.port))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(local_cli.status(), reqwest::StatusCode::OK);
+
+        let keep_alive_rebinding = client
+            .get(format!("http://127.0.0.1:{}/status", info.port))
+            .header(
+                reqwest::header::HOST,
+                format!("rebind.evil.example:{}", info.port),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            keep_alive_rebinding.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "keep-alive connection reuse on 0.0.0.0 listener must still reject DNS rebinding Host headers"
+        );
+
+        proxy.stop().await.expect("stop wildcard proxy");
+    }
+
+    #[test]
+    fn listen_address_accepts_bare_and_bracketed_ipv6() {
+        for (input, expected) in [
+            ("127.0.0.1", "127.0.0.1:15721"),
+            ("0.0.0.0", "0.0.0.0:15721"),
+            ("::1", "[::1]:15721"),
+            ("[::1]", "[::1]:15721"),
+            ("::", "[::]:15721"),
+            (" ::1 ", "[::1]:15721"),
+            ("localhost", "127.0.0.1:15721"),
+        ] {
+            let addr = listen_socket_addr(input, 15721).expect(input);
+            assert_eq!(addr.to_string(), expected, "{input}");
+        }
+        for input in ["", "not-an-ip", "[::1", "::1:15721", "999.0.0.1"] {
+            assert!(listen_socket_addr(input, 15721).is_err(), "{input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_starts_on_ipv6_loopback() {
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            return;
+        }
+        let db = Arc::new(Database::memory().expect("memory database"));
+        let proxy = ProxyServer::new(
+            ProxyConfig {
+                listen_address: "::1".to_string(),
+                listen_port: 0,
+                ..ProxyConfig::default()
+            },
+            db,
+        );
+        let info = proxy.start().await.expect("start proxy on ::1");
+        assert_ne!(info.port, 0);
+        std::net::TcpStream::connect(("::1", info.port)).expect("connect to [::1]");
+        proxy.stop().await.expect("stop test proxy");
+    }
+
+    #[tokio::test]
+    #[serial(home_settings)]
+    async fn stale_failover_selection_does_not_overwrite_manual_switch_or_disabled_failover() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().expect("create memory database"));
+        let current = test_provider("claude-current", "Claude Current");
+        let failover = test_provider("claude-failover", "Claude Failover");
+        let manual = test_provider("claude-manual", "Claude Manual");
+        for provider in [&current, &failover, &manual] {
+            db.save_provider("claude", provider).unwrap();
+        }
+        db.set_current_provider("claude", &current.id).unwrap();
+        crate::settings::set_current_provider(&AppType::Claude, Some(&current.id)).unwrap();
+        let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+
+        let state = test_state(db.clone());
+        let stale_rev = db.route_revision(&AppType::Claude);
+
+        // Manual switch advances route revision; stale failover must be ignored.
+        db.set_current_provider("claude", &manual.id).unwrap();
+        crate::settings::set_current_provider(&AppType::Claude, Some(&manual.id)).unwrap();
+        state
+            .sync_successful_provider_selection_with_revision(
+                &AppType::Claude,
+                &failover,
+                &current.id,
+                Some(stale_rev),
+            )
+            .await;
+
+        assert_eq!(
+            db.get_current_provider("claude").unwrap().as_deref(),
+            Some("claude-manual")
+        );
+        assert_eq!(state.snapshot_status().await.failover_count, 0);
+        assert!(state.snapshot_status().await.active_targets.is_empty());
+
+        // Even with matching revision, disabled auto_failover_enabled must block failover writeback.
+        let rev_after_disable = {
+            let mut config = db.get_proxy_config_for_app("claude").await.unwrap();
+            config.auto_failover_enabled = false;
+            db.update_proxy_config_for_app(config).await.unwrap();
+            db.route_revision(&AppType::Claude)
+        };
+        state
+            .sync_successful_provider_selection_with_revision(
+                &AppType::Claude,
+                &failover,
+                &manual.id,
+                Some(rev_after_disable),
+            )
+            .await;
+        assert_eq!(
+            db.get_current_provider("claude").unwrap().as_deref(),
+            Some("claude-manual")
+        );
+        assert_eq!(state.snapshot_status().await.failover_count, 0);
     }
 }
