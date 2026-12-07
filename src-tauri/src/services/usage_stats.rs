@@ -11,7 +11,7 @@ use crate::services::sql_helpers::{
 use chrono::{Local, NaiveDate, TimeZone, Timelike};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
 
 /// 使用量汇总
@@ -1656,11 +1656,21 @@ impl Database {
         let base_total = input_cost + output_cost + cache_read_cost + cache_creation_cost;
         let total_cost = base_total * multiplier;
 
-        log.input_cost_usd = format!("{input_cost:.6}");
-        log.output_cost_usd = format!("{output_cost:.6}");
-        log.cache_read_cost_usd = format!("{cache_read_cost:.6}");
-        log.cache_creation_cost_usd = format!("{cache_creation_cost:.6}");
-        log.total_cost_usd = format!("{total_cost:.6}");
+        // 至少 6 位小数、不截断：只存 6 位会把极小额（几个 token、低倍率）写成 0，
+        // 下次读取又被当成缺价重算。界面显示时再舍入。
+        fn cost_string(value: rust_decimal::Decimal) -> String {
+            let value = value.normalize();
+            if value.scale() < 6 {
+                format!("{value:.6}")
+            } else {
+                value.to_string()
+            }
+        }
+        log.input_cost_usd = cost_string(input_cost);
+        log.output_cost_usd = cost_string(output_cost);
+        log.cache_read_cost_usd = cost_string(cache_read_cost);
+        log.cache_creation_cost_usd = cost_string(cache_creation_cost);
+        log.total_cost_usd = cost_string(total_cost);
         log.pricing_model = Some(pricing_model.clone());
 
         conn.execute(
@@ -1794,6 +1804,12 @@ struct RawModelPricingMatch {
     cache_creation_cost_per_million: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PricingCandidate {
+    model_id: String,
+    allow_prefix_match: bool,
+}
+
 fn find_model_pricing_raw(
     conn: &Connection,
     model_id: &str,
@@ -1804,14 +1820,14 @@ fn find_model_pricing_raw(
     }
 
     for candidate in &candidates {
-        if let Some(row) = query_model_pricing_exact(conn, candidate)? {
+        if let Some(row) = query_model_pricing_exact(conn, &candidate.model_id)? {
             return Ok(Some(row));
         }
     }
 
     for candidate in &candidates {
-        if should_try_pricing_prefix_match(candidate) {
-            if let Some(row) = query_model_pricing_prefix(conn, candidate)? {
+        if candidate.allow_prefix_match && should_try_pricing_prefix_match(&candidate.model_id) {
+            if let Some(row) = query_model_pricing_prefix(conn, &candidate.model_id)? {
                 return Ok(Some(row));
             }
         }
@@ -1876,37 +1892,75 @@ fn query_model_pricing_prefix(
     .map_err(|e| AppError::Database(format!("查询模型前缀定价失败: {e}")))
 }
 
-fn model_pricing_candidates(model_id: &str) -> Vec<String> {
+fn model_pricing_candidates(model_id: &str) -> Vec<PricingCandidate> {
     let cleaned = clean_model_id_for_pricing(model_id);
     if is_placeholder_pricing_model(&cleaned) {
         return Vec::new();
     }
 
     let mut candidates = Vec::new();
-    let mut queue = vec![cleaned];
+    let mut queue = VecDeque::from([PricingCandidate {
+        model_id: cleaned,
+        allow_prefix_match: true,
+    }]);
 
-    while let Some(candidate) = queue.pop() {
+    while let Some(candidate) = queue.pop_front() {
+        let allow_prefix_match = candidate.allow_prefix_match;
         if !push_unique_candidate(&mut candidates, candidate.clone()) {
             continue;
         }
+        let candidate = candidate.model_id;
+        let push_derived = |queue: &mut VecDeque<PricingCandidate>, model_id: String| {
+            queue.push_back(PricingCandidate {
+                model_id,
+                allow_prefix_match,
+            });
+        };
 
         if let Some(stripped) = strip_known_model_namespace(&candidate) {
-            queue.push(stripped);
+            push_derived(&mut queue, stripped);
         }
         if let Some(stripped) = strip_claude_desktop_non_anthropic_prefix(&candidate) {
-            queue.push(stripped);
+            push_derived(&mut queue, stripped);
         }
         if let Some(stripped) = strip_bedrock_model_version_suffix(&candidate) {
-            queue.push(stripped);
+            push_derived(&mut queue, stripped);
         }
         if let Some(stripped) = strip_model_date_suffix(&candidate) {
-            queue.push(stripped);
+            push_derived(&mut queue, stripped);
         }
         if let Some(stripped) = strip_reasoning_effort_suffix(&candidate) {
-            queue.push(stripped);
+            push_derived(&mut queue, stripped);
         }
-        if candidate.starts_with("claude-") && candidate.contains('.') {
-            queue.push(candidate.replace('.', "-"));
+        if candidate.starts_with("claude-")
+            && candidate.contains('.')
+            && strip_claude_desktop_non_anthropic_prefix(&candidate).is_none()
+        {
+            push_derived(&mut queue, candidate.replace('.', "-"));
+        }
+        if let Some(stripped) = strip_gemini_flash_tiered_suffix(&candidate) {
+            queue.push_back(PricingCandidate {
+                model_id: stripped,
+                allow_prefix_match: false,
+            });
+        }
+        if candidate == "gemini-4-hydrogen-tiered" {
+            queue.push_back(PricingCandidate {
+                model_id: "gemini-4-hydrogen".to_string(),
+                allow_prefix_match: false,
+            });
+        }
+        if matches!(
+            candidate.as_str(),
+            "gemini-4-hydrogen-orchestrator" | "gemini-flash-worker-agy"
+        ) {
+            queue.push_back(PricingCandidate {
+                model_id: "gemini-4-hydrogen".to_string(),
+                allow_prefix_match: false,
+            });
+        }
+        if let Some(stripped) = strip_claude_thinking_suffix(&candidate) {
+            push_derived(&mut queue, stripped);
         }
     }
 
@@ -1932,8 +1986,21 @@ fn clean_model_id_for_pricing(model_id: &str) -> String {
         .to_string()
 }
 
-fn push_unique_candidate(candidates: &mut Vec<String>, candidate: String) -> bool {
-    if candidate.is_empty() || candidates.iter().any(|existing| existing == &candidate) {
+fn push_unique_candidate(
+    candidates: &mut Vec<PricingCandidate>,
+    candidate: PricingCandidate,
+) -> bool {
+    if candidate.model_id.is_empty() {
+        return false;
+    }
+    if let Some(existing) = candidates
+        .iter_mut()
+        .find(|existing| existing.model_id == candidate.model_id)
+    {
+        if !existing.allow_prefix_match && candidate.allow_prefix_match {
+            existing.allow_prefix_match = true;
+            return true;
+        }
         return false;
     }
     candidates.push(candidate);
@@ -2049,7 +2116,36 @@ fn strip_reasoning_effort_suffix(model_id: &str) -> Option<String> {
     None
 }
 
+fn strip_gemini_flash_tiered_suffix(model_id: &str) -> Option<String> {
+    let version = model_id
+        .strip_prefix("gemini-")?
+        .strip_suffix("-flash-tiered")?;
+    (!version.is_empty()
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+    .then(|| format!("gemini-{version}-flash"))
+}
+
+fn strip_claude_thinking_suffix(model_id: &str) -> Option<String> {
+    if !model_id.starts_with("claude-")
+        || strip_claude_desktop_non_anthropic_prefix(model_id).is_some()
+    {
+        return None;
+    }
+    let base = model_id.strip_suffix("-thinking")?;
+    (base.len() > "claude-".len()).then(|| base.to_string())
+}
+
 fn should_try_pricing_prefix_match(model_id: &str) -> bool {
+    if matches!(
+        model_id,
+        "gemini-4-hydrogen-tiered" | "gemini-4-hydrogen-orchestrator" | "gemini-flash-worker-agy"
+    ) || strip_gemini_flash_tiered_suffix(model_id).is_some()
+    {
+        return false;
+    }
+
     let dash_count = model_id.matches('-').count();
 
     if model_id.starts_with("claude-") {
@@ -2318,9 +2414,9 @@ mod tests {
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        assert_eq!(input_cost, "4.000000");
-        assert_eq!(output_cost, "20.000000");
-        assert_eq!(total_cost, "24.000000");
+        assert_eq!(input_cost, "5.000000");
+        assert_eq!(output_cost, "30.000000");
+        assert_eq!(total_cost, "35.000000");
 
         Ok(())
     }
@@ -3582,6 +3678,97 @@ mod tests {
         // 测试不存在的模型
         let result = find_model_pricing_row(&conn, "unknown-model-123")?;
         assert!(result.is_none(), "不应该匹配不存在的模型");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_backfill_keeps_sub_micro_dollar_costs() -> Result<(), AppError> {
+        let db = Database::memory()?;
+
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT OR REPLACE INTO model_pricing
+                 (model_id, display_name, input_cost_per_million, output_cost_per_million)
+                 VALUES ('tiny-model', 'Tiny', '2', '0')",
+                [],
+            )?;
+            insert_usage_log(
+                &conn,
+                "tiny-request",
+                "claude",
+                "relay",
+                "tiny-model",
+                "proxy",
+                1000,
+                3,
+                0,
+                0,
+                0,
+                200,
+                "0",
+            )?;
+            conn.execute(
+                "UPDATE proxy_request_logs SET cost_multiplier = '0.07'
+                 WHERE request_id = 'tiny-request'",
+                [],
+            )?;
+        }
+
+        // 3 token × $2/M × 0.07 = $0.00000042：按 6 位小数存会变成 0，下次读取又被当成缺价重算。
+        assert_eq!(db.backfill_missing_usage_costs()?, 1);
+        let conn = lock_conn!(db.conn);
+        let (input_cost, total_cost): (String, String) = conn.query_row(
+            "SELECT input_cost_usd, total_cost_usd
+             FROM proxy_request_logs WHERE request_id = 'tiny-request'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(input_cost, "0.000006");
+        assert_eq!(total_cost, "0.00000042");
+        drop(conn);
+        assert_eq!(db.backfill_missing_usage_costs()?, 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_tiered_and_thinking_pricing_preserves_exact_overrides() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+
+        let flash = find_model_pricing_row(&conn, "gemini-3.8-flash")?;
+        assert!(flash.is_some());
+        assert_eq!(
+            find_model_pricing_row(&conn, "gemini-3.8-flash-tiered")?,
+            flash
+        );
+        assert_eq!(
+            find_model_pricing_row(&conn, "google.gemini-3.8-flash-tiered-high")?,
+            flash
+        );
+
+        let hydrogen = find_model_pricing_row(&conn, "gemini-4-hydrogen")?;
+        assert!(hydrogen.is_some());
+        for model in [
+            "gemini-4-hydrogen-tiered",
+            "gemini-4-hydrogen-tiered-high",
+            "gemini-4-hydrogen-orchestrator",
+            "gemini-4-hydrogen-orchestrator-high",
+            "gemini-flash-worker-agy",
+        ] {
+            assert_eq!(find_model_pricing_row(&conn, model)?, hydrogen, "{model}");
+        }
+        assert!(find_model_pricing_row(&conn, "gemini-4-hydrogen-tiered-preview")?.is_none());
+        assert!(find_model_pricing_row(&conn, "gemini-4-carbon-orchestrator")?.is_none());
+
+        let opus = find_model_pricing_row(&conn, "claude-opus-4-6")?;
+        assert!(opus.is_some());
+        assert_eq!(
+            find_model_pricing_row(&conn, "claude-opus-4.6-thinking")?,
+            opus
+        );
 
         Ok(())
     }

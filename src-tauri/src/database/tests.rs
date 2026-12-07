@@ -312,9 +312,11 @@ fn schema_migration_sets_user_version_when_missing() {
 
 // Use upstream DDL independently of the CLI's fresh-table definitions.
 fn seed_upstream_mcp_skills(conn: &Connection, version: i32) {
-    conn.execute_batch("DROP TABLE IF EXISTS mcp_servers; DROP TABLE IF EXISTS skills;")
-        .expect("remove CLI tables");
-    conn.execute_batch(include_str!("fixtures/upstream_v26_mcp_skills.sql"))
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS mcp_servers; DROP TABLE IF EXISTS skills; DROP TABLE IF EXISTS skill_repos;",
+    )
+    .expect("remove CLI tables");
+    conn.execute_batch(include_str!("fixtures/upstream_v31_mcp_skills.sql"))
         .expect("create upstream tables");
     for (introduced, column) in [
         (21, "enabled_agy"),
@@ -322,6 +324,9 @@ fn seed_upstream_mcp_skills(conn: &Connection, version: i32) {
         (24, "enabled_dsh"),
         (25, "enabled_copilot"),
         (26, "enabled_workbuddy"),
+        (28, "enabled_codebuddy"),
+        (29, "enabled_zcode"),
+        (31, "enabled_qoder"),
     ] {
         if version < introduced {
             for table in ["mcp_servers", "skills"] {
@@ -329,6 +334,13 @@ fn seed_upstream_mcp_skills(conn: &Connection, version: i32) {
                     .expect("restore older upstream schema");
             }
         }
+    }
+    if version < 27 {
+        conn.execute_batch(
+            "ALTER TABLE skill_repos DROP COLUMN host;
+             ALTER TABLE skills DROP COLUMN repo_host;",
+        )
+        .expect("restore v26 skill repo schema");
     }
     if version < 23 {
         conn.execute_batch("ALTER TABLE mcp_servers DROP COLUMN enabled_omp;")
@@ -369,6 +381,9 @@ fn seed_upstream_mcp_skills(conn: &Connection, version: i32) {
         (24, "enabled_dsh"),
         (25, "enabled_copilot"),
         (26, "enabled_workbuddy"),
+        (28, "enabled_codebuddy"),
+        (29, "enabled_zcode"),
+        (31, "enabled_qoder"),
     ] {
         if version >= introduced {
             for table in ["mcp_servers", "skills"] {
@@ -401,6 +416,12 @@ fn assert_upstream_mcp_skills(conn: &Connection, original_version: i32) {
         ("skills", "enabled_copilot"),
         ("mcp_servers", "enabled_workbuddy"),
         ("skills", "enabled_workbuddy"),
+        ("mcp_servers", "enabled_codebuddy"),
+        ("skills", "enabled_codebuddy"),
+        ("mcp_servers", "enabled_zcode"),
+        ("skills", "enabled_zcode"),
+        ("mcp_servers", "enabled_qoder"),
+        ("skills", "enabled_qoder"),
     ] {
         let info = get_column_info(conn, table, column);
         assert_eq!(info.r#type, "BOOLEAN");
@@ -421,15 +442,20 @@ fn assert_upstream_mcp_skills(conn: &Connection, original_version: i32) {
             "enabled_dsh" => 24,
             "enabled_copilot" => 25,
             "enabled_workbuddy" => 26,
+            "enabled_codebuddy" => 28,
+            "enabled_zcode" => 29,
+            "enabled_qoder" => 31,
             _ => 19,
         };
         assert_eq!(flags, (1, i64::from(original_version >= introduced)));
     }
+    assert!(Database::has_column(conn, "skill_repos", "host").unwrap());
+    assert!(Database::has_column(conn, "skills", "repo_host").unwrap());
 }
 
 #[test]
-fn schema_migration_upstream_v18_through_v26_preserves_data_and_is_idempotent() {
-    for version in 18..=26 {
+fn schema_migration_upstream_v18_through_v31_preserves_data_and_is_idempotent() {
+    for version in 18..=31 {
         let conn = Connection::open_in_memory().unwrap();
         seed_upstream_mcp_skills(&conn, version);
         Database::apply_schema_migrations_on_conn(&conn).expect("migrate upstream schema");
@@ -441,10 +467,10 @@ fn schema_migration_upstream_v18_through_v26_preserves_data_and_is_idempotent() 
     let conn = Connection::open_in_memory().unwrap();
     Database::set_user_version(&conn, 18).unwrap();
     Database::apply_schema_migrations_on_conn(&conn).expect("migrate absent tables");
-    seed_upstream_mcp_skills(&conn, 26);
+    seed_upstream_mcp_skills(&conn, 31);
     Database::set_user_version(&conn, 18).unwrap();
     Database::apply_schema_migrations_on_conn(&conn).expect("migrate existing columns");
-    assert_upstream_mcp_skills(&conn, 26);
+    assert_upstream_mcp_skills(&conn, 31);
 }
 
 #[test]
@@ -463,7 +489,7 @@ fn schema_migration_repairs_legacy_workbuddy_versions() {
         Database::set_user_version(&conn, version).unwrap();
         for _ in 0..2 {
             Database::apply_schema_migrations_on_conn(&conn).unwrap();
-            assert_eq!(Database::get_user_version(&conn).unwrap(), 26);
+            assert_eq!(Database::get_user_version(&conn).unwrap(), SCHEMA_VERSION);
             for table in ["mcp_servers", "skills"] {
                 let flags: (i64, i64, i64, i64) = conn
                     .query_row(
@@ -483,7 +509,7 @@ fn schema_migration_repairs_legacy_workbuddy_versions() {
 }
 
 #[test]
-fn schema_create_tables_matches_upstream_v26_flags() {
+fn schema_create_tables_matches_upstream_v31_flags() {
     let conn = Connection::open_in_memory().unwrap();
     Database::create_tables_on_conn(&conn).unwrap();
     for (table, column) in [
@@ -501,6 +527,12 @@ fn schema_create_tables_matches_upstream_v26_flags() {
         ("skills", "enabled_copilot"),
         ("mcp_servers", "enabled_workbuddy"),
         ("skills", "enabled_workbuddy"),
+        ("mcp_servers", "enabled_codebuddy"),
+        ("skills", "enabled_codebuddy"),
+        ("mcp_servers", "enabled_zcode"),
+        ("skills", "enabled_zcode"),
+        ("mcp_servers", "enabled_qoder"),
+        ("skills", "enabled_qoder"),
     ] {
         let info = get_column_info(&conn, table, column);
         assert_eq!(info.r#type, "BOOLEAN");
@@ -508,17 +540,19 @@ fn schema_create_tables_matches_upstream_v26_flags() {
         assert_eq!(normalize_default(&info.default).as_deref(), Some("0"));
     }
     assert!(Database::has_column(&conn, "session_log_sync", "parser_state").unwrap());
+    assert!(Database::has_column(&conn, "skill_repos", "host").unwrap());
+    assert!(Database::has_column(&conn, "skills", "repo_host").unwrap());
     assert!(!Database::has_column(&conn, "skills", "enabled_pi").unwrap());
     assert!(!Database::has_column(&conn, "skills", "enabled_omp").unwrap());
 }
 
 #[test]
-fn init_and_sync_import_accept_upstream_v18_through_v26() {
+fn init_and_sync_import_accept_upstream_v18_through_v31() {
     let home = tempfile::tempdir().unwrap();
     let _env = crate::test_support::TestEnvGuard::isolated(home.path());
     let config_dir = home.path().join(".cc-switch");
     std::fs::create_dir_all(&config_dir).unwrap();
-    for version in 18..=26 {
+    for version in 18..=31 {
         let conn = Connection::open(config_dir.join("cc-switch.db")).unwrap();
         Database::create_tables_on_conn(&conn).unwrap();
         seed_upstream_mcp_skills(&conn, version);
@@ -542,6 +576,57 @@ fn init_and_sync_import_accept_upstream_v18_through_v26() {
             .expect("roundtrip sync snapshot");
         assert_upstream_mcp_skills(&restored.conn.lock().unwrap(), version);
     }
+}
+
+#[test]
+fn migrate_v29_to_v30_adds_agy_proxy_row_and_preserves_values() {
+    let conn = Connection::open_in_memory().unwrap();
+    Database::create_tables_on_conn(&conn).unwrap();
+    let ddl: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'proxy_config'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    conn.execute("DELETE FROM proxy_config WHERE app_type = 'agy'", [])
+        .unwrap();
+    conn.execute("ALTER TABLE proxy_config RENAME TO proxy_config_old", [])
+        .unwrap();
+    conn.execute(&ddl.replace(",'agy'", ""), []).unwrap();
+    conn.execute(
+        "INSERT INTO proxy_config SELECT * FROM proxy_config_old",
+        [],
+    )
+    .unwrap();
+    conn.execute("DROP TABLE proxy_config_old", []).unwrap();
+    conn.execute(
+        "UPDATE proxy_config SET max_retries = 11 WHERE app_type = 'codex'",
+        [],
+    )
+    .unwrap();
+
+    Database::set_user_version(&conn, 29).unwrap();
+    Database::apply_schema_migrations_on_conn(&conn).unwrap();
+    Database::apply_schema_migrations_on_conn(&conn).unwrap();
+    assert_eq!(Database::get_user_version(&conn).unwrap(), SCHEMA_VERSION);
+
+    let agy_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM proxy_config WHERE app_type = 'agy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(agy_exists, 1);
+    let codex_retries: i64 = conn
+        .query_row(
+            "SELECT max_retries FROM proxy_config WHERE app_type = 'codex'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(codex_retries, 11);
 }
 
 #[test]
@@ -2796,11 +2881,11 @@ fn migration_from_v3_8_schema_v1_to_current_schema_v3() {
         "skills_ssot_migration_pending should be set after v2->v3 migration"
     );
 
-    // proxy_config 每应用 seed 必须存在（否则 UI 会查不到默认值）
+    // proxy_config 每应用 seed 必须存在（含上游 agy 行）
     let proxy_rows: i64 = conn
         .query_row("SELECT COUNT(*) FROM proxy_config", [], |r| r.get(0))
         .expect("count proxy_config rows");
-    assert_eq!(proxy_rows, 4);
+    assert_eq!(proxy_rows, 5);
 
     // model_pricing 应具备默认数据（迁移时会 seed）
     let pricing_rows: i64 = conn
@@ -3619,11 +3704,11 @@ fn model_pricing_seeds_gpt_5_6_family_and_aliases() {
     let conn = db.conn.lock().expect("lock conn");
 
     let expected = [
-        ("gpt-5.6-sol", "4", "20", "0.40", "5"),
+        ("gpt-5.6-sol", "5", "30", "0.50", "6.25"),
         ("gpt-5.6-terra", "2", "12", "0.20", "2.50"),
         ("gpt-5.6-luna", "0.20", "1.20", "0.02", "0.25"),
-        ("gpt-5.6", "4", "20", "0.40", "5"),
-        ("gpt-5.6-high", "4", "20", "0.40", "5"),
+        ("gpt-5.6", "5", "30", "0.50", "6.25"),
+        ("gpt-5.6-high", "5", "30", "0.50", "6.25"),
     ];
 
     for (model_id, input, output, cache_read, cache_write) in expected {
@@ -3681,14 +3766,14 @@ fn model_pricing_seeds_synced_upstream_catalog() {
         ("gpt-5.6-luna", "0.20", "1.20", "0.02", "0.25"),
         ("gpt-5.3-codex-spark", "1.75", "14", "0.175", "0"),
         ("gemini-3.7-flash", "0.75", "3.75", "0.075", "0"),
-        ("gemini-3.6-flash", "1.50", "7.50", "0.15", "0"),
+        ("gemini-3.6-flash", "0.75", "3.75", "0.075", "0"),
         ("gemini-3.5-flash-lite", "0.30", "2.50", "0.03", "0"),
         ("step-3.7-flash", "0.19", "1.13", "0.04", "0"),
         ("doubao-seed-2-1-pro", "0.84", "4.2", "0.17", "0"),
-        ("deepseek-v4-flash-0731", "0.44", "1.32", "0.014", "0"),
+        ("deepseek-v4-flash-0731", "0.3", "1.2", "0.006", "0"),
         ("deepseek-v4-pro", "1.32", "3.96", "0.044", "0"),
         ("kimi-k2.7-code-highspeed", "1.90", "8.00", "0.38", "0"),
-        ("kimi-k3", "3.00", "15.00", "0.30", "0"),
+        ("kimi-k3", "3.00", "15.00", "0.30", "3.00"),
         ("minimax-m3", "0.30", "1.20", "0.06", "0"),
         ("glm-5.2", "1.4", "4.4", "0.26", "0"),
         ("glm-5-turbo", "1.2", "4", "0.24", "0"),
@@ -3964,10 +4049,10 @@ fn model_pricing_repairs_only_untouched_upstream_gpt_5_6_seeds() {
     assert_eq!(
         sol,
         (
-            "4".to_string(),
-            "20".to_string(),
-            "0.40".to_string(),
-            "5".to_string()
+            "5".to_string(),
+            "30".to_string(),
+            "0.50".to_string(),
+            "6.25".to_string()
         )
     );
 
@@ -4061,6 +4146,95 @@ fn model_pricing_upsert_rejects_invalid_values() {
 
     assert!(ModelPricingUpdate::new("bad-negative", "Bad Negative", "-1", "1", "0", "0").is_err());
     assert!(ModelPricingUpdate::new("", "Blank Model", "1", "1", "0", "0").is_err());
+}
+
+#[test]
+fn model_pricing_seeds_v31_models_and_reverts_expired_promotions() {
+    let db = Database::memory().expect("create memory db");
+    let set = |conn: &rusqlite::Connection, id: &str, p: [&str; 4]| {
+        conn.execute(
+            "UPDATE model_pricing
+             SET input_cost_per_million = ?2,
+                 output_cost_per_million = ?3,
+                 cache_read_cost_per_million = ?4,
+                 cache_creation_cost_per_million = ?5
+             WHERE model_id = ?1",
+            rusqlite::params![id, p[0], p[1], p[2], p[3]],
+        )
+        .expect("set old price");
+    };
+    {
+        let conn = db.conn.lock().expect("lock conn");
+        for (model_id, expected) in [
+            ("minimax-m4", ("0.80", "3.10", "0.05", "0")),
+            ("glm-5.4", ("1.4", "4.4", "0.26", "0")),
+            ("qwen4-max", ("1.50", "4.50", "0.075", "1.875")),
+            ("gpt-6.2-sol", ("2", "10", "0.10", "2.50")),
+            ("gpt-6.2-astra", ("8", "40", "0.40", "10")),
+            ("gemini-4-neon", ("3.00", "15.00", "0.15", "0")),
+            ("gemini-4-hydrogen", ("1.50", "7.50", "0.075", "0")),
+        ] {
+            let actual: (String, String, String, String) = conn
+                .query_row(
+                    "SELECT input_cost_per_million, output_cost_per_million,
+                            cache_read_cost_per_million, cache_creation_cost_per_million
+                     FROM model_pricing WHERE model_id = ?1",
+                    [model_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap_or_else(|e| panic!("query {model_id}: {e}"));
+            assert_eq!(
+                actual,
+                (
+                    expected.0.to_string(),
+                    expected.1.to_string(),
+                    expected.2.to_string(),
+                    expected.3.to_string()
+                ),
+                "{model_id}"
+            );
+        }
+
+        for id in ["gpt-5.6-sol", "gpt-5.6", "gpt-5.6-high"] {
+            set(&conn, id, ["4", "20", "0.40", "5"]);
+        }
+        set(&conn, "gpt-5.6-low", ["3", "18", "0.30", "4"]);
+        for id in ["gemini-4-argon", "gemini-4-carbon"] {
+            set(&conn, id, ["2.00", "10.00", "0.10", "0"]);
+        }
+        set(&conn, "gemini-2.5-pro", ["1.25", "10", "0.125", "0"]);
+    }
+
+    db.ensure_model_pricing_seeded().unwrap();
+    db.ensure_model_pricing_seeded().unwrap();
+
+    let conn = db.conn.lock().expect("lock conn");
+    let get = |id: &str| -> (String, String, String, String) {
+        conn.query_row(
+            "SELECT input_cost_per_million, output_cost_per_million,
+                    cache_read_cost_per_million, cache_creation_cost_per_million
+             FROM model_pricing WHERE model_id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("query price")
+    };
+    let owned = |p: [&str; 4]| {
+        (
+            p[0].to_string(),
+            p[1].to_string(),
+            p[2].to_string(),
+            p[3].to_string(),
+        )
+    };
+    for id in ["gpt-5.6-sol", "gpt-5.6", "gpt-5.6-high"] {
+        assert_eq!(get(id), owned(["5", "30", "0.50", "6.25"]), "{id}");
+    }
+    assert_eq!(get("gpt-5.6-low"), owned(["3", "18", "0.30", "4"]));
+    for id in ["gemini-4-argon", "gemini-4-carbon"] {
+        assert_eq!(get(id), owned(["4.00", "20.00", "0.20", "0"]), "{id}");
+    }
+    assert_eq!(get("gemini-2.5-pro"), owned(["0.75", "3.75", "0.075", "0"]));
 }
 
 #[test]
