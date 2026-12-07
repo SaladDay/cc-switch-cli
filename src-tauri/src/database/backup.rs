@@ -9,14 +9,20 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::{Builder, NamedTempFile};
 
 const CC_SWITCH_SQL_EXPORT_HEADER: &str = "-- CC Switch SQLite 导出";
+/// SQL 导入允许的最大体积（与云同步产物上限保持一致，防止超大文件触发 OOM）。
+const MAX_SQL_IMPORT_BYTES: u64 = crate::services::sync_protocol::MAX_SYNC_ARTIFACT_BYTES;
+/// 外部 SQL 批量执行的超时上限，防止恶意 `WITH RECURSIVE` 等语句永久挂死并占住锁。
+const SQL_IMPORT_EXECUTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// SQLite progress_handler 回调间隔（每 N 条虚拟机指令检查一次截止时间）。
+const SQL_IMPORT_PROGRESS_OPCODES: i32 = 10_000;
 const INSERT_BATCH_MAX_ROWS: usize = 200;
 const INSERT_BATCH_MAX_BYTES: usize = 1024 * 1024;
 
@@ -39,9 +45,17 @@ const IMPORT_ALLOWED_PRAGMAS: &[&str] = &["foreign_keys", "user_version"];
 fn import_authorizer(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization {
     use rusqlite::hooks::{AuthAction, Authorization};
 
-    let escapes_staging_db = match context.action {
+    let disallowed = match context.action {
         AuthAction::Attach { .. } | AuthAction::Detach { .. } => true,
         AuthAction::CreateVtable { .. } | AuthAction::DropVtable { .. } => true,
+        AuthAction::CreateTrigger { .. }
+        | AuthAction::CreateTempTrigger { .. }
+        | AuthAction::DropTrigger { .. }
+        | AuthAction::DropTempTrigger { .. }
+        | AuthAction::CreateView { .. }
+        | AuthAction::CreateTempView { .. }
+        | AuthAction::DropView { .. }
+        | AuthAction::DropTempView { .. } => true,
         AuthAction::Unknown { .. } => true,
         AuthAction::Pragma { pragma_name, .. } => !IMPORT_ALLOWED_PRAGMAS
             .iter()
@@ -49,15 +63,46 @@ fn import_authorizer(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hoo
         _ => false,
     };
 
-    if escapes_staging_db {
+    if disallowed {
         log::warn!(
-            "SQL import rejected an out-of-bound statement: {:?}",
+            "SQL import rejected a disallowed statement: {:?}",
             context.action
         );
         Authorization::Deny
     } else {
         Authorization::Allow
     }
+}
+
+fn validate_sql_import_size(size_bytes: u64, max_bytes: u64) -> Result<(), AppError> {
+    if size_bytes > max_bytes {
+        let max_mb = max_bytes / 1024 / 1024;
+        return Err(AppError::localized(
+            "backup.sql.too_large",
+            format!("SQL 文件过大，超过 {max_mb} MB 上限"),
+            format!("SQL import exceeds the {max_mb} MB size limit"),
+        ));
+    }
+    Ok(())
+}
+
+fn read_sql_file_bounded(source_path: &Path, max_bytes: u64) -> Result<String, AppError> {
+    let metadata = fs::metadata(source_path).map_err(|e| AppError::io(source_path, e))?;
+    validate_sql_import_size(metadata.len(), max_bytes)?;
+
+    let file = fs::File::open(source_path).map_err(|e| AppError::io(source_path, e))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| AppError::io(source_path, e))?;
+    validate_sql_import_size(buf.len() as u64, max_bytes)?;
+
+    String::from_utf8(buf).map_err(|e| {
+        AppError::InvalidInput(format!(
+            "SQL 文件不是有效的 UTF-8 编码 ({}): {e}",
+            source_path.display()
+        ))
+    })
 }
 
 // A full-copy step keeps one source snapshot stable for the entire copy. The
@@ -235,7 +280,7 @@ impl Database {
             create_secure_dir_all(parent)?;
         }
 
-        crate::config::atomic_write(target_path, dump.as_bytes())
+        crate::config::atomic_write_private(target_path, dump.as_bytes())
     }
 
     /// 从 SQL 字符串导入，返回生成的备份 ID（若无备份则为空字符串）
@@ -264,6 +309,25 @@ impl Database {
     where
         F: FnOnce() -> Result<(), AppError>,
     {
+        self.import_sql_string_inner_with_options(
+            sql_raw,
+            policy,
+            SQL_IMPORT_EXECUTION_TIMEOUT,
+            on_staging_ready,
+        )
+    }
+
+    fn import_sql_string_inner_with_options<F>(
+        &self,
+        sql_raw: &str,
+        policy: Option<&SyncPreservationPolicy>,
+        execution_timeout: Duration,
+        on_staging_ready: F,
+    ) -> Result<String, AppError>
+    where
+        F: FnOnce() -> Result<(), AppError>,
+    {
+        validate_sql_import_size(sql_raw.len() as u64, MAX_SQL_IMPORT_BYTES)?;
         let sql_content = sql_raw.trim_start_matches('\u{feff}');
         Self::validate_cc_switch_sql_export(sql_content)?;
 
@@ -276,20 +340,43 @@ impl Database {
         let temp_conn =
             Connection::open(&temp_path).map_err(|e| AppError::Database(e.to_string()))?;
 
-        // 在建表前把临时库设为增量 auto-vacuum。稍后用 SQLite Backup 把临时库整体
-        // 写回主库时会连同数据库头（含 auto_vacuum 模式）一起复制，因此这一步能保证
-        // 导入 / WebDAV 下载后主库仍保持 INCREMENTAL——否则临时库默认的 NONE 会被写回
-        // 主库，令 issue #327 的膨胀问题在每次同步后复发。
         temp_conn
             .execute("PRAGMA auto_vacuum = INCREMENTAL;", [])
             .map_err(|e| AppError::Database(e.to_string()))?;
 
+        let deadline = Instant::now().checked_add(execution_timeout);
         temp_conn.authorizer(Some(import_authorizer));
+        if let Some(deadline) = deadline {
+            temp_conn.progress_handler(
+                SQL_IMPORT_PROGRESS_OPCODES,
+                Some(move || Instant::now() > deadline),
+            );
+        }
         let batch_result = temp_conn.execute_batch(sql_content);
+        temp_conn.progress_handler(0, None::<fn() -> bool>);
         temp_conn.authorizer(
             None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
         );
-        batch_result.map_err(|e| AppError::Database(format!("执行 SQL 导入失败: {e}")))?;
+        batch_result.map_err(|e| {
+            if matches!(
+                e,
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error {
+                        code: rusqlite::ErrorCode::OperationInterrupted,
+                        ..
+                    },
+                    _
+                )
+            ) {
+                AppError::localized(
+                    "backup.sql.execution_timeout",
+                    "SQL 导入执行超时，文件可能包含异常循环语句",
+                    "SQL import timed out; the file may contain an abusive query",
+                )
+            } else {
+                AppError::Database(format!("执行 SQL 导入失败: {e}"))
+            }
+        })?;
         if !temp_conn.is_autocommit() {
             let _ = temp_conn.execute_batch("ROLLBACK;");
             return Err(AppError::localized(
@@ -343,8 +430,9 @@ impl Database {
             )));
         }
 
-        let sql_raw = fs::read_to_string(source_path).map_err(|e| AppError::io(source_path, e))?;
-        self.import_sql_string(&sql_raw)
+        let sql_raw = read_sql_file_bounded(source_path, MAX_SQL_IMPORT_BYTES)?;
+        let sql_content = sql_raw.trim_start_matches('\u{feff}');
+        self.import_sql_string(sql_content)
     }
 
     /// 创建内存快照以避免长时间持有数据库锁
@@ -996,6 +1084,22 @@ impl Database {
                 "backup.sql.invalid_schema",
                 format!("导入的 SQL 缺少 CC Switch 必需表：{names}"),
                 format!("The imported SQL is missing required CC Switch tables: {names}"),
+            ));
+        }
+
+        // 纵深防御：CC Switch 生产 schema 不含 trigger/view，即便 authorizer 被绕过也不允许落盘
+        let disallowed_objects: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('trigger', 'view')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        if disallowed_objects > 0 {
+            return Err(AppError::localized(
+                "backup.sql.disallowed_schema_objects",
+                "导入的 SQL 包含不允许的触发器或视图对象",
+                "The imported SQL contains disallowed trigger or view objects",
             ));
         }
         Ok(())
@@ -2732,6 +2836,66 @@ mod tests {
                 .expect("read runtime session from old client import")
                 .is_none(),
             "old client import should not receive runtime session marker"
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn export_sql_sets_private_0600_permissions() -> Result<(), AppError> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::test_support::TestEnvGuard::isolated(temp.path());
+        let db = Database::memory()?;
+        let out_path = temp.path().join("exported.sql");
+        db.export_sql(&out_path)?;
+
+        let mode = std::fs::metadata(&out_path)
+            .map_err(|e| AppError::io(&out_path, e))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "exported SQL contains credentials and must be 0600 on Unix, got {mode:o}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn import_rejects_triggers_views_oversize_and_timeout() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let base_export = db.export_sql_string()?;
+
+        let with_trigger = format!(
+            "{base_export}\nCREATE TRIGGER evil_trigger AFTER INSERT ON providers BEGIN SELECT 1; END;"
+        );
+        assert!(db.import_sql_string(&with_trigger).is_err());
+
+        let with_view = format!("{base_export}\nCREATE VIEW evil_view AS SELECT * FROM providers;");
+        assert!(db.import_sql_string(&with_view).is_err());
+
+        assert!(super::validate_sql_import_size(
+            super::MAX_SQL_IMPORT_BYTES + 1,
+            super::MAX_SQL_IMPORT_BYTES
+        )
+        .is_err());
+
+        let recursive = format!(
+            "{base_export}\nWITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT MAX(x) FROM cnt;\n"
+        );
+        let timeout_res = db.import_sql_string_inner_with_options(
+            &recursive,
+            None,
+            Duration::from_millis(150),
+            || Ok(()),
+        );
+        assert!(
+            timeout_res.is_err(),
+            "runaway recursive SQL must time out, got: {timeout_res:?}"
         );
 
         Ok(())

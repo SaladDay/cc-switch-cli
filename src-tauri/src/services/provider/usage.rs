@@ -17,6 +17,34 @@ const COPILOT_UNIT_PREMIUM: &str = "requests";
 
 static CLI_COPILOT_AUTH_MANAGER: OnceLock<RwLock<CopilotAuthManager>> = OnceLock::new();
 
+fn usage_error_for_log(
+    text: &str,
+    api_key: &str,
+    access_token: Option<&str>,
+    user_id: Option<&str>,
+) -> String {
+    static URL_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)[a-z][a-z0-9+.-]*://\S+").expect("valid regex")
+    });
+    let text = match text.strip_prefix("HTTP ") {
+        Some(rest) => {
+            let status = rest.split(" : ").next().unwrap_or(rest);
+            return format!("HTTP {status}（响应正文未记录）");
+        }
+        None => text,
+    };
+    let without_urls = URL_RE.replace_all(text, |caps: &regex::Captures<'_>| {
+        crate::redact_url_origin_for_log(&caps[0])
+    });
+    let secrets: Vec<String> = [Some(api_key), access_token, user_id]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    crate::redact_known_secrets_strict(&without_urls, &secrets)
+}
+
 impl ProviderService {
     /// 执行用量脚本并格式化结果（私有辅助方法）
     async fn execute_and_format_usage_result(
@@ -40,22 +68,22 @@ impl ProviderService {
         .await
         {
             Ok(data) => {
+                let format_error = |e: serde_json::Error| {
+                    log::warn!(
+                        "[Usage] 用量脚本返回的数据格式错误 ({}): {}",
+                        crate::redact_url_origin_for_log(base_url),
+                        usage_error_for_log(&e.to_string(), api_key, access_token, user_id)
+                    );
+                    AppError::localized(
+                        "usage_script.data_format_error",
+                        format!("数据格式错误: {e}"),
+                        format!("Data format error: {e}"),
+                    )
+                };
                 let usage_list: Vec<UsageData> = if data.is_array() {
-                    serde_json::from_value(data).map_err(|e| {
-                        AppError::localized(
-                            "usage_script.data_format_error",
-                            format!("数据格式错误: {e}"),
-                            format!("Data format error: {e}"),
-                        )
-                    })?
+                    serde_json::from_value(data).map_err(format_error)?
                 } else {
-                    let single: UsageData = serde_json::from_value(data).map_err(|e| {
-                        AppError::localized(
-                            "usage_script.data_format_error",
-                            format!("数据格式错误: {e}"),
-                            format!("Data format error: {e}"),
-                        )
-                    })?;
+                    let single: UsageData = serde_json::from_value(data).map_err(format_error)?;
                     vec![single]
                 };
 
@@ -66,6 +94,11 @@ impl ProviderService {
                 })
             }
             Err(err) => {
+                log::warn!(
+                    "[Usage] 用量脚本查询失败 ({}): {}",
+                    crate::redact_url_origin_for_log(base_url),
+                    usage_error_for_log(&err.to_string(), api_key, access_token, user_id)
+                );
                 let lang = settings::get_settings()
                     .language
                     .unwrap_or_else(|| "zh".to_string());
@@ -863,5 +896,30 @@ mod tests {
 
         assert_eq!(api_key, "sk-script");
         assert_eq!(base_url, "https://script.example/v1");
+    }
+
+    #[test]
+    fn usage_error_log_drops_url_path_query_and_known_secrets() {
+        let text = "error sending request for url (https://relay.example/sk-path-secret/v1/usage?token=q-secret): connection refused; key sk-live-123";
+        let logged = super::usage_error_for_log(text, "sk-live-123", None, None);
+        assert!(!logged.contains("sk-path-secret"), "{logged}");
+        assert!(!logged.contains("q-secret"), "{logged}");
+        assert!(!logged.contains("sk-live-123"), "{logged}");
+        assert!(logged.contains("https://relay.example"), "{logged}");
+        assert!(logged.contains("connection refused"), "{logged}");
+
+        let with_parens = "error sending request for url (https://relay.example/v1/usage?label=(default)&token=q-secret)";
+        let logged = super::usage_error_for_log(with_parens, "unrelated-key", None, None);
+        assert!(!logged.contains("q-secret"), "{logged}");
+        assert!(logged.contains("https://relay.example"), "{logged}");
+
+        let cjk = "请求https://relay.example/path-secret/usage?token=query-secret失败";
+        let logged = super::usage_error_for_log(cjk, "unrelated-key", None, None);
+        assert!(!logged.contains("path-secret"), "{logged}");
+        assert!(!logged.contains("query-secret"), "{logged}");
+
+        let http = "HTTP 401 Unauthorized : {\"error\":\"bad key sk-live-1234567890abc";
+        let logged = super::usage_error_for_log(http, "sk-live-1234567890abcdef", None, None);
+        assert_eq!(logged, "HTTP 401 Unauthorized（响应正文未记录）");
     }
 }

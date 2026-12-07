@@ -10,9 +10,50 @@ use std::time::Duration;
 static GLOBAL_CLIENT: OnceCell<RwLock<Client>> = OnceCell::new();
 static CURRENT_PROXY_URL: OnceCell<RwLock<Option<String>>> = OnceCell::new();
 static CC_SWITCH_PROXY_PORT: OnceCell<RwLock<u16>> = OnceCell::new();
+static ACTIVE_PROXY_LISTENERS: OnceCell<RwLock<Vec<(String, u16)>>> = OnceCell::new();
 type ProviderClientSlot = Arc<Mutex<Option<ProviderClientCacheEntry>>>;
 static PROVIDER_CLIENTS: OnceCell<Mutex<HashMap<(String, String), ProviderClientSlot>>> =
     OnceCell::new();
+
+pub(crate) struct ActiveProxyListenerGuard {
+    address: String,
+    port: u16,
+}
+
+impl Drop for ActiveProxyListenerGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = ACTIVE_PROXY_LISTENERS.get() {
+            if let Ok(mut list) = lock.write() {
+                if let Some(pos) = list
+                    .iter()
+                    .position(|(addr, port)| addr == &self.address && *port == self.port)
+                {
+                    list.swap_remove(pos);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn register_active_proxy_listener(
+    address: impl Into<String>,
+    port: u16,
+) -> ActiveProxyListenerGuard {
+    let address = address.into();
+    let lock = ACTIVE_PROXY_LISTENERS.get_or_init(|| RwLock::new(Vec::new()));
+    if let Ok(mut list) = lock.write() {
+        list.push((address.clone(), port));
+    }
+    ActiveProxyListenerGuard { address, port }
+}
+
+pub(crate) fn active_proxy_listeners() -> Vec<(String, u16)> {
+    ACTIVE_PROXY_LISTENERS
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .map(|list| list.clone())
+        .unwrap_or_default()
+}
 
 struct ProviderClientCacheEntry {
     proxy_url: String,
@@ -169,13 +210,18 @@ pub fn is_proxy_enabled() -> bool {
     get_current_proxy_url().is_some()
 }
 
-fn build_client(proxy_url: Option<&str>) -> Result<Client, String> {
-    let mut builder = Client::builder()
+fn base_client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
         .timeout(Duration::from_secs(600))
         .connect_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(10)
-        .tcp_keepalive(Duration::from_secs(60));
+        .tcp_keepalive(Duration::from_secs(60))
+}
 
+fn configure_client_from(
+    mut builder: reqwest::ClientBuilder,
+    proxy_url: Option<&str>,
+) -> Result<Client, String> {
     if let Some(url) = proxy_url {
         let parsed = url::Url::parse(url)
             .map_err(|error| format!("Invalid proxy URL '{}': {}", mask_url(url), error))?;
@@ -203,6 +249,48 @@ fn build_client(proxy_url: Option<&str>) -> Result<Client, String> {
     builder
         .build()
         .map_err(|error| format!("Failed to build HTTP client: {error}"))
+}
+
+fn build_client(proxy_url: Option<&str>) -> Result<Client, String> {
+    configure_client_from(base_client_builder(), proxy_url)
+}
+
+pub fn no_redirect_for_url(url: &str) -> Result<Client, String> {
+    let builder = base_client_builder().redirect(reqwest::redirect::Policy::none());
+    if is_loopback_url(url) {
+        builder
+            .no_proxy()
+            .build()
+            .map_err(|error| format!("Failed to build HTTP client: {error}"))
+    } else {
+        configure_client_from(builder, get_current_proxy_url().as_deref())
+    }
+}
+
+pub(crate) fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => host_is_loopback_domain(domain),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        None => false,
+    }
+}
+
+fn host_is_loopback_domain(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
 }
 
 fn system_proxy_points_to_loopback() -> bool {

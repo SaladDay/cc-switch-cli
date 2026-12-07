@@ -16,6 +16,7 @@ use crate::{
 };
 
 use super::{
+    browser_guard,
     circuit_breaker::CircuitBreakerConfig,
     error::ProxyError,
     handlers,
@@ -256,6 +257,10 @@ impl ProxyServer {
             .map_err(|e| format!("read proxy listener address failed: {e}"))?;
 
         super::http_client::set_proxy_port(local_addr.port());
+        let active_listener_guard = super::http_client::register_active_proxy_listener(
+            bind_config.listen_address.clone(),
+            local_addr.port(),
+        );
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         *self.shutdown_tx.write().await = Some(shutdown_tx);
@@ -271,11 +276,15 @@ impl ProxyServer {
         let app = self.build_router();
         let state = self.state.clone();
         let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
+            let _active_listener_guard = active_listener_guard;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<browser_guard::ConnectionAddrs>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
 
             state.status.write().await.running = false;
             *state.start_time.write().await = None;
@@ -382,6 +391,10 @@ impl ProxyServer {
             .route("/gemini/v1beta/*path", post(handlers::handle_gemini))
             .layer(DefaultBodyLimit::max(200 * 1024 * 1024))
             .layer(cors)
+            .layer(axum::middleware::from_fn_with_state(
+                self.state.clone(),
+                browser_guard::reject_browser_requests,
+            ))
             .with_state(self.state.clone())
     }
 }
@@ -862,5 +875,59 @@ model = "gpt-5.4"
         assert_eq!(status.failover_count, 1);
         assert_eq!(status.active_targets.len(), 1);
         assert_eq!(status.active_targets[0].provider_id, "claude-failover");
+    }
+
+    #[tokio::test]
+    async fn wildcard_listener_still_rejects_loopback_dns_rebinding() {
+        let db = Arc::new(Database::memory().expect("memory database"));
+        let proxy = ProxyServer::new(
+            ProxyConfig {
+                listen_address: "0.0.0.0".to_string(),
+                listen_port: 0,
+                ..ProxyConfig::default()
+            },
+            db,
+        );
+        let info = proxy.start().await.expect("start wildcard proxy");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let rebinding = client
+            .get(format!("http://127.0.0.1:{}/status", info.port))
+            .header(
+                reqwest::header::HOST,
+                format!("rebind.evil.example:{}", info.port),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            rebinding.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "0.0.0.0 listener must still reject DNS rebinding Host headers from loopback peers"
+        );
+
+        let local_cli = client
+            .get(format!("http://127.0.0.1:{}/health", info.port))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(local_cli.status(), reqwest::StatusCode::OK);
+
+        let keep_alive_rebinding = client
+            .get(format!("http://127.0.0.1:{}/status", info.port))
+            .header(
+                reqwest::header::HOST,
+                format!("rebind.evil.example:{}", info.port),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            keep_alive_rebinding.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "keep-alive connection reuse on 0.0.0.0 listener must still reject DNS rebinding Host headers"
+        );
+
+        proxy.stop().await.expect("stop wildcard proxy");
     }
 }
