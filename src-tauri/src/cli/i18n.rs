@@ -4,8 +4,7 @@
 )]
 
 use crate::settings::{get_settings, update_settings, AppSettings};
-use std::sync::OnceLock;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[cfg(test)]
 use std::cell::RefCell;
@@ -46,27 +45,47 @@ impl std::fmt::Display for Language {
     }
 }
 
-/// Global language state
-fn language_store() -> &'static RwLock<Language> {
-    static STORE: OnceLock<RwLock<Language>> = OnceLock::new();
-    STORE.get_or_init(|| {
-        let lang = if cfg!(test) {
-            // Keep unit tests deterministic and avoid reading real user settings.
-            Language::English
-        } else {
-            // Read the persisted settings directly while initializing the language
-            // store. Localized validation errors can be constructed while the
-            // in-memory settings store is write-locked, so re-entering
-            // `get_settings()` here would deadlock on first use.
-            let settings = AppSettings::load();
-            settings
-                .language
-                .as_deref()
-                .map(Language::from_code)
-                .unwrap_or(Language::English)
-        };
-        RwLock::new(lang)
-    })
+const LANG_UNINITIALIZED: u8 = 0;
+const LANG_ENGLISH: u8 = 1;
+const LANG_CHINESE: u8 = 2;
+
+static LANGUAGE_STATE: AtomicU8 = AtomicU8::new(LANG_UNINITIALIZED);
+
+#[inline]
+fn encode_language(lang: Language) -> u8 {
+    match lang {
+        Language::English => LANG_ENGLISH,
+        Language::Chinese => LANG_CHINESE,
+    }
+}
+
+fn init_language_state() -> Language {
+    let lang = if cfg!(test) {
+        // Keep unit tests deterministic and avoid reading real user settings.
+        Language::English
+    } else {
+        // Read the persisted settings directly while initializing the language
+        // store. Localized validation errors can be constructed while the
+        // in-memory settings store is write-locked, so re-entering
+        // `get_settings()` here would deadlock on first use.
+        let settings = AppSettings::load();
+        settings
+            .language
+            .as_deref()
+            .map(Language::from_code)
+            .unwrap_or(Language::English)
+    };
+    let encoded = encode_language(lang);
+    let _ = LANGUAGE_STATE.compare_exchange(
+        LANG_UNINITIALIZED,
+        encoded,
+        Ordering::Release,
+        Ordering::Acquire,
+    );
+    match LANGUAGE_STATE.load(Ordering::Acquire) {
+        LANG_CHINESE => Language::Chinese,
+        _ => Language::English,
+    }
 }
 
 #[cfg(test)]
@@ -93,22 +112,23 @@ pub(crate) fn use_test_language(lang: Language) -> TestLanguageGuard {
 }
 
 /// Get current language
+#[inline]
 pub fn current_language() -> Language {
     #[cfg(test)]
     if let Some(lang) = TEST_LANGUAGE_OVERRIDE.with(|slot| *slot.borrow()) {
         return lang;
     }
 
-    *language_store().read().expect("Failed to read language")
+    match LANGUAGE_STATE.load(Ordering::Relaxed) {
+        LANG_ENGLISH => Language::English,
+        LANG_CHINESE => Language::Chinese,
+        _ => init_language_state(),
+    }
 }
 
 /// Set current language and persist
 pub fn set_language(lang: Language) -> Result<(), crate::error::AppError> {
-    // Update runtime state
-    {
-        let mut guard = language_store().write().expect("Failed to write language");
-        *guard = lang;
-    }
+    LANGUAGE_STATE.store(encode_language(lang), Ordering::Release);
 
     // Persist to settings
     let mut settings = get_settings();
@@ -13754,5 +13774,23 @@ mod tests {
 
         release_tx.send(()).expect("release child thread");
         handle.join().expect("join child thread");
+    }
+
+    #[test]
+    #[ignore = "phase3 baseline benchmark; run explicitly in --release"]
+    fn perf_bench_current_language_and_texts() {
+        let iterations = 5_000_000usize;
+        let started = std::time::Instant::now();
+        let mut total_len = 0usize;
+        for _ in 0..iterations {
+            total_len += std::hint::black_box(texts::tui_home_section_connection()).len();
+        }
+        let elapsed = started.elapsed();
+        eprintln!(
+            "BENCH_I18N iterations={iterations} total_len={total_len} elapsed_ms={:.3} per_call_ns={:.2}",
+            elapsed.as_secs_f64() * 1_000.0,
+            elapsed.as_secs_f64() * 1e9 / iterations as f64
+        );
+        assert!(total_len > 0);
     }
 }

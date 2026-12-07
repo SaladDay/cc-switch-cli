@@ -165,7 +165,7 @@ impl SseBuffer {
         if let Some(limit) = self.max_pending_bytes {
             let _ = self.push_bounded_bytes::<false>(bytes, limit);
         } else if !bytes.is_empty() {
-            self.compact();
+            self.maybe_compact();
             append_utf8_safe(&mut self.text, &mut self.utf8_remainder, bytes);
         }
     }
@@ -179,7 +179,7 @@ impl SseBuffer {
         if text.is_empty() {
             return;
         }
-        self.compact();
+        self.maybe_compact();
         let Some(max_pending_bytes) = self.max_pending_bytes else {
             self.text.push_str(text);
             return;
@@ -245,7 +245,7 @@ impl SseBuffer {
     }
 
     pub(crate) fn take_tail(&mut self) -> String {
-        self.compact();
+        self.force_compact();
         if !self.utf8_remainder.is_empty() {
             let remainder = std::mem::take(&mut self.utf8_remainder);
             self.text.push_str(&String::from_utf8_lossy(&remainder));
@@ -256,7 +256,7 @@ impl SseBuffer {
     }
 
     pub(crate) fn take_pending_bytes(&mut self) -> Vec<u8> {
-        self.compact();
+        self.force_compact();
         let mut out = std::mem::take(&mut self.text).into_bytes();
         if !self.utf8_remainder.is_empty() {
             out.extend_from_slice(&self.utf8_remainder);
@@ -280,7 +280,7 @@ impl SseBuffer {
         if bytes.is_empty() {
             return Ok(());
         }
-        self.compact();
+        self.maybe_compact();
 
         while !bytes.is_empty() {
             if let Some(mut state) = self.skip_delimiter_state.filter(|_| !FAIL) {
@@ -352,7 +352,18 @@ impl SseBuffer {
         self.scan_from = self.scan_from.min(self.current_event_start);
     }
 
-    fn compact(&mut self) {
+    fn maybe_compact(&mut self) {
+        if self.consumed == self.text.len() {
+            self.text.clear();
+            self.scan_from = 0;
+            self.current_event_start = 0;
+            self.consumed = 0;
+        } else if self.consumed >= 4096 && self.consumed * 2 >= self.text.len() {
+            self.force_compact();
+        }
+    }
+
+    fn force_compact(&mut self) {
         if self.consumed > 0 {
             self.text.drain(..self.consumed);
             self.scan_from -= self.consumed;
@@ -370,21 +381,84 @@ fn oversized_event(limit: usize) -> io::Error {
 }
 
 #[inline]
-pub(crate) fn take_sse_block(buffer: &mut String) -> Option<String> {
-    let mut best: Option<(usize, usize)> = None;
-
-    for (delimiter, len) in [("\r\n\r\n", 4usize), ("\n\n", 2usize)] {
-        if let Some(pos) = buffer.find(delimiter) {
-            if match best {
-                Some((best_pos, _)) => pos < best_pos,
-                None => true,
-            } {
-                best = Some((pos, len));
-            }
+pub(crate) fn find_sse_double_newline(input: &str) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = input[offset..].find('\n') {
+        let lf = offset + rel;
+        if lf >= 1
+            && bytes[lf - 1] == b'\r'
+            && bytes.get(lf + 1) == Some(&b'\r')
+            && bytes.get(lf + 2) == Some(&b'\n')
+        {
+            return Some((lf - 1, 4));
         }
+        if bytes.get(lf + 1) == Some(&b'\n') {
+            return Some((lf, 2));
+        }
+        offset = lf + 1;
     }
+    None
+}
 
-    let (pos, len) = best?;
+pub(crate) struct SseBlockIter<'a> {
+    rest: &'a str,
+}
+
+impl<'a> SseBlockIter<'a> {
+    #[inline]
+    pub(crate) fn remainder(&self) -> &'a str {
+        self.rest
+    }
+}
+
+impl<'a> Iterator for SseBlockIter<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (pos, len) = find_sse_double_newline(self.rest)?;
+        let block = &self.rest[..pos];
+        self.rest = &self.rest[pos + len..];
+        Some(block)
+    }
+}
+
+#[inline]
+pub(crate) fn iter_sse_blocks(input: &str) -> SseBlockIter<'_> {
+    SseBlockIter { rest: input }
+}
+
+#[inline]
+pub(crate) fn next_sse_block_range(
+    buffer: &str,
+    consumed: &mut usize,
+) -> Option<std::ops::Range<usize>> {
+    let start = *consumed;
+    let (pos, len) = find_sse_double_newline(&buffer[start..])?;
+    let end = start + pos;
+    *consumed = end + len;
+    Some(start..end)
+}
+
+#[inline]
+pub(crate) fn compact_sse_string(buffer: &mut String, consumed: &mut usize) {
+    if *consumed == 0 {
+        return;
+    }
+    if *consumed >= buffer.len() {
+        buffer.clear();
+        *consumed = 0;
+    } else if *consumed >= 4096 && *consumed * 2 >= buffer.len() {
+        buffer.drain(..*consumed);
+        *consumed = 0;
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(crate) fn take_sse_block(buffer: &mut String) -> Option<String> {
+    let (pos, len) = find_sse_double_newline(buffer)?;
     let block = buffer[..pos].to_string();
     buffer.drain(..pos + len);
     Some(block)

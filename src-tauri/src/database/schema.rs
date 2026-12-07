@@ -1005,6 +1005,7 @@ impl Database {
         conn.execute("DELETE FROM model_pricing", [])
             .map_err(|e| AppError::Database(format!("清空模型定价失败: {e}")))?;
         Self::seed_model_pricing(conn)?;
+        crate::services::usage_stats::invalidate_model_pricing_cache();
 
         // 重构 skills 表（添加 app_type 字段）
         Self::migrate_skills_table(conn)?;
@@ -1622,6 +1623,7 @@ impl Database {
         conn.execute("DELETE FROM model_pricing", [])
             .map_err(|e| AppError::Database(format!("清空模型定价失败: {e}")))?;
         Self::seed_model_pricing(conn)?;
+        crate::services::usage_stats::invalidate_model_pricing_cache();
         log::info!("v8 -> v9 迁移完成：已刷新全部模型定价数据");
         Ok(())
     }
@@ -4125,7 +4127,9 @@ impl Database {
         // 每次启动都执行 INSERT OR IGNORE，增量追加新模型；仅修复仍等于旧内置值的定价。
         Self::seed_model_pricing(conn)?;
         Self::repair_current_model_pricing(conn)?;
-        Self::prune_deleted_model_pricing_on_conn(conn)
+        Self::prune_deleted_model_pricing_on_conn(conn)?;
+        crate::services::usage_stats::invalidate_model_pricing_cache();
+        Ok(())
     }
 
     // --- 辅助方法 ---

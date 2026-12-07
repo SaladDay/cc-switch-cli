@@ -11,8 +11,11 @@ use crate::services::sql_helpers::{
 use chrono::{Local, NaiveDate, TimeZone, Timelike};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// 使用量汇总
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1829,19 +1832,16 @@ pub(crate) fn find_model_pricing_match(
     conn: &Connection,
     model_id: &str,
 ) -> Result<Option<ModelPricingMatch>, AppError> {
-    let Some(row) = find_model_pricing_raw(conn, model_id)? else {
+    let Some(entry) = find_model_pricing_entry(conn, model_id)? else {
         return Ok(None);
     };
-    let pricing = ModelPricing::from_strings(
-        &row.input_cost_per_million,
-        &row.output_cost_per_million,
-        &row.cache_read_cost_per_million,
-        &row.cache_creation_cost_per_million,
-    )
-    .map_err(|e| AppError::Database(format!("解析模型定价失败: {e}")))?;
+    let pricing = match entry.parsed_pricing.as_ref() {
+        Ok(pricing) => pricing.clone(),
+        Err(err) => return Err(AppError::Database(format!("解析模型定价失败: {err}"))),
+    };
 
     Ok(Some(ModelPricingMatch {
-        model_id: row.model_id,
+        model_id: entry.raw.model_id.clone(),
         pricing,
     }))
 }
@@ -1850,12 +1850,12 @@ pub(crate) fn find_model_pricing_row(
     conn: &Connection,
     model_id: &str,
 ) -> Result<Option<(String, String, String, String)>, AppError> {
-    Ok(find_model_pricing_raw(conn, model_id)?.map(|row| {
+    Ok(find_model_pricing_entry(conn, model_id)?.map(|entry| {
         (
-            row.input_cost_per_million,
-            row.output_cost_per_million,
-            row.cache_read_cost_per_million,
-            row.cache_creation_cost_per_million,
+            entry.raw.input_cost_per_million.clone(),
+            entry.raw.output_cost_per_million.clone(),
+            entry.raw.cache_read_cost_per_million.clone(),
+            entry.raw.cache_creation_cost_per_million.clone(),
         )
     }))
 }
@@ -1869,13 +1869,403 @@ struct RawModelPricingMatch {
     cache_creation_cost_per_million: String,
 }
 
+#[derive(Debug)]
+struct CachedPricingEntry {
+    raw: RawModelPricingMatch,
+    parsed_pricing: Result<ModelPricing, String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PricingCandidate {
     model_id: String,
     allow_prefix_match: bool,
 }
 
-fn find_model_pricing_raw(
+const MAX_RESOLVED_PRICING_CACHE_ENTRIES: usize = 4096;
+
+static GLOBAL_PRICING_EPOCH: AtomicU64 = AtomicU64::new(1);
+static NEXT_PRICING_SLOT_ID: AtomicU64 = AtomicU64::new(1);
+static PRICING_CACHE: OnceLock<Mutex<HashMap<usize, Arc<PricingCacheSlot>>>> = OnceLock::new();
+
+thread_local! {
+    static LAST_PRICING_SLOT: RefCell<Option<(usize, Arc<PricingCacheSlot>)>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn invalidate_model_pricing_cache() {
+    GLOBAL_PRICING_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+struct ModelPricingSnapshot {
+    exact: HashMap<String, Arc<CachedPricingEntry>>,
+    sorted_by_len: Vec<Arc<CachedPricingEntry>>,
+    resolved: RwLock<HashMap<String, Option<Arc<CachedPricingEntry>>>>,
+}
+
+impl ModelPricingSnapshot {
+    fn from_conn(conn: &Connection) -> Result<Self, AppError> {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT model_id, input_cost_per_million, output_cost_per_million,
+                        cache_read_cost_per_million, cache_creation_cost_per_million
+                 FROM model_pricing
+                 ORDER BY model_id ASC",
+            )
+            .map_err(|e| AppError::Database(format!("查询模型定价失败: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(RawModelPricingMatch {
+                    model_id: row.get(0)?,
+                    input_cost_per_million: row.get(1)?,
+                    output_cost_per_million: row.get(2)?,
+                    cache_read_cost_per_million: row.get(3)?,
+                    cache_creation_cost_per_million: row.get(4)?,
+                })
+            })
+            .map_err(|e| AppError::Database(format!("查询模型定价失败: {e}")))?;
+
+        let mut exact = HashMap::new();
+        let mut sorted_by_len = Vec::new();
+        for row in rows {
+            let raw = row.map_err(|e| AppError::Database(format!("读取模型定价失败: {e}")))?;
+            let parsed_pricing = ModelPricing::from_strings(
+                &raw.input_cost_per_million,
+                &raw.output_cost_per_million,
+                &raw.cache_read_cost_per_million,
+                &raw.cache_creation_cost_per_million,
+            )
+            .map_err(|e| e.to_string());
+            let entry = Arc::new(CachedPricingEntry {
+                raw,
+                parsed_pricing,
+            });
+            exact.insert(entry.raw.model_id.clone(), entry.clone());
+            sorted_by_len.push(entry);
+        }
+
+        sorted_by_len.sort_by(|a, b| {
+            a.raw
+                .model_id
+                .chars()
+                .count()
+                .cmp(&b.raw.model_id.chars().count())
+                .then_with(|| a.raw.model_id.cmp(&b.raw.model_id))
+        });
+
+        Ok(Self {
+            exact,
+            sorted_by_len,
+            resolved: RwLock::new(HashMap::with_capacity(64)),
+        })
+    }
+
+    fn resolve(&self, model_id: &str) -> Option<Arc<CachedPricingEntry>> {
+        if let Ok(resolved) = self.resolved.read() {
+            if let Some(cached) = resolved.get(model_id) {
+                return cached.clone();
+            }
+        }
+
+        let computed = self.resolve_uncached(model_id);
+        if let Ok(mut resolved) = self.resolved.write() {
+            if resolved.len() >= MAX_RESOLVED_PRICING_CACHE_ENTRIES {
+                resolved.clear();
+            }
+            resolved.insert(model_id.to_string(), computed.clone());
+        }
+        computed
+    }
+
+    fn resolve_uncached(&self, model_id: &str) -> Option<Arc<CachedPricingEntry>> {
+        let candidates = model_pricing_candidates(model_id);
+        for candidate in &candidates {
+            if let Some(entry) = self.exact.get(&candidate.model_id) {
+                return Some(entry.clone());
+            }
+        }
+        for candidate in &candidates {
+            if candidate.allow_prefix_match && should_try_pricing_prefix_match(&candidate.model_id)
+            {
+                if let Some(entry) = self.find_prefix(&candidate.model_id) {
+                    return Some(entry);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_prefix(&self, candidate: &str) -> Option<Arc<CachedPricingEntry>> {
+        let has_wildcards = candidate.as_bytes().iter().any(|&b| b == b'%' || b == b'_');
+        if !has_wildcards {
+            let prefix_len = candidate.len();
+            let candidate_bytes = candidate.as_bytes();
+            for entry in &self.sorted_by_len {
+                let bytes = entry.raw.model_id.as_bytes();
+                if bytes.len() > prefix_len
+                    && bytes[prefix_len] == b'-'
+                    && bytes[..prefix_len].eq_ignore_ascii_case(candidate_bytes)
+                {
+                    return Some(entry.clone());
+                }
+            }
+            return None;
+        }
+
+        let mut pattern = Vec::with_capacity(candidate.len() + 2);
+        pattern.extend_from_slice(candidate.as_bytes());
+        pattern.extend_from_slice(b"-%");
+        for entry in &self.sorted_by_len {
+            if sqlite_like_ascii(entry.raw.model_id.as_bytes(), &pattern) {
+                return Some(entry.clone());
+            }
+        }
+        None
+    }
+}
+
+fn sqlite_like_ascii(haystack: &[u8], pattern: &[u8]) -> bool {
+    let (mut hi, mut pi) = (0usize, 0usize);
+    let (mut star_pi, mut star_hi) = (None::<usize>, 0usize);
+    while hi < haystack.len() {
+        if pi < pattern.len() && pattern[pi] == b'%' {
+            star_pi = Some(pi);
+            star_hi = hi;
+            pi += 1;
+        } else if pi < pattern.len()
+            && (pattern[pi] == b'_' || pattern[pi].eq_ignore_ascii_case(&haystack[hi]))
+        {
+            hi += 1;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_hi += 1;
+            hi = star_hi;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'%' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+struct CachedPricingSnapshotState {
+    snapshot: Arc<ModelPricingSnapshot>,
+    dirty_gen: u64,
+    global_epoch: u64,
+    data_version: Option<i64>,
+}
+
+struct PricingCacheSlot {
+    entry_id: u64,
+    is_file_backed: bool,
+    alive: AtomicBool,
+    dirty_gen: AtomicU64,
+    saw_pricing_write: AtomicBool,
+    saw_other_row_write: AtomicBool,
+    state: RwLock<Option<CachedPricingSnapshotState>>,
+}
+
+impl PricingCacheSlot {
+    fn new(entry_id: u64, is_file_backed: bool) -> Self {
+        Self {
+            entry_id,
+            is_file_backed,
+            alive: AtomicBool::new(true),
+            dirty_gen: AtomicU64::new(0),
+            saw_pricing_write: AtomicBool::new(false),
+            saw_other_row_write: AtomicBool::new(false),
+            state: RwLock::new(None),
+        }
+    }
+}
+
+struct HookDropGuard {
+    conn_key: usize,
+    entry_id: u64,
+    slot: Arc<PricingCacheSlot>,
+}
+
+impl Drop for HookDropGuard {
+    fn drop(&mut self) {
+        self.slot.alive.store(false, Ordering::Release);
+        if let Some(cache) = PRICING_CACHE.get() {
+            if let Ok(mut map) = cache.try_lock() {
+                if map
+                    .get(&self.conn_key)
+                    .is_some_and(|existing| existing.entry_id == self.entry_id)
+                {
+                    map.remove(&self.conn_key);
+                }
+            }
+        }
+    }
+}
+
+fn install_pricing_hooks(conn: &Connection, conn_key: usize, slot: &Arc<PricingCacheSlot>) {
+    let guard = HookDropGuard {
+        conn_key,
+        entry_id: slot.entry_id,
+        slot: slot.clone(),
+    };
+    conn.update_hook(Some(
+        move |_action: rusqlite::hooks::Action, _db: &str, table: &str, _rowid: i64| {
+            let slot = &guard.slot;
+            if table == "model_pricing" {
+                slot.saw_pricing_write.store(true, Ordering::Release);
+                slot.dirty_gen.fetch_add(1, Ordering::Release);
+            } else {
+                slot.saw_other_row_write.store(true, Ordering::Release);
+            }
+        },
+    ));
+
+    let commit_slot = slot.clone();
+    conn.commit_hook(Some(move || {
+        let saw_pricing = commit_slot.saw_pricing_write.swap(false, Ordering::AcqRel);
+        let saw_other = commit_slot
+            .saw_other_row_write
+            .swap(false, Ordering::AcqRel);
+        if !saw_pricing && !saw_other {
+            // Catches truncate-style `DELETE FROM model_pricing` (`OP_Clear`) and DDL
+            // mutations that commit without triggering `update_hook`.
+            commit_slot.dirty_gen.fetch_add(1, Ordering::Release);
+        }
+        false
+    }));
+
+    let rollback_slot = slot.clone();
+    conn.rollback_hook(Some(move || {
+        rollback_slot
+            .saw_pricing_write
+            .store(false, Ordering::Release);
+        rollback_slot
+            .saw_other_row_write
+            .store(false, Ordering::Release);
+        rollback_slot.dirty_gen.fetch_add(1, Ordering::Release);
+    }));
+}
+
+fn pricing_cache_map() -> &'static Mutex<HashMap<usize, Arc<PricingCacheSlot>>> {
+    PRICING_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_or_init_pricing_slot(conn: &Connection) -> Arc<PricingCacheSlot> {
+    let conn_key = conn as *const Connection as usize;
+    if let Some(slot) = LAST_PRICING_SLOT.with(|cell| {
+        let borrowed = cell.borrow();
+        borrowed
+            .as_ref()
+            .filter(|(k, s)| *k == conn_key && s.alive.load(Ordering::Acquire))
+            .map(|(_, s)| s.clone())
+    }) {
+        return slot;
+    }
+
+    let is_file_backed = conn
+        .path()
+        .is_some_and(|p| !p.is_empty() && p != ":memory:");
+    let (slot, needs_hooks) = {
+        let mut map = pricing_cache_map().lock().expect("pricing cache mutex");
+        if let Some(existing) = map.get(&conn_key) {
+            if existing.alive.load(Ordering::Acquire) {
+                (existing.clone(), false)
+            } else {
+                let entry_id = NEXT_PRICING_SLOT_ID.fetch_add(1, Ordering::Relaxed);
+                let slot = Arc::new(PricingCacheSlot::new(entry_id, is_file_backed));
+                map.insert(conn_key, slot.clone());
+                (slot, true)
+            }
+        } else {
+            let entry_id = NEXT_PRICING_SLOT_ID.fetch_add(1, Ordering::Relaxed);
+            let slot = Arc::new(PricingCacheSlot::new(entry_id, is_file_backed));
+            map.insert(conn_key, slot.clone());
+            (slot, true)
+        }
+    };
+
+    if needs_hooks {
+        install_pricing_hooks(conn, conn_key, &slot);
+    }
+
+    LAST_PRICING_SLOT.with(|cell| {
+        *cell.borrow_mut() = Some((conn_key, slot.clone()));
+    });
+    slot
+}
+
+fn file_backed_data_version(
+    conn: &Connection,
+    is_file_backed: bool,
+) -> Result<Option<i64>, AppError> {
+    if !is_file_backed {
+        return Ok(None);
+    }
+    let mut stmt = conn
+        .prepare_cached("PRAGMA data_version")
+        .map_err(|e| AppError::Database(format!("查询 data_version 失败: {e}")))?;
+    let ver: i64 = stmt
+        .query_row([], |row| row.get(0))
+        .map_err(|e| AppError::Database(format!("读取 data_version 失败: {e}")))?;
+    Ok(Some(ver))
+}
+
+fn find_model_pricing_entry(
+    conn: &Connection,
+    model_id: &str,
+) -> Result<Option<Arc<CachedPricingEntry>>, AppError> {
+    if !conn.is_autocommit() {
+        return find_model_pricing_raw_sql(conn, model_id).map(|opt| {
+            opt.map(|raw| {
+                let parsed_pricing = ModelPricing::from_strings(
+                    &raw.input_cost_per_million,
+                    &raw.output_cost_per_million,
+                    &raw.cache_read_cost_per_million,
+                    &raw.cache_creation_cost_per_million,
+                )
+                .map_err(|e| e.to_string());
+                Arc::new(CachedPricingEntry {
+                    raw,
+                    parsed_pricing,
+                })
+            })
+        });
+    }
+
+    let slot = get_or_init_pricing_slot(conn);
+    let dirty_gen = slot.dirty_gen.load(Ordering::Acquire);
+    let global_epoch = GLOBAL_PRICING_EPOCH.load(Ordering::Acquire);
+    let data_version = file_backed_data_version(conn, slot.is_file_backed)?;
+
+    {
+        let guard = slot.state.read().expect("pricing slot state rwlock");
+        if let Some(state) = guard.as_ref() {
+            if state.dirty_gen == dirty_gen
+                && state.global_epoch == global_epoch
+                && state.data_version == data_version
+            {
+                return Ok(state.snapshot.resolve(model_id));
+            }
+        }
+    }
+
+    let fresh_snapshot = Arc::new(ModelPricingSnapshot::from_conn(conn)?);
+    let resolved = fresh_snapshot.resolve(model_id);
+    if slot.dirty_gen.load(Ordering::Acquire) == dirty_gen
+        && GLOBAL_PRICING_EPOCH.load(Ordering::Acquire) == global_epoch
+    {
+        let mut guard = slot.state.write().expect("pricing slot state rwlock");
+        *guard = Some(CachedPricingSnapshotState {
+            snapshot: fresh_snapshot,
+            dirty_gen,
+            global_epoch,
+            data_version,
+        });
+    }
+    Ok(resolved)
+}
+
+fn find_model_pricing_raw_sql(
     conn: &Connection,
     model_id: &str,
 ) -> Result<Option<RawModelPricingMatch>, AppError> {
@@ -4233,6 +4623,194 @@ mod tests {
         assert_eq!(page.data.len(), 1);
         assert_eq!(page.data[0].fresh_input_tokens, 250);
 
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "phase3 baseline benchmark; run explicitly in --release"]
+    fn perf_bench_model_pricing_lookup() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        let models = [
+            "claude-sonnet-4-6-20250929",
+            "anthropic/claude-opus-4-6",
+            "gpt-5.4",
+            "gpt-5.3-codex-high",
+            "cpa/antigravity/gemini-2.5-flash",
+            "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+            "deepseek-chat",
+            "unknown-custom-model-v1",
+        ];
+
+        let mut warmup_hits = 0usize;
+        for m in models {
+            if find_model_pricing_row(&conn, m)?.is_some() {
+                warmup_hits += 1;
+            }
+        }
+
+        let iterations = 20_000usize;
+        let started = std::time::Instant::now();
+        let mut hits = 0usize;
+        for i in 0..iterations {
+            let m = models[i % models.len()];
+            if find_model_pricing_row(&conn, m)?.is_some() {
+                hits += 1;
+            }
+        }
+        let elapsed = started.elapsed();
+        eprintln!(
+            "BENCH_PRICING iterations={iterations} warmup_hits={warmup_hits} hits={hits} elapsed_ms={:.3} per_lookup_ns={:.1}",
+            elapsed.as_secs_f64() * 1_000.0,
+            elapsed.as_secs_f64() * 1e9 / iterations as f64
+        );
+        assert!(hits > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn model_pricing_cache_coherence_tracks_mutations_truncate_rollback_and_cross_conn(
+    ) -> Result<(), AppError> {
+        // 1. Sequential in-memory connections at potentially identical stack/heap addresses
+        for version_price in ["11.00", "22.00", "33.00"] {
+            let db = Database::memory()?;
+            let conn = lock_conn!(db.conn);
+            let _ = find_model_pricing_row(&conn, "gpt-5.4")?;
+            conn.execute(
+                "INSERT OR REPLACE INTO model_pricing (
+                    model_id, display_name, input_cost_per_million, output_cost_per_million,
+                    cache_read_cost_per_million, cache_creation_cost_per_million
+                 ) VALUES ('custom-coherence-model', 'Custom', ?1, '2', '0', '0')",
+                [version_price],
+            )?;
+            let row = find_model_pricing_row(&conn, "custom-coherence-model")?
+                .expect("inserted pricing visible immediately");
+            assert_eq!(row.0, version_price);
+
+            // Unqualified truncate DELETE FROM model_pricing must invalidate via commit_hook
+            conn.execute("DELETE FROM model_pricing", [])?;
+            assert!(
+                find_model_pricing_row(&conn, "custom-coherence-model")?.is_none(),
+                "truncate DELETE must invalidate pricing cache"
+            );
+        }
+
+        // 2. Transaction rollback must not pollute cache
+        let db = Database::memory()?;
+        {
+            let mut conn = lock_conn!(db.conn);
+            let before = find_model_pricing_row(&conn, "gpt-5.4")?
+                .expect("seeded gpt-5.4")
+                .0;
+            {
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+                tx.execute(
+                    "UPDATE model_pricing SET input_cost_per_million = '999.99' WHERE model_id = 'gpt-5.4'",
+                    [],
+                )?;
+                let in_tx = find_model_pricing_row(&tx, "gpt-5.4")?
+                    .expect("updated inside tx")
+                    .0;
+                assert_eq!(in_tx, "999.99");
+                tx.rollback()
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+            }
+            let after = find_model_pricing_row(&conn, "gpt-5.4")?
+                .expect("restored after rollback")
+                .0;
+            assert_eq!(after, before);
+        }
+
+        // 3. Cross-connection writes on file-backed DB are detected via PRAGMA data_version
+        let temp = tempfile::NamedTempFile::new().map_err(|e| AppError::Database(e.to_string()))?;
+        let conn1 = Connection::open(temp.path())?;
+        Database::create_tables_on_conn(&conn1)?;
+        conn1.execute(
+            "INSERT INTO model_pricing (
+                model_id, display_name, input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million
+             ) VALUES ('gpt-5.4', 'GPT-5.4', '2.50', '10.00', '0.25', '0')",
+            [],
+        )?;
+        let initial = find_model_pricing_row(&conn1, "gpt-5.4")?
+            .expect("file seeded pricing")
+            .0;
+        assert_eq!(initial, "2.50");
+
+        let conn2 = Connection::open(temp.path())?;
+        conn2.execute(
+            "UPDATE model_pricing SET input_cost_per_million = '77.77' WHERE model_id = 'gpt-5.4'",
+            [],
+        )?;
+        let refreshed = find_model_pricing_row(&conn1, "gpt-5.4")?
+            .expect("cross-conn update visible via data_version")
+            .0;
+        assert_ne!(initial, refreshed);
+        assert_eq!(refreshed, "77.77");
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "phase3 baseline benchmark; run explicitly in --release"]
+    fn perf_bench_usage_stats_queries() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let mut conn = lock_conn!(db.conn);
+            let tx = conn
+                .transaction()
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            let base_ts = 1_750_000_000i64;
+            for i in 0..10_000i64 {
+                let ts = base_ts + i * 10;
+                tx.execute(
+                    "INSERT INTO proxy_request_logs (
+                        request_id, provider_id, app_type, model, request_model,
+                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                        total_cost_usd, latency_ms, status_code, created_at, data_source
+                    ) VALUES (?1, 'p1', 'codex', 'gpt-5.4', 'gpt-5.4', ?2, ?3, 100, 0, '0.01', '0.01', '0', '0', '0.02', 120, 200, ?4, 'proxy')",
+                    params![format!("proxy-{i}"), 1000 + (i % 500), 200 + (i % 100), ts],
+                )
+                .map_err(|e| AppError::Database(e.to_string()))?;
+
+                let overlap = i % 2 == 0;
+                tx.execute(
+                    "INSERT INTO proxy_request_logs (
+                        request_id, provider_id, app_type, model, request_model,
+                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                        total_cost_usd, latency_ms, status_code, created_at, data_source
+                    ) VALUES (?1, '_codex_session', 'codex', 'gpt-5.4', 'gpt-5.4', ?2, ?3, 100, 0, '0.01', '0.01', '0', '0', '0.02', 0, 200, ?4, 'codex_session')",
+                    params![
+                        format!("sess-{i}"),
+                        1000 + (i % 500) + if overlap { 0 } else { 1000 },
+                        200 + (i % 100),
+                        ts + 5
+                    ],
+                )
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            }
+            tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
+        }
+
+        let started = std::time::Instant::now();
+        let summary = db.get_usage_summary(None, None, None)?;
+        let summary_ms = started.elapsed().as_secs_f64() * 1_000.0;
+
+        let started = std::time::Instant::now();
+        let logs = db.get_request_logs(&LogFilters::default(), 0, 50)?;
+        let logs_ms = started.elapsed().as_secs_f64() * 1_000.0;
+
+        eprintln!(
+            "BENCH_USAGE_STATS total_requests={} page_len={} summary_ms={summary_ms:.3} logs_ms={logs_ms:.3}",
+            summary.total_requests,
+            logs.data.len()
+        );
+        assert_eq!(summary.total_requests, 15_000);
+        assert_eq!(logs.data.len(), 50);
         Ok(())
     }
 }
