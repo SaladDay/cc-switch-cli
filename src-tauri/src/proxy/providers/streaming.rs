@@ -93,6 +93,38 @@ pub fn create_anthropic_sse_stream(
     stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     stream_completion: StreamCompletion,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    hold_block_stops_until_next_event(convert_openai_sse_stream(stream, stream_completion))
+}
+
+pub(crate) fn hold_block_stops_until_next_event(
+    stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    async_stream::stream! {
+        tokio::pin!(stream);
+        let mut held_stops: Vec<Bytes> = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(frame) if frame.starts_with(b"event: content_block_stop\n") => {
+                    held_stops.push(frame);
+                }
+                item => {
+                    for stop in held_stops.drain(..) {
+                        yield Ok(stop);
+                    }
+                    yield item;
+                }
+            }
+        }
+        for stop in held_stops {
+            yield Ok(stop);
+        }
+    }
+}
+
+fn convert_openai_sse_stream(
+    stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+    stream_completion: StreamCompletion,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let mut buffer = String::new();
         let mut utf8_remainder: Vec<u8> = Vec::new();
@@ -472,7 +504,11 @@ pub fn create_anthropic_sse_stream(
                                 }
                             }
 
-                            if let Some(finish_reason) = &choice.finish_reason {
+                            if let Some(finish_reason) = choice
+                                .finish_reason
+                                .as_deref()
+                                .filter(|reason| !reason.is_empty())
+                            {
                                 if let Some(index) = current_non_tool_block_index.take() {
                                     let event = json!({
                                         "type": "content_block_stop",
@@ -1399,5 +1435,139 @@ mod tests {
 
         assert_eq!(text_block_starts, 1);
         assert_eq!(text_block_stops, 1);
+    }
+
+    #[tokio::test]
+    async fn empty_finish_reason_is_ignored_until_real_finish_reason() {
+        let input = concat!(
+            "data: {\"id\":\"chatcmpl_1\",\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl_1\",\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let events = collect_events(input).await;
+        let message_deltas: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "message_delta")
+            .collect();
+        assert_eq!(message_deltas.len(), 1);
+        assert_eq!(message_deltas[0]["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[tokio::test]
+    async fn test_last_block_stop_is_sent_with_the_usage_message_delta() {
+        use futures::FutureExt;
+        let usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":900}}}\n\n";
+        for (delta, finish_reason, stop_reason) in [
+            (
+                r#"{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"get_time","arguments":"{}"}}]}"#,
+                "tool_calls",
+                "tool_use",
+            ),
+            (r#"{"content":"It is noon."}"#, "stop", "end_turn"),
+        ] {
+            let before = vec![
+                format!("data: {{\"id\":\"chatcmpl_u\",\"model\":\"gpt-4o\",\"choices\":[{{\"delta\":{delta}}}]}}\n\n"),
+                format!("data: {{\"id\":\"chatcmpl_u\",\"model\":\"gpt-4o\",\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n"),
+            ];
+            let after = vec![usage.to_string(), "data: [DONE]\n\n".to_string()];
+            let (release, released) = futures::channel::oneshot::channel::<()>();
+            let upstream = async_stream::stream! {
+                for chunk in before {
+                    yield Ok::<_, std::io::Error>(Bytes::from(chunk));
+                }
+                let _ = released.await;
+                for chunk in after {
+                    yield Ok(Bytes::from(chunk));
+                }
+            };
+            let converted = create_anthropic_sse_stream(upstream, StreamCompletion::default());
+            tokio::pin!(converted);
+            let mut sent_before_release = Vec::new();
+            while let Some(Some(chunk)) = converted.next().now_or_never() {
+                let text = String::from_utf8_lossy(chunk.unwrap().as_ref()).to_string();
+                for block in text.split("\n\n") {
+                    if let Some(data) = block.lines().find_map(|l| l.strip_prefix("data: ")) {
+                        if let Ok(val) = serde_json::from_str::<Value>(data) {
+                            sent_before_release.push(val);
+                        }
+                    }
+                }
+            }
+            release.send(()).unwrap();
+            let rest_chunks: Vec<_> = converted.collect().await;
+            let rest_text: String = rest_chunks
+                .into_iter()
+                .map(|c| String::from_utf8_lossy(c.unwrap().as_ref()).to_string())
+                .collect();
+            let sent_after_release: Vec<Value> = rest_text
+                .split("\n\n")
+                .filter_map(|block| {
+                    let data = block.lines().find_map(|l| l.strip_prefix("data: "))?;
+                    serde_json::from_str::<Value>(data).ok()
+                })
+                .collect();
+
+            assert!(sent_before_release
+                .iter()
+                .any(|e| e["type"] == "content_block_delta"));
+            assert!(!sent_before_release
+                .iter()
+                .any(|e| e["type"] == "content_block_stop"));
+            let after_types: Vec<_> = sent_after_release
+                .iter()
+                .filter_map(|e| e["type"].as_str())
+                .collect();
+            assert_eq!(
+                after_types,
+                ["content_block_stop", "message_delta", "message_stop"]
+            );
+            assert_eq!(sent_after_release[1]["delta"]["stop_reason"], stop_reason);
+            assert_eq!(
+                sent_after_release[1]["usage"],
+                json!({"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 900})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_held_block_stops_are_never_dropped_or_reordered() {
+        let frame = |name: &str| {
+            Ok::<_, std::io::Error>(Bytes::from(format!(
+                "event: {name}\ndata: {{\"type\":\"{name}\"}}\n\n"
+            )))
+        };
+        let input = vec![
+            frame("content_block_start"),
+            frame("content_block_stop"),
+            frame("content_block_stop"),
+            Err(std::io::Error::other("reset")),
+            frame("error"),
+            frame("content_block_stop"),
+        ];
+        let output: Vec<String> = hold_block_stops_until_next_event(stream::iter(input))
+            .map(|item| match item {
+                Ok(frame) => {
+                    let text = String::from_utf8_lossy(frame.as_ref());
+                    let data = text.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+                    serde_json::from_str::<Value>(data).unwrap()["type"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                }
+                Err(error) => format!("Err({error})"),
+            })
+            .collect()
+            .await;
+        assert_eq!(
+            output,
+            [
+                "content_block_start",
+                "content_block_stop",
+                "content_block_stop",
+                "Err(reset)",
+                "error",
+                "content_block_stop",
+            ]
+        );
     }
 }

@@ -363,6 +363,13 @@ async fn handle_claude_request(
                 }
             }
         };
+        let force_response_model = super::model_mapper::force_response_model_for_request(
+            &context.app_type,
+            &context.request_model,
+        );
+        let response_result = response_result.map(|prepared| {
+            prepared.with_claude_response_model_rewrite(status, force_response_model)
+        });
 
         return ResponseHandler::finish_streaming(
             &context.state,
@@ -452,6 +459,12 @@ async fn handle_claude_request(
     } else {
         build_buffered_passthrough_response(status, &response.headers, response.body)
     };
+    let force_response_model = super::model_mapper::force_response_model_for_request(
+        &context.app_type,
+        &context.request_model,
+    );
+    let response_result = response_result
+        .map(|prepared| prepared.with_claude_response_model_rewrite(status, force_response_model));
 
     ResponseHandler::finish_buffered(
         &context.state,
@@ -474,6 +487,9 @@ where
     F: FnOnce(Value) -> Result<Value, ProxyError>,
 {
     if aggregate_codex_oauth_responses_sse {
+        if serde_json::from_slice::<Value>(&body).is_ok() {
+            return build_buffered_json_response(status, headers, body, transform);
+        }
         let body = responses_sse_to_response_value(&String::from_utf8_lossy(&body))?;
         let body = serde_json::to_vec(&body).map_err(|error| {
             ProxyError::RequestFailed(format!("serialize aggregated upstream SSE failed: {error}"))
@@ -1934,5 +1950,68 @@ data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_inc\",\"stat
             "max_output_tokens"
         );
         assert_eq!(response["output"][0]["content"][0]["text"], "partial");
+    }
+
+    #[tokio::test]
+    async fn buffered_claude_transform_accepts_mislabeled_json_with_sse_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/event-stream"),
+        );
+        let responses_json = br#"{"id":"resp-json","model":"gpt-5.4","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hi"}]}],"usage":{"input_tokens":7,"output_tokens":1}}"#;
+
+        let prepared = build_buffered_claude_transform_response(
+            reqwest::StatusCode::OK,
+            &headers,
+            Bytes::from_static(responses_json),
+            true,
+            |value| super::super::providers::transform_responses::responses_to_anthropic(value),
+        )
+        .expect("JSON body should succeed even with aggregate_codex_oauth_responses_sse");
+
+        let body_bytes = axum::body::to_bytes(prepared.response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let anthropic: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(anthropic["stop_reason"], "end_turn");
+        assert_eq!(anthropic["content"][0]["text"], "Hi");
+    }
+
+    #[test]
+    fn buffered_claude_transform_rejects_unterminated_and_failed_sse() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/event-stream"),
+        );
+
+        let err_unterminated = build_buffered_claude_transform_response(
+            reqwest::StatusCode::OK,
+            &headers,
+            Bytes::from_static(
+                b"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n\n",
+            ),
+            true,
+            Ok,
+        )
+        .err()
+        .expect("unterminated SSE should error");
+        assert!(err_unterminated
+            .to_string()
+            .contains("No response.completed or response.incomplete event"));
+
+        let err_failed = build_buffered_claude_transform_response(
+            reqwest::StatusCode::OK,
+            &headers,
+            Bytes::from_static(
+                b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"synthetic SSE failure\"}}}\n\n",
+            ),
+            true,
+            Ok,
+        )
+        .err()
+        .expect("response.failed SSE should error");
+        assert!(err_failed.to_string().contains("synthetic SSE failure"));
     }
 }

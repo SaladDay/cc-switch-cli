@@ -261,6 +261,15 @@ pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
                       LOWER(proxy_dedup.model) = LOWER({log_alias}.model)
                       OR LOWER(proxy_dedup.model) = 'unknown'
                       OR LOWER({log_alias}.model) = 'unknown'
+                      OR (
+                          {log_alias}.app_type = 'claude'
+                          AND {data_source} = 'session_log'
+                          AND proxy_dedup.request_id NOT LIKE 'session:%'
+                          AND NULLIF(TRIM(proxy_dedup.request_model), '') IS NOT NULL
+                          AND LOWER(TRIM(proxy_dedup.request_model)) <> 'unknown'
+                          AND NULLIF(TRIM({log_alias}.model), '') IS NOT NULL
+                          AND LOWER(TRIM(proxy_dedup.request_model)) = LOWER(TRIM({log_alias}.model))
+                      )
                   )
             )
         )"
@@ -331,6 +340,14 @@ pub(crate) fn has_matching_proxy_usage_log(
                   LOWER(l.model) = LOWER(?2)
                   OR LOWER(l.model) = 'unknown'
                   OR LOWER(?2) = 'unknown'
+                  OR (
+                      ?1 = 'claude'
+                      AND l.request_id NOT LIKE 'session:%'
+                      AND NULLIF(TRIM(l.request_model), '') IS NOT NULL
+                      AND LOWER(TRIM(l.request_model)) <> 'unknown'
+                      AND NULLIF(TRIM(?2), '') IS NOT NULL
+                      AND LOWER(TRIM(l.request_model)) = LOWER(TRIM(?2))
+                  )
               )
         )"
     );
@@ -2235,6 +2252,7 @@ mod tests {
                 request_id TEXT PRIMARY KEY,
                 app_type TEXT NOT NULL,
                 model TEXT NOT NULL,
+                request_model TEXT,
                 input_tokens INTEGER NOT NULL,
                 output_tokens INTEGER NOT NULL,
                 cache_read_tokens INTEGER NOT NULL,
@@ -3769,6 +3787,149 @@ mod tests {
             find_model_pricing_row(&conn, "claude-opus-4.6-thinking")?,
             opus
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_matching_proxy_log_matches_claude_request_model_after_response_rewrite(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        insert_usage_log(
+            &conn,
+            "claude-proxy-rewritten",
+            "claude",
+            "provider-cpa",
+            "grok-4.5-build-free",
+            "proxy",
+            1_000,
+            100,
+            20,
+            10,
+            5,
+            200,
+            "0.02",
+        )?;
+        conn.execute(
+            "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+            params!["claude-fable-5", "claude-proxy-rewritten"],
+        )?;
+
+        let key = DedupKey {
+            app_type: "claude",
+            model: "claude-fable-5",
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 10,
+            cache_creation_tokens: 5,
+            created_at: 1_005,
+        };
+        assert!(has_matching_proxy_usage_log(&conn, &key)?);
+        assert!(should_skip_session_insert(
+            &conn,
+            "session:msg_rewritten",
+            &key
+        )?);
+
+        for invalid_request_model in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("unknown"),
+            Some(" UNKNOWN "),
+        ] {
+            conn.execute(
+                "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+                params![invalid_request_model, "claude-proxy-rewritten"],
+            )?;
+            assert!(!has_matching_proxy_usage_log(&conn, &key)?);
+        }
+
+        conn.execute(
+            "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+            params!["claude-fable-5", "claude-proxy-rewritten"],
+        )?;
+        insert_usage_log(
+            &conn,
+            "session:msg_rewritten",
+            "claude",
+            "session_log",
+            "claude-fable-5",
+            "session_log",
+            1_005,
+            100,
+            20,
+            10,
+            5,
+            200,
+            "0.05",
+        )?;
+        let filter = effective_usage_log_filter("l");
+        let visible_count: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM proxy_request_logs l WHERE {filter}"),
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(visible_count, 1);
+
+        conn.execute("DELETE FROM proxy_request_logs", [])?;
+        insert_usage_log(
+            &conn,
+            "session:msg_proxied",
+            "claude",
+            "provider-cpa",
+            "grok-4.5-build-free",
+            "proxy",
+            2_000,
+            100,
+            20,
+            10,
+            5,
+            200,
+            "0.02",
+        )?;
+        conn.execute(
+            "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+            params!["claude-fable-5", "session:msg_proxied"],
+        )?;
+        let distinct_native = DedupKey {
+            created_at: 2_005,
+            ..key
+        };
+        assert!(!has_matching_proxy_usage_log(&conn, &distinct_native)?);
+        assert!(should_skip_session_insert(
+            &conn,
+            "session:msg_proxied",
+            &distinct_native
+        )?);
+        assert!(!should_skip_session_insert(
+            &conn,
+            "session:msg_native",
+            &distinct_native
+        )?);
+
+        insert_usage_log(
+            &conn,
+            "session:msg_native",
+            "claude",
+            "session_log",
+            "claude-fable-5",
+            "session_log",
+            2_005,
+            100,
+            20,
+            10,
+            5,
+            200,
+            "0.05",
+        )?;
+        let distinct_visible: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM proxy_request_logs l WHERE {filter}"),
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(distinct_visible, 2);
 
         Ok(())
     }

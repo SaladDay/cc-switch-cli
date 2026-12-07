@@ -190,10 +190,11 @@ impl RequestForwarder {
                 classification.is_subagent
             );
 
-            mapped_body = copilot_optimizer::sanitize_orphan_tool_results(mapped_body);
+            (mapped_body, _) =
+                copilot_optimizer::sanitize_orphan_tool_results_with_changes(mapped_body);
 
             if self.copilot_optimizer_config.tool_result_merging {
-                mapped_body = copilot_optimizer::merge_tool_results(mapped_body);
+                (mapped_body, _) = copilot_optimizer::merge_tool_results_with_changes(mapped_body);
             }
 
             if self.copilot_optimizer_config.strip_thinking {
@@ -474,6 +475,19 @@ impl RequestForwarder {
         app_type: &AppType,
         provider: &Provider,
     ) -> reqwest::Client {
+        let provider_uses_custom_proxy = !http_client::is_proxy_enabled()
+            && provider
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.proxy_config.as_ref())
+                .is_some_and(|config| config.enabled);
+        if !provider_uses_custom_proxy
+            && get_adapter(app_type)
+                .and_then(|adapter| adapter.extract_base_url(provider).ok())
+                .is_some_and(|url| http_client::is_loopback_url(&url))
+        {
+            return http_client::direct_client();
+        }
         http_client::get_for_provider(
             app_type.as_str(),
             &provider.id,
