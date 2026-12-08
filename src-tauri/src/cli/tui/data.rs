@@ -3957,6 +3957,11 @@ mod tests {
 
         let yesterday = today.checked_sub_days(Days::new(1)).expect("yesterday");
         let archived_day = today.checked_sub_days(Days::new(10)).expect("archived day");
+        // Anchor these rows to local day boundaries. Offsets from `now` fall on
+        // the previous day when the suite runs just after midnight, which made
+        // this test fail between 00:00 and 02:00 local time.
+        let today_start = local_midnight_timestamp(today);
+        let yesterday_start = local_midnight_timestamp(yesterday);
 
         // Detail rows for the retained days.
         insert_usage_log_with_source(
@@ -3964,7 +3969,7 @@ mod tests {
             "log-today-a",
             "claude",
             "claude-opus",
-            now - 60,
+            today_start,
             100,
             50,
             "0.10",
@@ -3975,7 +3980,7 @@ mod tests {
             "log-today-b",
             "claude",
             "claude-haiku",
-            now - 120,
+            today_start,
             10,
             5,
             "0.01",
@@ -3986,7 +3991,7 @@ mod tests {
             "log-yesterday",
             "claude",
             "claude-opus",
-            now - 26 * 60 * 60,
+            yesterday_start,
             7,
             3,
             "0.02",
