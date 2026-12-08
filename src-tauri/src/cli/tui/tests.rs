@@ -396,6 +396,23 @@ fn dirty_frame_deadline_shortens_tick_wait_for_single_input() {
 }
 
 #[test]
+fn poll_timeout_caps_wait_only_when_workers_are_active() {
+    assert_eq!(
+        poll_timeout_with_active_workers(TUI_TICK_RATE, None, true),
+        TUI_ACTIVE_WORKER_POLL_INTERVAL
+    );
+    assert_eq!(
+        poll_timeout_with_active_workers(TUI_TICK_RATE, None, false),
+        TUI_TICK_RATE
+    );
+    let shorter_frame = Duration::from_millis(2);
+    assert_eq!(
+        poll_timeout_with_active_workers(TUI_TICK_RATE, Some(shorter_frame), true),
+        shorter_frame
+    );
+}
+
+#[test]
 fn frame_scheduler_stays_clean_until_an_update_and_respects_cap() {
     let started = Instant::now();
     let mut scheduler = FrameScheduler::new();

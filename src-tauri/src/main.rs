@@ -45,18 +45,21 @@ fn run(cli: Cli) -> Result<(), AppError> {
         // Reject dangerous config roots before any command can initialize state.
         cc_switch_lib::validate_config_dir()?;
     }
-    initialize_startup_state_if_needed(&cli.command)?;
+    let startup_state = init_startup_state(&cli.command)?;
 
     match cli.command {
         // Default to interactive mode if no command is provided
-        None | Some(Commands::Interactive) => cc_switch_lib::cli::interactive::run(cli.app),
+        None | Some(Commands::Interactive) => {
+            cc_switch_lib::cli::interactive::run_with_state(cli.app, startup_state)
+        }
         Some(Commands::Auth(cmd)) => cc_switch_lib::cli::commands::auth::execute(cmd),
         Some(Commands::Provider(cmd)) => {
-            cc_switch_lib::cli::commands::provider::execute(cmd, cli.app)
+            cc_switch_lib::cli::commands::provider::execute_with_state(cmd, cli.app, startup_state)
         }
-        Some(Commands::Use { id }) => cc_switch_lib::cli::commands::provider::execute(
+        Some(Commands::Use { id }) => cc_switch_lib::cli::commands::provider::execute_with_state(
             cc_switch_lib::cli::commands::provider::ProviderCommand::Switch { id },
             cli.app,
+            startup_state,
         ),
         Some(Commands::Mcp(cmd)) => cc_switch_lib::cli::commands::mcp::execute(cmd, cli.app),
         Some(Commands::Prompts(cmd)) => {
@@ -107,18 +110,27 @@ fn command_requires_startup_state(command: &Option<Commands>) -> bool {
     }
 }
 
-fn initialize_startup_state_if_needed(command: &Option<Commands>) -> Result<(), AppError> {
-    if command_requires_startup_state(command) {
-        let _state = if command_uses_deferred_codex_migration(command) {
-            // Mirrors upstream's non-blocking GUI startup for the long-lived TUI.
-            cc_switch_lib::AppState::try_new_with_startup_recovery_deferred()?
-        } else {
-            // A one-shot CLI process may exit before a detached migration thread
-            // completes, so finish the same upstream migration sequence inline.
-            cc_switch_lib::AppState::try_new_with_startup_recovery()?
-        };
+fn init_startup_state(
+    command: &Option<Commands>,
+) -> Result<Option<cc_switch_lib::AppState>, AppError> {
+    if !command_requires_startup_state(command) {
+        return Ok(None);
     }
-    Ok(())
+
+    let state = if command_uses_deferred_codex_migration(command) {
+        // Mirrors upstream's non-blocking GUI startup for the long-lived TUI.
+        cc_switch_lib::AppState::try_new_with_startup_recovery_deferred()?
+    } else {
+        // A one-shot CLI process may exit before a detached migration thread
+        // completes, so finish the same upstream migration sequence inline.
+        cc_switch_lib::AppState::try_new_with_startup_recovery()?
+    };
+    Ok(Some(state))
+}
+
+#[cfg(test)]
+fn initialize_startup_state_if_needed(command: &Option<Commands>) -> Result<(), AppError> {
+    init_startup_state(command).map(|_| ())
 }
 
 fn command_uses_deferred_codex_migration(command: &Option<Commands>) -> bool {

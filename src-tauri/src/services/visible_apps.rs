@@ -58,6 +58,8 @@ pub fn apply_startup_policy(
     detection: &VisibleAppsDetection,
 ) -> Result<VisibleAppsStartupOutcome, AppError> {
     let mut app_settings = settings::get_settings();
+    let original_visible_apps = app_settings.visible_apps.clone();
+    let original_visible_settings = app_settings.visible_apps_settings.clone();
     let mut visible_apps = app_settings.visible_apps.clone();
     let mut visible_settings = app_settings.visible_apps_settings.clone();
     let mut notices = Vec::new();
@@ -70,8 +72,10 @@ pub fn apply_startup_policy(
 
     if should_prompt {
         visible_settings.last_detected_installed = detection_string_map(detection);
-        app_settings.visible_apps_settings = visible_settings;
-        settings::update_settings(app_settings)?;
+        if visible_settings != original_visible_settings {
+            app_settings.visible_apps_settings = visible_settings;
+            settings::update_settings(app_settings)?;
+        }
         return Ok(VisibleAppsStartupOutcome {
             visible_apps,
             notices,
@@ -129,9 +133,11 @@ pub fn apply_startup_policy(
 
     visible_apps.normalize();
     visible_settings.last_detected_installed = detection_string_map(detection);
-    app_settings.visible_apps = visible_apps.clone();
-    app_settings.visible_apps_settings = visible_settings;
-    settings::update_settings(app_settings)?;
+    if visible_apps != original_visible_apps || visible_settings != original_visible_settings {
+        app_settings.visible_apps = visible_apps.clone();
+        app_settings.visible_apps_settings = visible_settings;
+        settings::update_settings(app_settings)?;
+    }
 
     Ok(VisibleAppsStartupOutcome {
         visible_apps,

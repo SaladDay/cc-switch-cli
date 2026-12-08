@@ -1254,7 +1254,14 @@ impl UiData {
     /// in lazily by the usage-pricing worker).
     pub fn load_without_usage_pricing(app_type: &AppType) -> Result<Self, AppError> {
         let state = load_state()?;
-        Self::load_base_from_state(&state, app_type)
+        Self::load_without_usage_pricing_from_state(&state, app_type)
+    }
+
+    pub(crate) fn load_without_usage_pricing_from_state(
+        state: &AppState,
+        app_type: &AppType,
+    ) -> Result<Self, AppError> {
+        Self::load_base_from_state(state, app_type)
     }
 
     pub(crate) fn load_fast_snapshot_from_state(

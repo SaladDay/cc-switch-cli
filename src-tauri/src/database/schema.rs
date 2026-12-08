@@ -2333,11 +2333,30 @@ impl Database {
 
     fn ensure_model_pricing_seeded_on_conn(conn: &Connection) -> Result<(), AppError> {
         // 每次启动都执行 INSERT OR IGNORE，增量追加新模型；仅修复仍等于旧内置值的定价。
-        Self::seed_model_pricing(conn)?;
-        Self::repair_current_model_pricing(conn)?;
-        Self::prune_deleted_model_pricing_on_conn(conn)?;
-        crate::services::usage_stats::invalidate_model_pricing_cache();
-        Ok(())
+        // 统一包在 SAVEPOINT 中，冷库首次播种 245+ 行时只触发一次事务提交。
+        conn.execute("SAVEPOINT model_pricing_seed;", [])
+            .map_err(|e| AppError::Database(format!("开启模型定价 savepoint 失败: {e}")))?;
+
+        let result = (|| {
+            Self::seed_model_pricing(conn)?;
+            Self::repair_current_model_pricing(conn)?;
+            Self::prune_deleted_model_pricing_on_conn(conn)?;
+            Ok(())
+        })();
+
+        match result {
+            Ok(()) => {
+                conn.execute("RELEASE model_pricing_seed;", [])
+                    .map_err(|e| AppError::Database(format!("提交模型定价 savepoint 失败: {e}")))?;
+                crate::services::usage_stats::invalidate_model_pricing_cache();
+                Ok(())
+            }
+            Err(e) => {
+                conn.execute("ROLLBACK TO model_pricing_seed;", []).ok();
+                conn.execute("RELEASE model_pricing_seed;", []).ok();
+                Err(e)
+            }
+        }
     }
 
     // --- 辅助方法 ---

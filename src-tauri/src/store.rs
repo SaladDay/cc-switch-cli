@@ -119,20 +119,14 @@ impl AppState {
             .proxy_service
             .should_skip_startup_recovery_for_active_managed_session_blocking()
             .map_err(AppError::Message)?;
-        let mut live_config_is_safe_to_repair = false;
-        if !owned_managed_session_active {
-            let proxy_running = state
+        let live_config_is_safe_to_repair = if !owned_managed_session_active {
+            state
                 .proxy_service
-                .is_running_blocking()
-                .map_err(AppError::Message)?;
-            if !proxy_running {
-                state
-                    .proxy_service
-                    .recover_takeovers_on_startup_blocking()
-                    .map_err(AppError::Config)?;
-                live_config_is_safe_to_repair = true;
-            }
-        }
+                .recover_takeovers_on_startup_if_not_running_blocking()
+                .map_err(AppError::Config)?
+        } else {
+            false
+        };
 
         state.import_live_current_provider_configs_on_startup()?;
         if live_config_is_safe_to_repair {
@@ -230,8 +224,13 @@ impl AppState {
     }
 
     fn import_live_provider_configs_on_startup(&self) -> Result<(), AppError> {
+        let mut changed = false;
+
         match self.db.init_default_official_providers() {
-            Ok(count) if count > 0 => log::info!("✓ Seeded {count} official provider(s)"),
+            Ok(count) if count > 0 => {
+                changed = true;
+                log::info!("✓ Seeded {count} official provider(s)");
+            }
             Ok(_) => {}
             Err(error) => log::warn!("✗ Failed to seed official providers: {error}"),
         }
@@ -239,6 +238,7 @@ impl AppState {
         match crate::services::provider::ProviderService::import_opencode_providers_from_live(self)
         {
             Ok(count) if count > 0 => {
+                changed = true;
                 log::info!("✓ Imported {count} OpenCode provider(s) from live config");
             }
             Ok(_) => log::debug!("○ No new OpenCode providers to import"),
@@ -247,6 +247,7 @@ impl AppState {
 
         match crate::services::provider::ProviderService::import_hermes_providers_from_live(self) {
             Ok(count) if count > 0 => {
+                changed = true;
                 log::info!("✓ Imported {count} Hermes provider(s) from live config");
             }
             Ok(_) => log::debug!("○ No new Hermes providers to import"),
@@ -256,6 +257,7 @@ impl AppState {
         match crate::services::provider::ProviderService::import_openclaw_providers_from_live(self)
         {
             Ok(count) if count > 0 => {
+                changed = true;
                 log::info!("✓ Imported {count} OpenClaw provider(s) from live config");
             }
             Ok(_) => log::debug!("○ No new OpenClaw providers to import"),
@@ -264,13 +266,17 @@ impl AppState {
 
         match crate::services::provider::ProviderService::import_pi_providers_from_live(self) {
             Ok(count) if count > 0 => {
+                changed = true;
                 log::info!("✓ Synchronized {count} Pi provider(s) from models.json");
             }
             Ok(_) => log::debug!("○ No Pi providers to synchronize"),
             Err(error) => log::warn!("✗ Failed to synchronize Pi providers: {error}"),
         }
 
-        self.refresh_config_from_db()
+        if changed {
+            self.refresh_config_from_db()?;
+        }
+        Ok(())
     }
 
     /// 首次配置时从干净的 live 文件自动播种通用配置片段（Claude + Codex + Gemini）。
@@ -357,6 +363,8 @@ impl AppState {
     }
 
     fn import_live_current_provider_configs_on_startup(&self) -> Result<(), AppError> {
+        let mut changed = false;
+
         for app_type in crate::app_config::AppType::all().filter(|app| !app.is_additive_mode()) {
             if self
                 .proxy_service
@@ -373,10 +381,13 @@ impl AppState {
                 self,
                 app_type.clone(),
             ) {
-                Ok(true) => log::info!(
-                    "✓ Imported live config for {} as default provider",
-                    app_type.as_str()
-                ),
+                Ok(true) => {
+                    changed = true;
+                    log::info!(
+                        "✓ Imported live config for {} as default provider",
+                        app_type.as_str()
+                    );
+                }
                 Ok(false) => log::debug!(
                     "○ {} already has providers; live import skipped",
                     app_type.as_str()
@@ -388,7 +399,10 @@ impl AppState {
             }
         }
 
-        self.refresh_config_from_db()
+        if changed {
+            self.refresh_config_from_db()?;
+        }
+        Ok(())
     }
 
     /// 将内存中的 config 快照持久化到 SQLite（SSOT）。

@@ -844,12 +844,20 @@ pub enum ProviderCommand {
 }
 
 pub fn execute(cmd: ProviderCommand, app: Option<AppType>) -> Result<(), AppError> {
+    execute_with_state(cmd, app, None)
+}
+
+pub fn execute_with_state(
+    cmd: ProviderCommand,
+    app: Option<AppType>,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     let app_type = app.unwrap_or(AppType::Claude);
 
     match cmd {
-        ProviderCommand::List => provider_inspect::list_providers(app_type),
-        ProviderCommand::Current => provider_inspect::show_current(app_type),
-        ProviderCommand::Switch { id } => switch_provider(app_type, &id),
+        ProviderCommand::List => provider_inspect::list_providers(app_type, initial_state),
+        ProviderCommand::Current => provider_inspect::show_current(app_type, initial_state),
+        ProviderCommand::Switch { id } => switch_provider(app_type, &id, initial_state),
         ProviderCommand::Add {
             template,
             name,
@@ -901,18 +909,25 @@ pub fn execute(cmd: ProviderCommand, app: Option<AppType>) -> Result<(), AppErro
                 account_id,
                 fast_mode,
             },
+            initial_state,
         ),
-        ProviderCommand::Edit { id } => edit_provider(app_type, &id),
-        ProviderCommand::Delete { id } => delete_provider(app_type, &id),
-        ProviderCommand::Duplicate { id, edit } => duplicate_provider(app_type, &id, edit),
-        ProviderCommand::ImportLive => import_live_config(app_type),
-        ProviderCommand::RemoveFromConfig { id } => remove_from_config(app_type, &id),
-        ProviderCommand::SetDefault { id, model } => {
-            set_default_provider(app_type, &id, model.as_deref())
+        ProviderCommand::Edit { id } => edit_provider(app_type, &id, initial_state),
+        ProviderCommand::Delete { id } => delete_provider(app_type, &id, initial_state),
+        ProviderCommand::Duplicate { id, edit } => {
+            duplicate_provider(app_type, &id, edit, initial_state)
         }
-        ProviderCommand::Speedtest { id } => provider_inspect::speedtest_provider(app_type, &id),
+        ProviderCommand::ImportLive => import_live_config(app_type, initial_state),
+        ProviderCommand::RemoveFromConfig { id } => {
+            remove_from_config(app_type, &id, initial_state)
+        }
+        ProviderCommand::SetDefault { id, model } => {
+            set_default_provider(app_type, &id, model.as_deref(), initial_state)
+        }
+        ProviderCommand::Speedtest { id } => {
+            provider_inspect::speedtest_provider(app_type, &id, initial_state)
+        }
         ProviderCommand::StreamCheck { id } => {
-            provider_inspect::stream_check_provider(app_type, &id)
+            provider_inspect::stream_check_provider(app_type, &id, initial_state)
         }
         ProviderCommand::FetchModels {
             id,
@@ -921,7 +936,7 @@ pub fn execute(cmd: ProviderCommand, app: Option<AppType>) -> Result<(), AppErro
             auth,
         } => {
             if let Some(id) = id {
-                provider_inspect::fetch_models_provider(app_type, &id)
+                provider_inspect::fetch_models_provider(app_type, &id, initial_state)
             } else {
                 provider_inspect::fetch_models_once(
                     app_type,
@@ -937,9 +952,21 @@ pub fn execute(cmd: ProviderCommand, app: Option<AppType>) -> Result<(), AppErro
             reset,
             credit_id,
             confirm,
-        } => provider_inspect::quota_provider(app_type, &id, json, reset, credit_id, confirm),
-        ProviderCommand::UsageQuery(cmd) => provider_usage_query::execute(cmd, app_type),
-        ProviderCommand::Export { id, output } => export_provider(app_type, &id, output),
+        } => provider_inspect::quota_provider(
+            app_type,
+            &id,
+            json,
+            reset,
+            credit_id,
+            confirm,
+            initial_state,
+        ),
+        ProviderCommand::UsageQuery(cmd) => {
+            provider_usage_query::execute_with_state(cmd, app_type, initial_state)
+        }
+        ProviderCommand::Export { id, output } => {
+            export_provider(app_type, &id, output, initial_state)
+        }
     }
 }
 
@@ -960,8 +987,11 @@ impl From<ModelFetchAuthArg> for provider_inspect::ProviderModelFetchStrategy {
     }
 }
 
-fn get_state() -> Result<AppState, AppError> {
-    AppState::try_new()
+fn resolve_state(initial_state: Option<AppState>) -> Result<AppState, AppError> {
+    match initial_state {
+        Some(state) => Ok(state),
+        None => AppState::try_new(),
+    }
 }
 
 /// Resolve a switch argument to a real provider id and its provider record.
@@ -1002,8 +1032,12 @@ fn resolve_provider_for_switch(
     }
 }
 
-fn switch_provider(app_type: AppType, id: &str) -> Result<(), AppError> {
-    let state = get_state()?;
+fn switch_provider(
+    app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let app_str = app_type.as_str().to_string();
     let skip_live_sync =
         !matches!(app_type, AppType::Pi) && !crate::sync_policy::should_sync_live(&app_type);
@@ -1044,8 +1078,12 @@ fn switch_provider(app_type: AppType, id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn delete_provider(app_type: AppType, id: &str) -> Result<(), AppError> {
-    let state = get_state()?;
+fn delete_provider(
+    app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
 
     // 检查是否是当前 provider
     let current_id = ProviderService::current(&state, app_type.clone())?;
@@ -1571,11 +1609,15 @@ fn apply_add_codex_oauth_options(
     Ok(())
 }
 
-fn add_provider(app_type: AppType, args: AddProviderArgs) -> Result<(), AppError> {
+fn add_provider(
+    app_type: AppType,
+    args: AddProviderArgs,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     let name = non_empty(args.name.clone()).ok_or_else(add_requires_name_error)?;
 
     // 1. 加载配置和状态
-    let state = AppState::try_new()?;
+    let state = resolve_state(initial_state)?;
     let config = state.config.read().unwrap();
     let manager = config
         .get_manager(&app_type)
@@ -1703,7 +1745,11 @@ fn add_provider(app_type: AppType, args: AddProviderArgs) -> Result<(), AppError
     Ok(())
 }
 
-fn edit_provider(app_type: AppType, id: &str) -> Result<(), AppError> {
+fn edit_provider(
+    app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     // Disable bracketed paste mode to work around inquire dropping paste events
     crate::cli::terminal::disable_bracketed_paste_mode_best_effort();
 
@@ -1711,7 +1757,7 @@ fn edit_provider(app_type: AppType, id: &str) -> Result<(), AppError> {
     println!("{}", "=".repeat(50));
 
     // 1. 加载并验证供应商存在
-    let state = AppState::try_new()?;
+    let state = resolve_state(initial_state)?;
     let config = state.config.read().unwrap();
     let manager = config
         .get_manager(&app_type)
@@ -1968,12 +2014,17 @@ fn provider_duplicate_draft(source: &Provider, existing_ids: &[String]) -> Provi
     draft
 }
 
-fn duplicate_provider(app_type: AppType, id: &str, edit: bool) -> Result<(), AppError> {
+fn duplicate_provider(
+    app_type: AppType,
+    id: &str,
+    edit: bool,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     if edit {
-        return duplicate_provider_interactive(app_type, id);
+        return duplicate_provider_interactive(app_type, id, initial_state);
     }
 
-    let state = AppState::try_new()?;
+    let state = resolve_state(initial_state)?;
     let duplicate = ProviderService::duplicate(&state, app_type, id, None)?;
 
     println!(
@@ -1983,13 +2034,17 @@ fn duplicate_provider(app_type: AppType, id: &str, edit: bool) -> Result<(), App
     Ok(())
 }
 
-fn duplicate_provider_interactive(app_type: AppType, id: &str) -> Result<(), AppError> {
+fn duplicate_provider_interactive(
+    app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     crate::cli::terminal::disable_bracketed_paste_mode_best_effort();
 
     println!("{}", highlight(&format!("Duplicate Provider: {}", id)));
     println!("{}", "=".repeat(50));
 
-    let state = AppState::try_new()?;
+    let state = resolve_state(initial_state)?;
     let config = state.config.read().unwrap();
     let manager = config
         .get_manager(&app_type)
@@ -2105,8 +2160,8 @@ fn duplicate_provider_interactive(app_type: AppType, id: &str) -> Result<(), App
     Ok(())
 }
 
-fn import_live_config(app_type: AppType) -> Result<(), AppError> {
-    let state = get_state()?;
+fn import_live_config(app_type: AppType, initial_state: Option<AppState>) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let imported = ProviderService::import_live_config(&state, app_type.clone())?;
     if imported > 0 {
         println!(
@@ -2128,8 +2183,12 @@ fn import_live_config(app_type: AppType) -> Result<(), AppError> {
     Ok(())
 }
 
-fn remove_from_config(app_type: AppType, id: &str) -> Result<(), AppError> {
-    let state = get_state()?;
+fn remove_from_config(
+    app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     if matches!(app_type, AppType::Pi)
         && crate::services::pi_state::PiStateService::current(&state)
             .ok()
@@ -2156,8 +2215,13 @@ fn remove_from_config(app_type: AppType, id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn set_default_provider(app_type: AppType, id: &str, model: Option<&str>) -> Result<(), AppError> {
-    let state = get_state()?;
+fn set_default_provider(
+    app_type: AppType,
+    id: &str,
+    model: Option<&str>,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let default = ProviderService::set_default_model(&state, app_type.clone(), id, model)?;
     println!(
         "{}",
@@ -2170,7 +2234,12 @@ fn set_default_provider(app_type: AppType, id: &str, model: Option<&str>) -> Res
     Ok(())
 }
 
-fn export_provider(app_type: AppType, id: &str, output: Option<PathBuf>) -> Result<(), AppError> {
+fn export_provider(
+    app_type: AppType,
+    id: &str,
+    output: Option<PathBuf>,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     if !matches!(app_type, AppType::Claude) {
         return Err(AppError::Message(format!(
             "Provider export currently supports only Claude standalone settings files. Use --app claude (current app: {}).",
@@ -2178,7 +2247,7 @@ fn export_provider(app_type: AppType, id: &str, output: Option<PathBuf>) -> Resu
         )));
     }
 
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
 
     // Single lock scope: get provider AND common_config_snippet together
     let (provider, common_config_snippet) = {
