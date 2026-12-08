@@ -1107,6 +1107,7 @@ fn sync_single_file(
 /// 获取 session_log_sync 表中某条目的同步进度。
 ///
 /// Shared by all session_usage_* parsers.
+#[cfg(test)]
 pub(crate) fn get_sync_state(db: &Database, file_path: &str) -> Result<(i64, i64), AppError> {
     let conn = lock_conn!(db.conn);
     let result = conn.query_row(

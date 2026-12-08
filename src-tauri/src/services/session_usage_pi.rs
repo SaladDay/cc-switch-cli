@@ -8,14 +8,15 @@ use crate::error::AppError;
 use crate::proxy::usage::calculator::CostCalculator;
 use crate::proxy::usage::parser::TokenUsage;
 use crate::services::session_usage::{
-    metadata_modified_nanos, update_sync_state_conn, SessionSyncResult,
+    cached_model_pricing, metadata_modified_nanos, PricingCache, SessionSyncResult,
 };
 use crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_FRESH;
-use crate::services::usage_stats::find_model_pricing;
+#[cfg(test)]
 use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -144,8 +145,18 @@ fn sync_pi_files(db: &Database, files: &[PathBuf]) -> SessionSyncResult {
         ..Default::default()
     };
 
+    if files.is_empty() {
+        return result;
+    }
+
+    let sync_states = load_all_pi_sync_states(db).unwrap_or_else(|error| {
+        log::warn!("[PI-SYNC] 预加载同步状态失败，回退逐文件重扫: {error}");
+        HashMap::new()
+    });
+    let mut pricing_cache = PricingCache::new();
+
     for file_path in files {
-        match sync_single_pi_file(db, file_path) {
+        match sync_single_pi_file(db, file_path, &sync_states, &mut pricing_cache) {
             Ok(file_result) => result.merge(file_result),
             Err(error) => {
                 let message = format!("{}: {error}", file_path.display());
@@ -166,7 +177,12 @@ fn sync_pi_files(db: &Database, files: &[PathBuf]) -> SessionSyncResult {
     result
 }
 
-fn sync_single_pi_file(db: &Database, file_path: &Path) -> Result<SessionSyncResult, AppError> {
+fn sync_single_pi_file(
+    db: &Database,
+    file_path: &Path,
+    sync_states: &HashMap<String, PiSyncState>,
+    pricing_cache: &mut PricingCache,
+) -> Result<SessionSyncResult, AppError> {
     let metadata = fs::symlink_metadata(file_path)
         .map_err(|error| AppError::Config(format!("无法读取 Pi 会话文件元数据: {error}")))?;
     if !metadata.file_type().is_file()
@@ -185,8 +201,10 @@ fn sync_single_pi_file(db: &Database, file_path: &Path) -> Result<SessionSyncRes
 
     let file_path_string = file_path.to_string_lossy().to_string();
     let modified = metadata_modified_nanos(&metadata);
-    let revision = pi_file_revision(file_path, &metadata, modified)?;
-    let previous = get_pi_sync_state(db, &file_path_string)?;
+    let mut file = File::open(file_path)
+        .map_err(|error| AppError::Config(format!("无法打开 Pi 会话文件: {error}")))?;
+    let revision = pi_file_revision_on_file(&mut file, &metadata, modified)?;
+    let previous = sync_states.get(&file_path_string).copied();
     if previous.is_some_and(|state| state.revision == revision) {
         return Ok(SessionSyncResult::default());
     }
@@ -199,14 +217,16 @@ fn sync_single_pi_file(db: &Database, file_path: &Path) -> Result<SessionSyncRes
         Some(state)
             if state.revision.complete
                 && revision.file_size > state.revision.file_size
-                && pi_prefix_tail_matches(file_path, state.revision)? =>
+                && pi_prefix_tail_matches_on_file(&mut file, state.revision)? =>
         {
             (state.last_line_offset, Some(state.revision.file_size))
         }
         Some(_) | None => (0, None),
     };
-    let parsed = parse_pi_file(
-        file_path,
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| AppError::Config(format!("无法重置 Pi 会话文件游标: {error}")))?;
+    let parsed = parse_pi_file_from_file(
+        file,
         start_after_line,
         start_at_byte,
         revision.file_size,
@@ -218,7 +238,7 @@ fn sync_single_pi_file(db: &Database, file_path: &Path) -> Result<SessionSyncRes
         .map_err(|error| AppError::Database(format!("启动 Pi 用量导入事务失败: {error}")))?;
     let mut result = SessionSyncResult::default();
     for record in &parsed.records {
-        if insert_pi_record(&tx, record)? {
+        if insert_pi_record(&tx, pricing_cache, record)? {
             result.imported = result.imported.saturating_add(1);
         } else {
             result.skipped = result.skipped.saturating_add(1);
@@ -234,6 +254,65 @@ fn sync_single_pi_file(db: &Database, file_path: &Path) -> Result<SessionSyncRes
     Ok(result)
 }
 
+fn decode_pi_sync_state(
+    modified_nanos: i64,
+    last_line_offset: i64,
+    encoded_revision: i64,
+) -> Option<PiSyncState> {
+    let encoded_revision = encoded_revision as u64;
+    if encoded_revision >> REVISION_MARKER_SHIFT != REVISION_MARKER {
+        return None;
+    }
+    let file_size = (encoded_revision >> REVISION_SIZE_SHIFT) & REVISION_SIZE_MASK;
+    if file_size > crate::session_manager::providers::pi::MAX_SESSION_BYTES
+        || last_line_offset < 0
+        || last_line_offset > crate::session_manager::providers::pi::MAX_TREE_ENTRIES as i64 + 1
+    {
+        return None;
+    }
+    Some(PiSyncState {
+        revision: PiFileRevision {
+            modified_nanos,
+            file_size,
+            tail_fingerprint: encoded_revision as u32,
+            complete: ((encoded_revision >> REVISION_COMPLETE_SHIFT) & 1) == 1,
+        },
+        last_line_offset,
+    })
+}
+
+fn load_all_pi_sync_states(db: &Database) -> Result<HashMap<String, PiSyncState>, AppError> {
+    let conn = lock_conn!(db.conn);
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT file_path, last_modified, last_line_offset, last_synced_at
+             FROM session_log_sync",
+        )
+        .map_err(|error| AppError::Database(format!("预加载 Pi 会话同步状态失败: {error}")))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|error| AppError::Database(format!("预加载 Pi 会话同步状态失败: {error}")))?;
+    let mut states = HashMap::new();
+    for row in rows {
+        let (path, modified_nanos, last_line_offset, encoded_revision) = row
+            .map_err(|error| AppError::Database(format!("预加载 Pi 会话同步状态失败: {error}")))?;
+        if let Some(state) =
+            decode_pi_sync_state(modified_nanos, last_line_offset, encoded_revision)
+        {
+            states.insert(path, state);
+        }
+    }
+    Ok(states)
+}
+
+#[cfg(test)]
 fn get_pi_sync_state(db: &Database, file_path: &str) -> Result<Option<PiSyncState>, AppError> {
     let conn = lock_conn!(db.conn);
     let row = conn
@@ -254,26 +333,11 @@ fn get_pi_sync_state(db: &Database, file_path: &str) -> Result<Option<PiSyncStat
     let Some((modified_nanos, last_line_offset, encoded_revision)) = row else {
         return Ok(None);
     };
-    let encoded_revision = encoded_revision as u64;
-    if encoded_revision >> REVISION_MARKER_SHIFT != REVISION_MARKER {
-        return Ok(None);
-    }
-    let file_size = (encoded_revision >> REVISION_SIZE_SHIFT) & REVISION_SIZE_MASK;
-    if file_size > crate::session_manager::providers::pi::MAX_SESSION_BYTES
-        || last_line_offset < 0
-        || last_line_offset > crate::session_manager::providers::pi::MAX_TREE_ENTRIES as i64 + 1
-    {
-        return Ok(None);
-    }
-    Ok(Some(PiSyncState {
-        revision: PiFileRevision {
-            modified_nanos,
-            file_size,
-            tail_fingerprint: encoded_revision as u32,
-            complete: ((encoded_revision >> REVISION_COMPLETE_SHIFT) & 1) == 1,
-        },
+    Ok(decode_pi_sync_state(
+        modified_nanos,
         last_line_offset,
-    }))
+        encoded_revision,
+    ))
 }
 
 fn update_pi_sync_state_on_conn(
@@ -282,27 +346,36 @@ fn update_pi_sync_state_on_conn(
     revision: PiFileRevision,
     last_line_offset: i64,
 ) -> Result<(), AppError> {
-    update_sync_state_conn(conn, file_path, revision.modified_nanos, last_line_offset)?;
-    // Match upstream: Pi privately tags this field with the append-proof
+    // Match upstream: Pi privately tags last_synced_at with the append-proof
     // revision; no production consumer interprets it as a wall-clock value.
-    conn.execute(
-        "UPDATE session_log_sync SET last_synced_at = ?2 WHERE file_path = ?1",
-        rusqlite::params![file_path, revision.encoded()],
-    )
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO session_log_sync (file_path, last_modified, last_line_offset, last_synced_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(file_path) DO UPDATE SET
+                 last_modified = excluded.last_modified,
+                 last_line_offset = excluded.last_line_offset,
+                 last_synced_at = excluded.last_synced_at",
+        )
+        .map_err(|error| AppError::Database(format!("更新 Pi 会话同步状态失败: {error}")))?;
+    stmt.execute(rusqlite::params![
+        file_path,
+        revision.modified_nanos,
+        last_line_offset,
+        revision.encoded(),
+    ])
     .map_err(|error| AppError::Database(format!("更新 Pi 会话同步状态失败: {error}")))?;
     Ok(())
 }
 
-fn pi_file_revision(
-    file_path: &Path,
+fn pi_file_revision_on_file(
+    file: &mut File,
     metadata: &fs::Metadata,
     modified_nanos: i64,
 ) -> Result<PiFileRevision, AppError> {
     let tail_len = metadata.len().min(REVISION_TAIL_BYTES);
     let mut tail = vec![0; tail_len as usize];
     if tail_len > 0 {
-        let mut file = File::open(file_path)
-            .map_err(|error| AppError::Config(format!("无法打开 Pi 会话文件: {error}")))?;
         file.seek(SeekFrom::Start(metadata.len() - tail_len))
             .and_then(|_| file.read_exact(&mut tail))
             .map_err(|error| AppError::Config(format!("无法读取 Pi 会话文件尾部: {error}")))?;
@@ -318,12 +391,13 @@ fn pi_file_revision(
     })
 }
 
-fn pi_prefix_tail_matches(file_path: &Path, previous: PiFileRevision) -> Result<bool, AppError> {
+fn pi_prefix_tail_matches_on_file(
+    file: &mut File,
+    previous: PiFileRevision,
+) -> Result<bool, AppError> {
     let tail_len = previous.file_size.min(REVISION_TAIL_BYTES);
     let mut tail = vec![0; tail_len as usize];
     if tail_len > 0 {
-        let mut file = File::open(file_path)
-            .map_err(|error| AppError::Config(format!("无法打开 Pi 会话文件: {error}")))?;
         file.seek(SeekFrom::Start(previous.file_size - tail_len))
             .and_then(|_| file.read_exact(&mut tail))
             .map_err(|error| AppError::Config(format!("无法校验 Pi 会话追加边界: {error}")))?;
@@ -339,6 +413,7 @@ fn pi_tail_fingerprint(tail: &[u8]) -> u32 {
     u32::from_be_bytes(digest[..4].try_into().unwrap_or_default())
 }
 
+#[cfg(test)]
 fn parse_pi_file(
     file_path: &Path,
     start_after_line: i64,
@@ -348,6 +423,22 @@ fn parse_pi_file(
 ) -> Result<ParsedPiFile, AppError> {
     let file = File::open(file_path)
         .map_err(|error| AppError::Config(format!("无法打开 Pi 会话文件: {error}")))?;
+    parse_pi_file_from_file(
+        file,
+        start_after_line,
+        start_at_byte,
+        snapshot_size,
+        file_modified_nanos,
+    )
+}
+
+fn parse_pi_file_from_file(
+    file: File,
+    start_after_line: i64,
+    start_at_byte: Option<u64>,
+    snapshot_size: u64,
+    file_modified_nanos: i64,
+) -> Result<ParsedPiFile, AppError> {
     let mut reader = BufReader::new(file);
     let mut buffer = String::new();
     let mut line_number = 0i64;
@@ -378,6 +469,19 @@ fn parse_pi_file(
         }
         let has_newline = buffer.ends_with('\n');
         let line = buffer.trim();
+        let next_line_number = line_number.saturating_add(1);
+        if next_line_number > crate::session_manager::providers::pi::MAX_TREE_ENTRIES as i64 + 1 {
+            return Err(AppError::Config(format!(
+                "Pi 会话超过 {} 条 entry 安全上限",
+                crate::session_manager::providers::pi::MAX_TREE_ENTRIES
+            )));
+        }
+        let skip_already_seen = session_id.is_some() && next_line_number <= start_after_line;
+        let skip_non_usage = session_id.is_some() && !line.contains("\"usage\"");
+        if has_newline && (line.is_empty() || skip_already_seen || skip_non_usage) {
+            line_number = next_line_number;
+            continue;
+        }
         let value = if line.is_empty() {
             None
         } else {
@@ -390,14 +494,8 @@ fn parse_pi_file(
                 Err(_) => None,
             }
         };
-        line_number = line_number.saturating_add(1);
-        if line_number > crate::session_manager::providers::pi::MAX_TREE_ENTRIES as i64 + 1 {
-            return Err(AppError::Config(format!(
-                "Pi 会话超过 {} 条 entry 安全上限",
-                crate::session_manager::providers::pi::MAX_TREE_ENTRIES
-            )));
-        }
-        if session_id.is_some() && line_number <= start_after_line {
+        line_number = next_line_number;
+        if skip_already_seen {
             continue;
         }
         let Some(value) = value else {
@@ -760,40 +858,48 @@ fn hash_field(hasher: &mut Sha256, value: &[u8]) {
     hasher.update(value);
 }
 
-fn insert_pi_record(conn: &rusqlite::Connection, record: &PiUsageRecord) -> Result<bool, AppError> {
-    let request_seen: bool = conn
-        .query_row(
-            PI_REQUEST_DEDUP_SQL,
-            rusqlite::params![DATA_SOURCE, record.request_id],
-            |row| row.get(0),
-        )
-        .map_err(|error| AppError::Database(format!("查询 Pi 用量去重账本失败: {error}")))?;
-    let already_seen = request_seen
-        || conn
-            .query_row(
-                if record.has_entry_id {
-                    PI_LEGACY_SEMANTIC_DEDUP_SQL
-                } else {
-                    PI_SEMANTIC_DEDUP_SQL
-                },
-                rusqlite::params![DATA_SOURCE, record.semantic_id],
-                |row| row.get(0),
-            )
+fn insert_pi_record(
+    conn: &rusqlite::Connection,
+    pricing_cache: &mut PricingCache,
+    record: &PiUsageRecord,
+) -> Result<bool, AppError> {
+    let request_seen: bool = {
+        let mut stmt = conn
+            .prepare_cached(PI_REQUEST_DEDUP_SQL)
             .map_err(|error| AppError::Database(format!("查询 Pi 用量去重账本失败: {error}")))?;
+        stmt.query_row(rusqlite::params![DATA_SOURCE, record.request_id], |row| {
+            row.get(0)
+        })
+        .map_err(|error| AppError::Database(format!("查询 Pi 用量去重账本失败: {error}")))?
+    };
+    let already_seen = request_seen || {
+        let mut stmt = conn
+            .prepare_cached(if record.has_entry_id {
+                PI_LEGACY_SEMANTIC_DEDUP_SQL
+            } else {
+                PI_SEMANTIC_DEDUP_SQL
+            })
+            .map_err(|error| AppError::Database(format!("查询 Pi 用量去重账本失败: {error}")))?;
+        stmt.query_row(rusqlite::params![DATA_SOURCE, record.semantic_id], |row| {
+            row.get(0)
+        })
+        .map_err(|error| AppError::Database(format!("查询 Pi 用量去重账本失败: {error}")))?
+    };
     if already_seen {
         return Ok(false);
     }
-    conn.execute(
+    conn.prepare_cached(
         "INSERT OR IGNORE INTO session_usage_dedup
          (data_source, request_id, semantic_id, has_entry_id)
          VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![
-            DATA_SOURCE,
-            record.request_id,
-            record.semantic_id,
-            i64::from(record.has_entry_id),
-        ],
     )
+    .map_err(|error| AppError::Database(format!("写入 Pi 用量去重账本失败: {error}")))?
+    .execute(rusqlite::params![
+        DATA_SOURCE,
+        record.request_id,
+        record.semantic_id,
+        i64::from(record.has_entry_id),
+    ])
     .map_err(|error| AppError::Database(format!("写入 Pi 用量去重账本失败: {error}")))?;
 
     let usage = TokenUsage {
@@ -805,7 +911,7 @@ fn insert_pi_record(conn: &rusqlite::Connection, record: &PiUsageRecord) -> Resu
         message_id: None,
     };
     let costs = record.costs.reported().or_else(|| {
-        find_model_pricing(conn, &record.model).map(|pricing| {
+        cached_model_pricing(conn, pricing_cache, &record.model).map(|pricing| {
             let calculated =
                 CostCalculator::calculate_for_app(APP_TYPE, &usage, &pricing, Decimal::ONE);
             (
@@ -826,7 +932,7 @@ fn insert_pi_record(conn: &rusqlite::Connection, record: &PiUsageRecord) -> Resu
             Decimal::ZERO,
         ));
 
-    conn.execute(
+    conn.prepare_cached(
         "INSERT OR IGNORE INTO proxy_request_logs (
             request_id, provider_id, app_type, model, request_model, pricing_model,
             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
@@ -839,35 +945,36 @@ fn insert_pi_record(conn: &rusqlite::Connection, record: &PiUsageRecord) -> Resu
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
             ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
         )",
-        rusqlite::params![
-            record.request_id,
-            record.provider_id,
-            APP_TYPE,
-            record.model,
-            record.request_model,
-            record.model,
-            record.input_tokens,
-            record.output_tokens,
-            record.cache_read_tokens,
-            record.cache_write_tokens,
-            INPUT_TOKEN_SEMANTICS_FRESH,
-            input_cost.to_string(),
-            output_cost.to_string(),
-            cache_read_cost.to_string(),
-            cache_write_cost.to_string(),
-            total_cost.to_string(),
-            0i64,
-            Option::<i64>::None,
-            record.status_code,
-            record.error_message,
-            record.session_id,
-            Some(DATA_SOURCE),
-            1i64,
-            "1.0",
-            record.created_at,
-            DATA_SOURCE,
-        ],
     )
+    .map_err(|error| AppError::Database(format!("插入 Pi 会话用量失败: {error}")))?
+    .execute(rusqlite::params![
+        record.request_id,
+        record.provider_id,
+        APP_TYPE,
+        record.model,
+        record.request_model,
+        record.model,
+        record.input_tokens,
+        record.output_tokens,
+        record.cache_read_tokens,
+        record.cache_write_tokens,
+        INPUT_TOKEN_SEMANTICS_FRESH,
+        input_cost.to_string(),
+        output_cost.to_string(),
+        cache_read_cost.to_string(),
+        cache_write_cost.to_string(),
+        total_cost.to_string(),
+        0i64,
+        Option::<i64>::None,
+        record.status_code,
+        record.error_message,
+        record.session_id,
+        Some(DATA_SOURCE),
+        1i64,
+        "1.0",
+        record.created_at,
+        DATA_SOURCE,
+    ])
     .map(|changed| changed > 0)
     .map_err(|error| AppError::Database(format!("插入 Pi 会话用量失败: {error}")))
 }
@@ -1530,6 +1637,39 @@ mod tests {
         assert_eq!(result.files_scanned, 1);
         assert_eq!(result.errors.len(), 1);
         assert!(result.errors[0].contains("安全上限"));
+        Ok(())
+    }
+
+    #[test]
+    fn preloaded_sync_state_and_non_usage_skip_preserve_pi_import_and_pricing_cache(
+    ) -> Result<(), AppError> {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = session_path(temp.path(), "filler-and-usage");
+        let header = r#"{"type":"session","version":3,"id":"session-filler","timestamp":"2023-11-14T22:13:20Z","cwd":"/work"}"#;
+        let user_filler = r#"{"type":"message","id":"u1","timestamp":"2023-11-14T22:13:21Z","message":{"role":"user","content":"large prompt without billing"}}"#;
+        let no_cost_usage = r#"{"type":"message","id":"a1","timestamp":"2023-11-14T22:13:22Z","message":{"role":"assistant","provider":"openai","model":"gpt-4o","usage":{"input":1000,"output":500,"cacheRead":0,"cacheWrite":0},"stopReason":"stop"}}"#;
+        write_lines(&path, &[header, user_filler, no_cost_usage]);
+
+        let db = Database::memory()?;
+        let preloaded = load_all_pi_sync_states(&db)?;
+        assert!(preloaded.is_empty());
+
+        let first = sync_pi_files(&db, std::slice::from_ref(&path));
+        assert_eq!(
+            (first.imported, first.skipped, first.files_scanned),
+            (1, 0, 1)
+        );
+
+        let loaded = load_all_pi_sync_states(&db)?;
+        assert!(loaded.contains_key(path.to_string_lossy().as_ref()));
+
+        // Re-running with preloaded revision skips the file cleanly with zero imports/errors.
+        let second = sync_pi_files(&db, std::slice::from_ref(&path));
+        assert_eq!(
+            (second.imported, second.skipped, second.files_scanned),
+            (0, 0, 1)
+        );
+        assert!(second.errors.is_empty());
         Ok(())
     }
 }
