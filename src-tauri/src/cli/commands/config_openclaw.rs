@@ -14,9 +14,9 @@ use crate::commands::workspace;
 use crate::error::AppError;
 use crate::openclaw_config::{
     get_agents_defaults, get_env_config, get_openclaw_config_path, get_openclaw_dir,
-    get_tools_config, scan_openclaw_config_health, set_agents_defaults, set_env_config,
-    set_tools_config, OpenClawAgentsDefaults, OpenClawEnvConfig, OpenClawHealthWarning,
-    OpenClawToolsConfig, OpenClawWriteOutcome,
+    get_tools_config, set_agents_defaults, set_env_config, set_tools_config,
+    OpenClawAgentsDefaults, OpenClawEnvConfig, OpenClawHealthWarning, OpenClawToolsConfig,
+    OpenClawWriteOutcome,
 };
 
 #[derive(Subcommand, Debug, Clone)]
@@ -467,10 +467,23 @@ fn show_health(json: bool) -> Result<(), AppError> {
 }
 
 fn openclaw_health_warnings() -> Result<Vec<OpenClawHealthWarning>, AppError> {
-    let mut warnings = scan_openclaw_config_health()?;
-    collect_openclaw_slice_warning("env", get_env_config, &mut warnings)?;
-    collect_openclaw_slice_warning("tools", get_tools_config, &mut warnings)?;
-    collect_openclaw_slice_warning("agents.defaults", get_agents_defaults, &mut warnings)?;
+    let loaded = crate::openclaw_config::load_openclaw_config_once()?;
+    let mut warnings = crate::openclaw_config::scan_health_from_loaded(&loaded);
+    collect_openclaw_slice_warning(
+        "env",
+        || crate::openclaw_config::env_config_from_loaded(&loaded),
+        &mut warnings,
+    )?;
+    collect_openclaw_slice_warning(
+        "tools",
+        || crate::openclaw_config::tools_config_from_loaded(&loaded),
+        &mut warnings,
+    )?;
+    collect_openclaw_slice_warning(
+        "agents.defaults",
+        || crate::openclaw_config::agents_defaults_from_loaded(&loaded),
+        &mut warnings,
+    )?;
     Ok(warnings)
 }
 

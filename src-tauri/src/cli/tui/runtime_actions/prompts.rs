@@ -3,7 +3,7 @@ use crate::error::AppError;
 use crate::services::PromptService;
 
 use super::super::app::ToastKind;
-use super::super::data::{load_state, UiData};
+use super::super::data::load_state;
 use super::super::form::{FormState, PromptMetaFormState};
 use super::helpers::{run_external_editor_for_prompt_form_content, select_prompt_by_id};
 use super::RuntimeActionContext;
@@ -15,7 +15,9 @@ pub(super) fn activate(ctx: &mut RuntimeActionContext<'_>, id: String) -> Result
     PromptService::enable_prompt(&state, ctx.app.app_type.clone(), &id)?;
     ctx.app
         .push_toast(texts::tui_toast_prompt_activated(), ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -24,7 +26,9 @@ pub(super) fn deactivate(ctx: &mut RuntimeActionContext<'_>, id: String) -> Resu
     PromptService::disable_prompt(&state, ctx.app.app_type.clone(), &id)?;
     ctx.app
         .push_toast(texts::tui_toast_prompt_deactivated(), ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -47,7 +51,9 @@ pub(super) fn update_metadata(
     ctx.app.form = None;
     ctx.app
         .push_toast(texts::tui_toast_prompt_renamed(), ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     select_prompt_by_id(ctx.app, ctx.data, &prompt.id);
     Ok(())
 }
@@ -85,7 +91,9 @@ pub(super) fn save(
     ctx.app.editor = None;
     ctx.app
         .push_toast(texts::tui_toast_prompt_edit_finished(), ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     select_prompt_by_id(ctx.app, ctx.data, &prompt.id);
     Ok(())
 }
@@ -140,7 +148,9 @@ pub(super) fn delete(ctx: &mut RuntimeActionContext<'_>, id: String) -> Result<(
     PromptService::delete_prompt(&state, ctx.app.app_type.clone(), &id)?;
     ctx.app
         .push_toast(texts::tui_toast_prompt_deleted(), ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -152,7 +162,9 @@ pub(super) fn delete_pi_system_prompt(
     crate::services::pi_prompt_files::PiPromptFileService::delete(kind, &expected_revision)?;
     ctx.app
         .push_toast(texts::tui_toast_prompt_deleted(), ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -164,7 +176,9 @@ pub(super) fn delete_pi_prompt_template(
     crate::services::pi_prompt_files::PiPromptTemplateService::delete(&slug, &expected_revision)?;
     ctx.app
         .push_toast(texts::tui_toast_prompt_deleted(), ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.pi_prompt_template_idx = ctx
         .app
         .pi_prompt_template_idx
@@ -187,7 +201,9 @@ pub(super) fn rename_pi_prompt_template(
     )?;
     ctx.app
         .push_toast(texts::tui_toast_prompt_renamed(), ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     if let Some(index) = ctx
         .data
         .pi_prompts

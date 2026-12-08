@@ -106,8 +106,8 @@ impl Database {
         }
     }
 
-    /// 获取全局代理配置，不存在时返回默认值但不写入数据库。
-    pub async fn get_global_proxy_config_or_default(&self) -> Result<GlobalProxyConfig, AppError> {
+    /// 获取全局代理配置，不存在时返回默认值但不写入数据库（同步版本）。
+    pub fn get_global_proxy_config_or_default_sync(&self) -> Result<GlobalProxyConfig, AppError> {
         let result = {
             let conn = lock_conn!(self.conn);
             conn.query_row(
@@ -130,6 +130,11 @@ impl Database {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(default_global_proxy_config()),
             Err(e) => Err(AppError::Database(e.to_string())),
         }
+    }
+
+    /// 获取全局代理配置，不存在时返回默认值但不写入数据库。
+    pub async fn get_global_proxy_config_or_default(&self) -> Result<GlobalProxyConfig, AppError> {
+        self.get_global_proxy_config_or_default_sync()
     }
 
     /// 更新全局代理配置（镜像写三行）
@@ -210,8 +215,8 @@ impl Database {
         }
     }
 
-    /// 获取默认成本倍率，不存在时返回默认值但不写入数据库。
-    pub async fn get_default_cost_multiplier_or_default(
+    /// 获取默认成本倍率，不存在时返回默认值但不写入数据库（同步版本）。
+    pub fn get_default_cost_multiplier_or_default_sync(
         &self,
         app_type: &str,
     ) -> Result<String, AppError> {
@@ -229,6 +234,14 @@ impl Database {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok("1".to_string()),
             Err(e) => Err(AppError::Database(e.to_string())),
         }
+    }
+
+    /// 获取默认成本倍率，不存在时返回默认值但不写入数据库。
+    pub async fn get_default_cost_multiplier_or_default(
+        &self,
+        app_type: &str,
+    ) -> Result<String, AppError> {
+        self.get_default_cost_multiplier_or_default_sync(app_type)
     }
 
     /// 设置默认成本倍率
@@ -368,8 +381,8 @@ impl Database {
         }
     }
 
-    /// 获取应用级代理配置，不存在时返回默认值但不写入数据库。
-    pub async fn get_proxy_config_for_app_or_default(
+    /// 获取应用级代理配置，不存在时返回默认值但不写入数据库（同步版本）。
+    pub fn get_proxy_config_for_app_or_default_sync(
         &self,
         app_type: &str,
     ) -> Result<AppProxyConfig, AppError> {
@@ -409,6 +422,14 @@ impl Database {
             }
             Err(e) => Err(AppError::Database(e.to_string())),
         }
+    }
+
+    /// 获取应用级代理配置，不存在时返回默认值但不写入数据库。
+    pub async fn get_proxy_config_for_app_or_default(
+        &self,
+        app_type: &str,
+    ) -> Result<AppProxyConfig, AppError> {
+        self.get_proxy_config_for_app_or_default_sync(app_type)
     }
 
     /// 更新应用级代理配置
@@ -786,7 +807,7 @@ impl Database {
     /// 与 [`Self::get_provider_health`] 不同，这个批量查询不会为缺少记录的
     /// Provider 合成“健康”状态。调用方因此可以区分“尚无请求记录”和
     /// “已有成功记录且当前健康”，同时避免为列表中的每一项单独查询。
-    pub async fn list_provider_health_for_app(
+    pub fn list_provider_health_for_app_sync(
         &self,
         app_type: &str,
     ) -> Result<Vec<ProviderHealth>, AppError> {
@@ -816,6 +837,13 @@ impl Database {
 
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    pub async fn list_provider_health_for_app(
+        &self,
+        app_type: &str,
+    ) -> Result<Vec<ProviderHealth>, AppError> {
+        self.list_provider_health_for_app_sync(app_type)
     }
 
     /// 更新Provider健康状态

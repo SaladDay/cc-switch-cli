@@ -65,7 +65,9 @@ pub(super) fn set_proxy_enabled(
         )
         .map_err(AppError::Message)?;
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         if enabled {
             crate::t!("Local proxy enabled.", "本地代理已开启。")
@@ -101,7 +103,9 @@ pub(super) fn set_proxy_listen_port(
         .iter()
         .any(|worker| worker.app_type == ctx.app.app_type.as_str());
     if app_running {
-        *ctx.data = UiData::load(&ctx.app.app_type)?;
+        *ctx.data = ctx
+            .data
+            .reload_preserving_usage_pricing(&ctx.app.app_type)?;
         ctx.app.push_toast(
             texts::tui_toast_proxy_settings_stop_app_route_before_edit_port(),
             super::super::app::ToastKind::Info,
@@ -113,7 +117,9 @@ pub(super) fn set_proxy_listen_port(
         .db
         .set_app_proxy_preferred_port(ctx.app.app_type.as_str(), port)?;
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         texts::tui_toast_proxy_settings_saved(),
         super::super::app::ToastKind::Success,
@@ -155,7 +161,9 @@ pub(super) fn set_proxy_auto_failover(
             .map_err(AppError::Message)?;
     }
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         if enabled {
             crate::t!("Automatic failover enabled.", "自动故障转移已开启。")
@@ -188,7 +196,9 @@ pub(super) fn enable_proxy_and_auto_failover(
         })
         .map_err(AppError::Message)?;
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         crate::t!(
             "Proxy routing and automatic failover enabled.",
@@ -214,7 +224,9 @@ pub(super) fn set_openclaw_config_dir(
         None
     };
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         texts::tui_toast_openclaw_config_dir_saved(),
         super::super::app::ToastKind::Success,
@@ -248,7 +260,9 @@ pub(super) fn set_pi_config_dir(
     let import_result =
         crate::services::ProviderService::import_pi_providers_from_live(&state).err();
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         texts::tui_toast_pi_config_dir_saved(),
         super::super::app::ToastKind::Success,
@@ -650,7 +664,9 @@ fn update_proxy_config(
 
     let status = runtime.block_on(state.proxy_service.get_status());
     if status.running {
-        *ctx.data = UiData::load(&ctx.app.app_type)?;
+        *ctx.data = ctx
+            .data
+            .reload_preserving_usage_pricing(&ctx.app.app_type)?;
         ctx.app.push_toast(
             texts::tui_toast_proxy_settings_stop_proxy_before_edit_address(),
             super::super::app::ToastKind::Info,
@@ -662,7 +678,9 @@ fn update_proxy_config(
     mutate(&mut config);
     runtime.block_on(state.proxy_service.update_config(&config))?;
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         texts::tui_toast_proxy_settings_saved(),
         super::super::app::ToastKind::Success,

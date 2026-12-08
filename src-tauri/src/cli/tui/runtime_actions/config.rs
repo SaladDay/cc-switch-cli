@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::app_config::AppType;
 use crate::cli::i18n::texts;
@@ -13,7 +13,7 @@ use crate::settings::{
 };
 
 use super::super::app::{LoadingKind, Overlay, TextViewState, ToastKind};
-use super::super::data::{load_state, UiData};
+use super::super::data::load_state;
 use super::super::runtime_systems::{WebDavReq, WebDavReqKind};
 use super::helpers::{
     export_target, open_proxy_help as open_proxy_help_overlay,
@@ -70,7 +70,9 @@ pub(super) fn import(ctx: &mut RuntimeActionContext<'_>, path: String) -> Result
             ToastKind::Success,
         );
     }
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -87,7 +89,9 @@ pub(super) fn backup(
         ctx.app
             .push_toast(texts::tui_toast_backup_created(&id), ToastKind::Success);
     }
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -106,7 +110,9 @@ pub(super) fn restore_backup(
             ToastKind::Success,
         );
     }
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -165,7 +171,9 @@ pub(super) fn webdav_save(
     settings.auto_sync = false;
     set_webdav_sync_settings(Some(settings))?;
     ctx.app.form = None;
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app
         .push_toast(texts::tui_toast_webdav_settings_saved(), ToastKind::Success);
     webdav_check_connection(ctx)
@@ -180,7 +188,9 @@ pub(super) fn webdav_set_enabled(
     settings.enabled = enabled;
     settings.auto_sync = false;
     set_webdav_sync_settings(Some(settings))?;
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         texts::tui_cloud_sync_backend_state_changed("WebDAV", enabled),
         ToastKind::Success,
@@ -195,7 +205,9 @@ pub(super) fn s3_save(
     settings.auto_sync = false;
     set_s3_sync_settings(Some(settings))?;
     ctx.app.form = None;
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app
         .push_toast(texts::tui_toast_s3_settings_saved(), ToastKind::Success);
     s3_check_connection(ctx)
@@ -253,7 +265,9 @@ pub(super) fn s3_set_enabled(
     settings.enabled = enabled;
     settings.auto_sync = false;
     set_s3_sync_settings(Some(settings))?;
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         texts::tui_cloud_sync_backend_state_changed("S3 Compatible", enabled),
         ToastKind::Success,
@@ -263,7 +277,9 @@ pub(super) fn s3_set_enabled(
 
 pub(super) fn s3_reset(ctx: &mut RuntimeActionContext<'_>) -> Result<(), AppError> {
     set_s3_sync_settings(None)?;
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app
         .push_toast(texts::tui_toast_s3_settings_cleared(), ToastKind::Success);
     Ok(())
@@ -299,7 +315,9 @@ pub(super) fn webdav_reset(ctx: &mut RuntimeActionContext<'_>) -> Result<(), App
         texts::tui_toast_webdav_settings_cleared(),
         ToastKind::Success,
     );
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -335,7 +353,9 @@ pub(super) fn reset(ctx: &mut RuntimeActionContext<'_>) -> Result<(), AppError> 
             ToastKind::Success,
         );
     }
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -397,7 +417,9 @@ pub(super) fn set_hermes_memory_enabled(
         texts::tui_hermes_memory_toggle_saved(hermes_memory_kind_label(kind), enabled),
         ToastKind::Success,
     );
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -412,7 +434,6 @@ pub(super) fn open_hermes_memory_directory(
             ToastKind::Error,
         );
     }
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -440,19 +461,15 @@ fn open_directory(path: &Path) -> Result<bool, String> {
     #[cfg(target_os = "android")]
     let mut command = Command::new("termux-open");
 
-    let status = command
+    command
         .arg(path)
-        .status()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|error| format!("Failed to open directory {}: {error}", path.display()))?;
 
-    if status.success() {
-        Ok(true)
-    } else {
-        Err(format!(
-            "Failed to open directory {}: opener exited with status {status}",
-            path.display()
-        ))
-    }
+    Ok(true)
 }
 
 pub(super) fn search_openclaw_daily_memory(

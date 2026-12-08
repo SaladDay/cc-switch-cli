@@ -827,11 +827,20 @@ impl SkillService {
         Self::load_index_from_db(&db)
     }
 
-    pub(crate) fn load_index_after_migration() -> Result<SkillsIndex, AppError> {
-        let mut index = Self::load_index()?;
+    pub(crate) fn load_index_after_migration_with_db(
+        db: &Database,
+    ) -> Result<SkillsIndex, AppError> {
+        let mut index = {
+            let _state_guard = skill_state_write_guard();
+            let _ = db.init_default_skill_repos();
+            Self::load_index_from_db(db)?
+        };
+        if !index.ssot_migration_pending {
+            return Ok(index);
+        }
         Self::migrate_ssot_if_pending(&mut index)?;
         let _state_guard = skill_state_read_guard();
-        Self::load_index_unlocked()
+        Self::load_index_from_db(db)
     }
 
     pub(crate) fn load_index_from_database(db: &Database) -> Result<SkillsIndex, AppError> {
@@ -5100,5 +5109,36 @@ mod tests {
             SkillService::repos_fingerprint(&repos),
             "a/repo@dev|b/repo@main"
         );
+    }
+
+    #[test]
+    #[serial_test::serial(home_settings)]
+    fn load_index_after_migration_with_db_reuses_open_db_when_migration_not_pending() {
+        let temp = tempfile::tempdir().expect("create isolated home");
+        let _env = crate::test_support::TestEnvGuard::isolated(temp.path());
+        let db = crate::database::Database::init().expect("init db");
+        let skill = crate::services::skill::InstalledSkill {
+            id: "local:demo".to_string(),
+            name: "Demo".to_string(),
+            description: None,
+            directory: "demo".to_string(),
+            repo_owner: None,
+            repo_name: None,
+            repo_branch: None,
+            readme_url: None,
+            apps: SkillApps::only(&AppType::Claude),
+            installed_at: 1,
+            content_hash: None,
+            updated_at: 0,
+        };
+        db.save_skill(&skill).expect("save skill");
+        db.set_setting("skills_ssot_migration_pending", "false")
+            .expect("clear pending flag");
+
+        let index =
+            SkillService::load_index_after_migration_with_db(&db).expect("load index from db");
+        assert!(!index.ssot_migration_pending);
+        assert!(index.skills.contains_key("demo"));
+        assert!(!index.repos.is_empty());
     }
 }
