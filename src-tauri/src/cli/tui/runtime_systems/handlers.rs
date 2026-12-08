@@ -1324,7 +1324,7 @@ pub(crate) fn handle_skills_msg(
         SkillsMsg::InstallFinished { spec, result } => match result {
             Ok(installed) => {
                 app.overlay = Overlay::None;
-                *data = UiData::load(&app.app_type)?;
+                *data = data.reload_preserving_usage_pricing(&app.app_type)?;
                 invalidation = CacheInvalidation::DataReloaded;
 
                 for row in app.skills_discover_results.iter_mut() {
@@ -1394,7 +1394,7 @@ pub(crate) fn handle_skills_msg(
                 let failure_count = result.failures.len();
                 clear_completed_skill_update_markers(app, &result);
                 if updated_count > 0 {
-                    *data = UiData::load(&app.app_type)?;
+                    *data = data.reload_preserving_usage_pricing(&app.app_type)?;
                     invalidation = CacheInvalidation::DataReloaded;
                 }
                 let summary = texts::tui_toast_skills_updated(updated_count, failure_count);
@@ -1429,7 +1429,7 @@ pub(crate) fn handle_skills_msg(
         SkillsMsg::StorageMigrated { target, result } => match result {
             Ok(result) => {
                 app.overlay = Overlay::None;
-                *data = UiData::load(&app.app_type)?;
+                *data = data.reload_preserving_usage_pricing(&app.app_type)?;
                 invalidation = CacheInvalidation::DataReloaded;
                 let location = texts::tui_skills_storage_location_name(target);
                 if result.errors.is_empty() {
@@ -1654,7 +1654,7 @@ pub(crate) fn handle_webdav_msg(
                     }
                 }
                 if !matches!(done_invalidation, CacheInvalidation::None) {
-                    *data = UiData::load(&app.app_type)?;
+                    *data = data.reload_preserving_usage_pricing(&app.app_type)?;
                 }
                 Ok(done_invalidation)
             }
@@ -1762,7 +1762,7 @@ pub(crate) fn handle_webdav_msg(
                         &webdav_error_message(err),
                     ),
                 };
-                *data = UiData::load(&app.app_type)?;
+                *data = data.reload_preserving_usage_pricing(&app.app_type)?;
                 app.push_toast(msg, ToastKind::Error);
                 Ok(CacheInvalidation::DataReloaded)
             }

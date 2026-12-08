@@ -13,12 +13,13 @@ use crate::app_config::{AppType, CommonConfigSnippets, McpServer};
 #[cfg(test)]
 pub(crate) use crate::cli::provider_quota::QuotaTargetKind;
 pub(crate) use crate::cli::provider_quota::{ProviderUsageQuota, QuotaTarget};
-use crate::commands::workspace::{self, DailyMemoryFileInfo, ALLOWED_FILES};
+use crate::commands::workspace::{self, DailyMemoryFileInfo};
 use crate::database::lock_conn;
 use crate::error::AppError;
 use crate::hermes_config::{HermesMemoryLimits, MemoryKind};
 use crate::openclaw_config::{
-    OpenClawAgentsDefaults, OpenClawEnvConfig, OpenClawHealthWarning, OpenClawToolsConfig,
+    OpenClawAgentsDefaults, OpenClawEnvConfig, OpenClawHealthWarning, OpenClawLoadedConfig,
+    OpenClawToolsConfig,
 };
 use crate::prompt::Prompt;
 use crate::prompt_files::prompt_file_path;
@@ -1220,7 +1221,8 @@ impl UiData {
         state: &AppState,
         app_type: &AppType,
     ) -> Result<(), AppError> {
-        self.providers = load_providers_with_mode(state, app_type, ProviderLoadMode::SyncLive)?;
+        self.providers =
+            load_providers_with_mode(state, app_type, ProviderLoadMode::SyncLive, None)?;
         self.proxy = load_proxy_snapshot_from_state(state, app_type)?;
         Ok(())
     }
@@ -1230,7 +1232,7 @@ impl UiData {
         state: &AppState,
         app_type: &AppType,
     ) -> Result<(), AppError> {
-        self.config = load_config_snapshot(state, app_type)?;
+        self.config = load_config_snapshot(state, app_type, None)?;
         Ok(())
     }
 
@@ -1245,6 +1247,16 @@ impl UiData {
         }
 
         Ok(data)
+    }
+
+    /// Reloads non-usage TUI state while preserving the currently loaded
+    /// `usage` and `pricing` snapshots so non-usage mutations do not block
+    /// the UI thread running usage aggregations.
+    pub fn reload_preserving_usage_pricing(&self, app_type: &AppType) -> Result<Self, AppError> {
+        let mut next = Self::load_without_usage_pricing(app_type)?;
+        next.usage = self.usage.clone();
+        next.pricing = self.pricing.clone();
+        Ok(next)
     }
 
     /// Like [`load`], but skips the usage/pricing aggregation (several DB
@@ -1280,16 +1292,37 @@ impl UiData {
         app_type: &AppType,
         provider_load_mode: ProviderLoadMode,
     ) -> Result<Self, AppError> {
-        let providers = load_providers_with_mode(state, app_type, provider_load_mode)?;
+        if provider_load_mode == ProviderLoadMode::SyncLive && matches!(app_type, AppType::OpenClaw)
+        {
+            ProviderService::sync_openclaw_providers_from_live(state)?;
+        }
+
+        let openclaw_loaded = if matches!(app_type, AppType::OpenClaw) {
+            Some(crate::openclaw_config::load_openclaw_config_once()?)
+        } else {
+            None
+        };
+
+        let providers = load_providers_with_mode(
+            state,
+            app_type,
+            provider_load_mode,
+            openclaw_loaded.as_ref(),
+        )?;
         let mcp = load_mcp(state)?;
         let prompts = load_prompts(state, app_type)?;
         let pi_prompts = load_pi_prompts(app_type)?;
-        let config = load_config_snapshot(state, app_type)?;
+        let config = load_config_snapshot(state, app_type, openclaw_loaded.as_ref())?;
         let skills = match provider_load_mode {
-            ProviderLoadMode::SyncLive => load_skills_snapshot()?,
+            ProviderLoadMode::SyncLive => load_skills_snapshot_after_migration_from_state(state)?,
             ProviderLoadMode::SnapshotOnly => load_skills_snapshot_from_state(state)?,
         };
-        let proxy = load_proxy_snapshot_from_state(state, app_type)?;
+        let proxy = match provider_load_mode {
+            ProviderLoadMode::SyncLive => load_proxy_snapshot_from_state(state, app_type)?,
+            ProviderLoadMode::SnapshotOnly => {
+                load_proxy_snapshot_db_only_from_state(state, app_type)?
+            }
+        };
 
         Ok(Self {
             providers,
@@ -1497,15 +1530,19 @@ pub(crate) fn quota_target_for_provider(
 
 #[cfg(test)]
 fn load_providers(state: &AppState, app_type: &AppType) -> Result<ProvidersSnapshot, AppError> {
-    load_providers_with_mode(state, app_type, ProviderLoadMode::SyncLive)
+    load_providers_with_mode(state, app_type, ProviderLoadMode::SyncLive, None)
 }
 
 fn load_providers_with_mode(
     state: &AppState,
     app_type: &AppType,
     mode: ProviderLoadMode,
+    preloaded_openclaw: Option<&OpenClawLoadedConfig>,
 ) -> Result<ProvidersSnapshot, AppError> {
-    if mode == ProviderLoadMode::SyncLive && matches!(app_type, AppType::OpenClaw) {
+    if mode == ProviderLoadMode::SyncLive
+        && matches!(app_type, AppType::OpenClaw)
+        && preloaded_openclaw.is_none()
+    {
         ProviderService::sync_openclaw_providers_from_live(state)?;
     }
 
@@ -1513,16 +1550,26 @@ fn load_providers_with_mode(
     let current_id = current_provider_for_mode(state, app_type, mode, &providers)?;
     let sorted = sort_providers(&providers);
 
-    let openclaw_live_providers = if matches!(app_type, AppType::OpenClaw) {
-        crate::openclaw_config::get_providers()?
-    } else {
-        serde_json::Map::new()
-    };
-    let openclaw_live_ids = if matches!(app_type, AppType::OpenClaw) {
-        ProviderService::valid_openclaw_live_provider_ids()?.unwrap_or_default()
-    } else {
-        HashSet::new()
-    };
+    let owned_openclaw_loaded =
+        if matches!(app_type, AppType::OpenClaw) && preloaded_openclaw.is_none() {
+            Some(crate::openclaw_config::load_openclaw_config_once()?)
+        } else {
+            None
+        };
+    let openclaw_loaded = preloaded_openclaw.or(owned_openclaw_loaded.as_ref());
+
+    let (openclaw_live_providers, openclaw_live_ids, openclaw_default_model) =
+        if let Some(loaded) = openclaw_loaded {
+            let live_providers = crate::openclaw_config::providers_from_loaded(loaded)?;
+            let valid_ids = match loaded {
+                OpenClawLoadedConfig::Missing => HashSet::new(),
+                _ => ProviderService::valid_openclaw_live_provider_ids_from_map(&live_providers),
+            };
+            let default_model = crate::openclaw_config::default_model_from_loaded(loaded)?;
+            (live_providers, valid_ids, default_model)
+        } else {
+            (serde_json::Map::new(), HashSet::new(), None)
+        };
     let opencode_live_ids = if matches!(app_type, AppType::OpenCode) {
         crate::opencode_config::get_providers()?
             .into_iter()
@@ -1568,11 +1615,6 @@ fn load_providers_with_mode(
     let pi_default_provider_id = pi_state
         .as_ref()
         .and_then(|current| current.default_provider_id.clone());
-    let openclaw_default_model = if matches!(app_type, AppType::OpenClaw) {
-        crate::openclaw_config::get_default_model()?
-    } else {
-        None
-    };
     let openclaw_default_model_ids =
         openclaw_default_model_ids_by_provider(openclaw_default_model.as_ref());
     let openclaw_primary_default_provider_id = openclaw_default_model
@@ -1938,7 +1980,11 @@ fn load_prompt_import_candidate(app_type: &AppType) -> Option<PromptImportCandid
     Some(PromptImportCandidate { filename, content })
 }
 
-fn load_config_snapshot(state: &AppState, app_type: &AppType) -> Result<ConfigSnapshot, AppError> {
+fn load_config_snapshot(
+    state: &AppState,
+    app_type: &AppType,
+    preloaded_openclaw: Option<&OpenClawLoadedConfig>,
+) -> Result<ConfigSnapshot, AppError> {
     let config_dir = crate::config::get_app_config_dir();
     let config_path = config_dir.join("cc-switch.db");
     let backups = ConfigService::list_backups(&config_path)?;
@@ -1949,7 +1995,7 @@ fn load_config_snapshot(state: &AppState, app_type: &AppType) -> Result<ConfigSn
         (common_snippet, common_snippets)
     };
     let settings = crate::settings::get_settings();
-    let openclaw_snapshot = load_openclaw_config_snapshot(app_type)?;
+    let openclaw_snapshot = load_openclaw_config_snapshot(app_type, preloaded_openclaw)?;
     let openclaw_workspace = load_openclaw_workspace_snapshot(app_type)?;
     let hermes_memory = load_hermes_memory_snapshot(app_type)?;
 
@@ -1995,28 +2041,38 @@ struct OpenClawConfigSnapshot {
 
 fn load_openclaw_config_snapshot(
     app_type: &AppType,
+    preloaded_openclaw: Option<&OpenClawLoadedConfig>,
 ) -> Result<Option<OpenClawConfigSnapshot>, AppError> {
     if !matches!(app_type, AppType::OpenClaw) {
         return Ok(None);
     }
 
-    let mut warnings = crate::openclaw_config::scan_openclaw_config_health()?;
+    let owned_loaded;
+    let loaded = match preloaded_openclaw {
+        Some(loaded) => loaded,
+        None => {
+            owned_loaded = crate::openclaw_config::load_openclaw_config_once()?;
+            &owned_loaded
+        }
+    };
+
+    let mut warnings = crate::openclaw_config::scan_health_from_loaded(loaded);
     let env = load_openclaw_slice(
         "env",
         "env",
-        crate::openclaw_config::get_env_config,
+        || crate::openclaw_config::env_config_from_loaded(loaded),
         &mut warnings,
     )?;
     let tools = load_openclaw_optional_slice(
         "tools",
         "tools",
-        crate::openclaw_config::get_tools_config,
+        || crate::openclaw_config::tools_config_from_loaded(loaded),
         &mut warnings,
     )?;
     let agents_defaults = load_openclaw_slice(
         "agents.defaults",
         "agents.defaults",
-        crate::openclaw_config::get_agents_defaults,
+        || crate::openclaw_config::agents_defaults_from_loaded(loaded),
         &mut warnings,
     )?;
 
@@ -2091,14 +2147,7 @@ fn load_openclaw_workspace_snapshot(
     }
 
     let directory_path = crate::openclaw_config::get_openclaw_dir().join("workspace");
-    let file_exists = ALLOWED_FILES
-        .iter()
-        .map(|filename| {
-            let exists = workspace::workspace_file_exists((*filename).to_string())?;
-            Ok(((*filename).to_string(), exists))
-        })
-        .collect::<Result<HashMap<_, _>, String>>()
-        .map_err(AppError::Message)?;
+    let file_exists = workspace::workspace_files_exist_map().map_err(AppError::Message)?;
     let daily_memory_files = workspace::list_daily_memory_files().map_err(AppError::Message)?;
 
     Ok(OpenClawWorkspaceSnapshot {
@@ -4092,43 +4141,57 @@ fn load_proxy_snapshot_from_state(
     runtime.block_on(load_proxy_snapshot_from_state_async(state, app_type))
 }
 
+fn load_proxy_snapshot_db_only_from_state(
+    state: &AppState,
+    app_type: &AppType,
+) -> Result<ProxySnapshot, AppError> {
+    build_proxy_snapshot_from_db_and_status(
+        state,
+        app_type,
+        crate::proxy::types::ProxyStatus::default(),
+    )
+}
+
 pub(crate) async fn load_proxy_snapshot_from_state_async(
     state: &AppState,
     app_type: &AppType,
 ) -> Result<ProxySnapshot, AppError> {
-    let current_app = app_type.as_str().to_string();
-    let config = state.db.get_global_proxy_config_or_default().await?;
-    let app_proxy_config = state
-        .db
-        .get_proxy_config_for_app_or_default(app_type.as_str())
-        .await?;
-    let configured_listen_port = state.db.get_app_proxy_preferred_port(app_type.as_str())?;
     let runtime_status = state
         .proxy_service
         .get_status_snapshot_for_app(app_type)
         .await;
+    build_proxy_snapshot_from_db_and_status(state, app_type, runtime_status)
+}
+
+fn build_proxy_snapshot_from_db_and_status(
+    state: &AppState,
+    app_type: &AppType,
+    runtime_status: crate::proxy::types::ProxyStatus,
+) -> Result<ProxySnapshot, AppError> {
+    let current_app = app_type.as_str().to_string();
+    let config = state.db.get_global_proxy_config_or_default_sync()?;
+    let app_proxy_config = state
+        .db
+        .get_proxy_config_for_app_or_default_sync(app_type.as_str())?;
+    let configured_listen_port = state.db.get_app_proxy_preferred_port(app_type.as_str())?;
     let claude_takeover = state
         .db
-        .get_proxy_config_for_app_or_default("claude")
-        .await?
+        .get_proxy_config_for_app_or_default_sync("claude")?
         .enabled;
     let codex_takeover = state
         .db
-        .get_proxy_config_for_app_or_default("codex")
-        .await?
+        .get_proxy_config_for_app_or_default_sync("codex")?
         .enabled;
     let gemini_takeover = state
         .db
-        .get_proxy_config_for_app_or_default("gemini")
-        .await?
+        .get_proxy_config_for_app_or_default_sync("gemini")?
         .enabled;
 
     let current_app_target = proxy_target_snapshot_for_app(&runtime_status, &current_app);
     let provider_health = Arc::new(
         state
             .db
-            .list_provider_health_for_app(app_type.as_str())
-            .await?
+            .list_provider_health_for_app_sync(app_type.as_str())?
             .into_iter()
             .map(|health| {
                 (
@@ -4161,8 +4224,7 @@ pub(crate) async fn load_proxy_snapshot_from_state_async(
         .unwrap_or(configured_listen_port);
     let default_cost_multiplier = state
         .db
-        .get_default_cost_multiplier_or_default(app_type.as_str())
-        .await
+        .get_default_cost_multiplier_or_default_sync(app_type.as_str())
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
@@ -4213,7 +4275,7 @@ pub(crate) async fn load_provider_runtime_snapshot_from_state_async(
     // takeover setup. Refresh its in-memory provider projection only after the
     // daemon call has completed.
     state.reload_config_snapshot_from_db()?;
-    let providers = load_providers_with_mode(state, app_type, ProviderLoadMode::SyncLive)?;
+    let providers = load_providers_with_mode(state, app_type, ProviderLoadMode::SyncLive, None)?;
     let proxy = load_proxy_snapshot_from_state_async(state, app_type).await?;
     Ok(ProviderRuntimeSnapshot { providers, proxy })
 }
@@ -4232,9 +4294,11 @@ fn proxy_target_snapshot_for_app(
         })
 }
 
-fn load_skills_snapshot() -> Result<SkillsSnapshot, AppError> {
+fn load_skills_snapshot_after_migration_from_state(
+    state: &AppState,
+) -> Result<SkillsSnapshot, AppError> {
     Ok(skills_snapshot_from_index(
-        SkillService::load_index_after_migration()?,
+        SkillService::load_index_after_migration_with_db(&state.db)?,
     ))
 }
 
@@ -6679,7 +6743,8 @@ base_url = "https://current.example.com/v1"
         std::fs::write(openclaw_dir.join("openclaw.json"), source).expect("write openclaw config");
 
         let state = load_state().expect("load state");
-        let snapshot = load_config_snapshot(&state, &AppType::OpenClaw).expect("load snapshot");
+        let snapshot =
+            load_config_snapshot(&state, &AppType::OpenClaw, None).expect("load snapshot");
 
         assert_eq!(snapshot.openclaw_config_dir.as_ref(), Some(&openclaw_dir));
         assert_eq!(
@@ -6737,7 +6802,8 @@ base_url = "https://current.example.com/v1"
         std::fs::write(openclaw_dir.join("openclaw.json"), source).expect("write openclaw config");
 
         let state = load_state().expect("load state");
-        let snapshot = load_config_snapshot(&state, &AppType::OpenClaw).expect("load snapshot");
+        let snapshot =
+            load_config_snapshot(&state, &AppType::OpenClaw, None).expect("load snapshot");
 
         assert!(snapshot
             .openclaw_warnings
@@ -6757,7 +6823,7 @@ base_url = "https://current.example.com/v1"
         let _home = HomeGuard::set(temp.path());
 
         let state = load_state().expect("load state");
-        let snapshot = load_config_snapshot(&state, &AppType::Claude).expect("load snapshot");
+        let snapshot = load_config_snapshot(&state, &AppType::Claude, None).expect("load snapshot");
 
         assert!(snapshot.openclaw_config_path.is_none());
         assert!(snapshot.openclaw_config_dir.is_none());
@@ -7794,5 +7860,105 @@ base_url = "https://current.example.com/v1"
         assert_eq!(snap.top_models_30d[0].model, ref_top_m_30d[0].model);
         assert_eq!(snap.logs_total, 4);
         Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn load_proxy_snapshot_db_only_reads_db_fields_without_tokio_runtime() {
+        let _guard = lock_test_home_and_settings();
+        let temp = tempdir().expect("create tempdir");
+        let _home = HomeGuard::set(temp.path());
+
+        let state = load_state().expect("initialize state");
+        state
+            .db
+            .set_app_proxy_preferred_port("claude", 24567)
+            .expect("set preferred port");
+        let snapshot = load_proxy_snapshot_db_only_from_state(&state, &AppType::Claude)
+            .expect("load db-only proxy snapshot");
+
+        assert_eq!(snapshot.configured_listen_port, 24567);
+        assert_eq!(snapshot.listen_port, 24567);
+        assert!(!snapshot.running);
+        assert!(snapshot.current_app_target.is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn reload_preserving_usage_pricing_keeps_usage_and_pricing_and_bumps_reload_token() {
+        let _guard = lock_test_home_and_settings();
+        let temp = tempdir().expect("create tempdir");
+        let _home = HomeGuard::set(temp.path());
+
+        let mut data = UiData::load(&AppType::Claude).expect("initial load");
+        data.usage.summary_today.total_requests = 42;
+        data.pricing.recent_unknown_models = 7;
+        let previous_token = data.reload_token;
+
+        let refreshed = data
+            .reload_preserving_usage_pricing(&AppType::Claude)
+            .expect("reload preserving usage pricing");
+
+        assert_eq!(refreshed.usage.summary_today.total_requests, 42);
+        assert_eq!(refreshed.pricing.recent_unknown_models, 7);
+        assert_ne!(refreshed.reload_token, previous_token);
+    }
+
+    #[test]
+    #[serial]
+    fn load_openclaw_config_snapshot_handles_missing_valid_and_corrupt_via_single_read() {
+        let _guard = lock_test_home_and_settings();
+        let temp = tempdir().expect("tempdir");
+        let _home = HomeGuard::set(temp.path());
+        let openclaw_dir = temp.path().join(".openclaw");
+        std::fs::create_dir_all(&openclaw_dir).expect("create openclaw dir");
+        let _settings = SettingsGuard::with_openclaw_dir(&openclaw_dir);
+
+        let missing_loaded =
+            crate::openclaw_config::load_openclaw_config_once().expect("load missing");
+        let state = load_state().expect("load state");
+        let missing_snap = load_config_snapshot(&state, &AppType::OpenClaw, Some(&missing_loaded))
+            .expect("load missing snapshot")
+            .openclaw_warnings
+            .expect("warnings vec");
+        assert!(missing_snap.is_empty());
+
+        std::fs::write(
+            openclaw_dir.join("openclaw.json"),
+            r#"{ env: { vars: { A: "1" } }, tools: { profile: "coding" } }"#,
+        )
+        .expect("write valid openclaw json5");
+        let valid_loaded = crate::openclaw_config::load_openclaw_config_once().expect("load valid");
+        let valid_snap = load_config_snapshot(&state, &AppType::OpenClaw, Some(&valid_loaded))
+            .expect("load valid snapshot");
+        assert!(valid_snap
+            .openclaw_warnings
+            .as_ref()
+            .is_some_and(|warnings| warnings.is_empty()));
+        assert_eq!(
+            valid_snap
+                .openclaw_tools
+                .as_ref()
+                .and_then(|t| t.profile.as_deref()),
+            Some("coding")
+        );
+
+        std::fs::write(openclaw_dir.join("openclaw.json"), "{ invalid json5")
+            .expect("write corrupt openclaw json5");
+        let corrupt_loaded =
+            crate::openclaw_config::load_openclaw_config_once().expect("load corrupt");
+        let corrupt_err = load_providers_with_mode(
+            &state,
+            &AppType::OpenClaw,
+            ProviderLoadMode::SyncLive,
+            Some(&corrupt_loaded),
+        )
+        .expect_err("corrupt root should report parse error");
+        assert!(corrupt_err
+            .to_string()
+            .contains("Failed to parse OpenClaw config as JSON5"));
+        let corrupt_warnings = crate::openclaw_config::scan_health_from_loaded(&corrupt_loaded);
+        assert_eq!(corrupt_warnings.len(), 1);
+        assert_eq!(corrupt_warnings[0].code, "config_parse_failed");
     }
 }

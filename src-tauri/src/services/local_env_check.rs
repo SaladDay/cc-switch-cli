@@ -16,7 +16,7 @@ use tokio::time::{timeout, timeout_at, Instant};
 
 const DEFAULT_TOOL_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const HERMES_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_CONCURRENT_VERSION_CHECKS: usize = 2;
+const MAX_CONCURRENT_VERSION_CHECKS: usize = 7;
 const MAX_CAPTURED_OUTPUT_BYTES: usize = 16 * 1024;
 const PROCESS_REAP_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -921,7 +921,10 @@ mod tests {
         )
         .await;
 
-        assert_eq!(maximum.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(
+            maximum.load(AtomicOrdering::SeqCst),
+            MAX_CONCURRENT_VERSION_CHECKS
+        );
         assert_eq!(completed.len(), LocalTool::all().len());
         assert_eq!(completed.first(), Some(&LocalTool::Codex));
         assert!(

@@ -770,17 +770,26 @@ impl ProviderService {
             return Ok(None);
         }
 
+        let providers = crate::openclaw_config::get_providers()?;
+        Ok(Some(Self::valid_openclaw_live_provider_ids_from_map(
+            &providers,
+        )))
+    }
+
+    pub(crate) fn valid_openclaw_live_provider_ids_from_map(
+        providers: &serde_json::Map<String, Value>,
+    ) -> HashSet<String> {
         let mut valid_provider_ids = HashSet::new();
-        for (provider_id, live_provider) in crate::openclaw_config::get_providers()? {
+        for (provider_id, live_provider) in providers {
             if provider_id.trim().is_empty() {
                 continue;
             }
 
-            let Ok(config) = Self::parse_openclaw_provider_settings(&live_provider) else {
+            let Ok(config) = Self::parse_openclaw_provider_settings(live_provider) else {
                 continue;
             };
 
-            if Self::validate_openclaw_provider_models(&provider_id, &config).is_err() {
+            if Self::validate_openclaw_provider_models(provider_id, &config).is_err() {
                 continue;
             }
 
@@ -788,10 +797,10 @@ impl ProviderService {
                 continue;
             }
 
-            valid_provider_ids.insert(provider_id);
+            valid_provider_ids.insert(provider_id.clone());
         }
 
-        Ok(Some(valid_provider_ids))
+        valid_provider_ids
     }
 
     fn provider_live_config_managed(provider: &Provider) -> Option<bool> {
