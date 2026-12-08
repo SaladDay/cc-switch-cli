@@ -917,7 +917,9 @@ mod tests {
             "current provider should be preserved for AppType::Claude"
         );
         let reloaded_all = db.get_all_providers("claude")?;
-        let reloaded_keep = reloaded_all.get("keep").expect("keep provider should exist");
+        let reloaded_keep = reloaded_all
+            .get("keep")
+            .expect("keep provider should exist");
         assert!(reloaded_keep.in_failover_queue);
         assert!(reloaded_keep
             .meta
