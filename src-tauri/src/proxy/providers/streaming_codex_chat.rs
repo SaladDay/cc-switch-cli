@@ -1579,4 +1579,22 @@ mod tests {
         assert!(truncated_reasoning_only.contains("event: response.incomplete"));
         assert!(!truncated_reasoning_only.contains("event: response.completed"));
     }
+
+    #[tokio::test]
+    async fn converts_copilot_reasoning_text_chat_sse_to_responses_reasoning_events() {
+        let output = collect(vec![
+            "data: {\"id\":\"chatcmpl_copilot\",\"model\":\"gemini-4-neon\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_text\":\"Check the config. \"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl_copilot\",\"model\":\"gemini-4-neon\",\"choices\":[{\"delta\":{\"reasoning_opaque\":\"opaque-signature\"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl_copilot\",\"model\":\"gemini-4-neon\",\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+
+        assert!(output.contains("event: response.reasoning_summary_text.delta"));
+        assert!(output.contains("Check the config. "));
+        assert!(!output.contains("opaque-signature"));
+        let reasoning_pos = output.find("\"type\":\"reasoning\"").unwrap();
+        let message_pos = output.find("\"type\":\"message\"").unwrap();
+        assert!(reasoning_pos < message_pos);
+    }
 }

@@ -4,8 +4,10 @@
 //! either transport receives the same validation and restore guarantees.
 
 use std::collections::BTreeMap;
+use std::error::Error as _;
 use std::future::Future;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,51 @@ pub(crate) const REMOTE_SKILLS_ZIP: &str = "skills.zip";
 pub(crate) const REMOTE_MANIFEST: &str = "manifest.json";
 pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_SYNC_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+
+// ─── Transfer timeouts ──────────────────────────────────────
+
+/// Floor of the overall timeout for large transfers (`db.sql`, `skills.zip`).
+const TRANSFER_BASE_TIMEOUT_SECS: u64 = 300;
+/// Slowest throughput the overall timeout still accommodates (16 KiB/s).
+const TRANSFER_MIN_BYTES_PER_SEC: u64 = 16 * 1024;
+/// A transfer making no progress for this long (headers or between body chunks) stalls.
+pub(crate) const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Overall timeout for transferring up to `len` bytes.
+pub(crate) fn transfer_timeout(len: u64) -> Duration {
+    Duration::from_secs(TRANSFER_BASE_TIMEOUT_SECS.saturating_add(len / TRANSFER_MIN_BYTES_PER_SEC))
+}
+
+fn describe_reqwest_error(err: reqwest::Error) -> String {
+    let err = err.without_url();
+    let mut parts = vec![err.to_string()];
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let msg = cause.to_string();
+        if !msg.is_empty() && parts.last().is_none_or(|prev| prev != &msg) {
+            parts.push(msg);
+        }
+        source = cause.source();
+    }
+    parts.join(": ")
+}
+
+/// Describe a WebDAV/S3 transport failure as `(zh, en)` with the underlying cause chain.
+pub(crate) fn transport_failure_reason(err: reqwest::Error) -> (String, String) {
+    let (zh, en) = if err.is_timeout() {
+        ("请求超时", "request timed out")
+    } else if err.is_connect() {
+        ("连接失败", "connection failed")
+    } else if err.is_builder() {
+        ("请求构造失败", "request build failed")
+    } else if err.is_request() {
+        ("发送失败", "failed to send")
+    } else {
+        ("网络请求失败", "network request failed")
+    };
+    let detail = describe_reqwest_error(err);
+    (format!("{zh}: {detail}"), format!("{en}: {detail}"))
+}
 
 pub(crate) const MAX_DEVICE_NAME_LEN: usize = 64;
 
@@ -631,5 +678,38 @@ mod tests {
         };
         assert!(verify_artifact(bytes, "db.sql", &metadata).is_ok());
         assert!(verify_artifact(b"changed", "db.sql", &metadata).is_err());
+    }
+
+    #[test]
+    fn transfer_timeout_scales_above_base_for_large_payloads() {
+        assert_eq!(transfer_timeout(0), Duration::from_secs(300));
+        assert_eq!(transfer_timeout(16 * 1024 * 100), Duration::from_secs(400));
+    }
+
+    #[tokio::test]
+    async fn transport_failure_reason_reports_send_failure_with_cause() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+
+        let err = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .put(format!(
+                "http://127.0.0.1:{port}/dav/db.sql?token=secret-token"
+            ))
+            .body(vec![0u8; 64 * 1024])
+            .send()
+            .await
+            .expect_err("connection is dropped before a response");
+        let (zh, en) = transport_failure_reason(err);
+        assert!(zh.starts_with("发送失败: "), "unexpected zh: {zh}");
+        assert!(en.starts_with("failed to send: "), "unexpected en: {en}");
+        assert!(!en.contains("secret-token"), "url secret leaked: {en}");
     }
 }

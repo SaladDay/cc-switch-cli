@@ -55,46 +55,9 @@ impl ProviderService {
                 Ok(resp) => {
                     if resp.status().is_success() {
                         if let Ok(json) = resp.json::<Value>().await {
-                            let mut models = Vec::new();
-
-                            // 测试格式 1: OpenAI 兼容格式 {"data": [{"id": "gpt-4o"}]}
-                            if let Some(data) = json.get("data").and_then(|d| d.as_array()) {
-                                for item in data {
-                                    if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
-                                        models.push(id.to_string());
-                                    }
-                                }
-                            }
-
-                            // 测试格式 2: Gemini 格式 {"models": [{"name": "models/gemini-pro"}]}
-                            if models.is_empty() {
-                                if let Some(data) = json.get("models").and_then(|d| d.as_array()) {
-                                    for item in data {
-                                        if let Some(name) =
-                                            item.get("name").and_then(|i| i.as_str())
-                                        {
-                                            let id = name.strip_prefix("models/").unwrap_or(name);
-                                            models.push(id.to_string());
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 测试格式 3: 直接的数组格式 [{"id": "llama-3"}]
-                            if models.is_empty() {
-                                if let Some(arr) = json.as_array() {
-                                    for item in arr {
-                                        if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
-                                            models.push(id.to_string());
-                                        }
-                                    }
-                                }
-                            }
+                            let models = parse_provider_models_json(&json);
 
                             if !models.is_empty() {
-                                // 保序去重，避免非相邻重复项残留。
-                                let mut seen = HashSet::new();
-                                models.retain(|model| seen.insert(model.clone()));
                                 return Ok(models);
                             } else {
                                 last_err_zh =
@@ -135,6 +98,68 @@ impl ProviderService {
             format!("Fetch failed: {}", err_en),
         ))
     }
+}
+
+fn parse_provider_models_json(json: &Value) -> Vec<String> {
+    let mut models = Vec::new();
+
+    // 测试格式 1: OpenAI 兼容格式 {"data": [{"id": "gpt-4o"}]}
+    if let Some(data) = json.get("data").and_then(|d| d.as_array()) {
+        for item in data {
+            if let Some(id) = item
+                .get("id")
+                .and_then(|i| i.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                models.push(id.to_string());
+            }
+        }
+    }
+
+    // 测试格式 2: Gemini / New API 格式 {"models": [{"name": "models/gemini-pro"}]}
+    if models.is_empty() {
+        if let Some(data) = json.get("models").and_then(|d| d.as_array()) {
+            for item in data {
+                let candidate = ["slug", "id"]
+                    .iter()
+                    .find_map(|key| {
+                        item.get(key)
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        let name = item.get("name").and_then(|i| i.as_str())?;
+                        let stripped = name.strip_prefix("models/").unwrap_or(name);
+                        (!stripped.is_empty()).then_some(stripped)
+                    });
+                if let Some(id) = candidate {
+                    models.push(id.to_string());
+                }
+            }
+        }
+    }
+
+    // 测试格式 3: 直接的数组格式 [{"id": "llama-3"}]
+    if models.is_empty() {
+        if let Some(arr) = json.as_array() {
+            for item in arr {
+                if let Some(id) = item
+                    .get("id")
+                    .and_then(|i| i.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    models.push(id.to_string());
+                }
+            }
+        }
+    }
+
+    if !models.is_empty() {
+        // 保序去重，避免非相邻重复项残留。
+        let mut seen = HashSet::new();
+        models.retain(|model| seen.insert(model.clone()));
+    }
+    models
 }
 
 fn build_provider_model_candidate_urls(base_url: &str) -> Vec<String> {
@@ -188,7 +213,8 @@ fn strip_compat_suffix(base: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::build_provider_model_candidate_urls;
+    use super::{build_provider_model_candidate_urls, parse_provider_models_json};
+    use serde_json::json;
 
     #[test]
     fn model_candidates_strip_deepseek_anthropic_suffix() {
@@ -201,6 +227,26 @@ mod tests {
                 "https://api.deepseek.com/v1/models".to_string(),
                 "https://api.deepseek.com/models".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn parses_gemini_new_api_bare_names_and_skips_empty_entries() {
+        let payload = json!({
+            "models": [
+                { "name": "gemini-b", "displayName": "gemini-b" },
+                { "name": "models/gemini-a" },
+                { "slug": "glm-4.7", "name": "models/ignored" },
+                { "id": "models/custom-id" },
+                { "name": "models/" },
+                { "name": "" },
+                { "name": null },
+                {}
+            ]
+        });
+        assert_eq!(
+            parse_provider_models_json(&payload),
+            vec!["gemini-b", "gemini-a", "glm-4.7", "models/custom-id"]
         );
     }
 }
