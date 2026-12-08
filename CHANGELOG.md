@@ -7,6 +7,17 @@ All notable changes to CC Switch CLI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.12.1] - 2026-12-08
+
+### Changed
+
+- **Instant CLI & TUI Startup**: Lazy-initialize the HTTP client, build `AppState` in a single pass with deferred background startup checks, and speed up interactive TUI and CLI cold boot. Includes [#614](https://github.com/SaladDay/cc-switch-cli/pull/614).
+- **Session Cold & Warm Loading**: Add bounded head/tail readers, cold cache bypass, and in-memory manifest publication to accelerate `sessions` queries and TUI session loading. Includes [#615](https://github.com/SaladDay/cc-switch-cli/pull/615).
+- **Usage & Statistics Engine**: Add O(1) prefix deduplication probes, gate full startup backfill, and consolidate TUI usage queries. Includes [#616](https://github.com/SaladDay/cc-switch-cli/pull/616).
+- **Non-blocking TUI & Service I/O**: Keep UI data reloads responsive off the render path, add zero-Tokio `SnapshotOnly` proxy snapshot reads, consolidate OpenClaw/Skills/Proxy I/O with single-read config loading and bounded daily memory previews, and bound concurrent version checks. Includes [#617](https://github.com/SaladDay/cc-switch-cli/pull/617).
+- **Single-Transaction DB Persistence & CLI State Reuse**: Consolidate multi-app DB persistence into a single diff-skipping transaction, batch `provider_endpoints` and live MCP sync with canonical no-op write skipping, reuse `startup_state` across CLI subcommands, skip eager DB initialization for read-only/offline commands, and replace `is_app_takeover_active_blocking` with a zero-Tokio synchronous path. Includes [#618](https://github.com/SaladDay/cc-switch-cli/pull/618).
+- **Session Usage Importers**: Preload `session_log_sync` states once per sync cycle across Codex/Gemini/Pi, use streaming narrow deserializers for Codex and Gemini chat logs (eliminating O(N*M) `substr()` archive scans), and reuse single file handles, `PricingCache`, and `prepare_cached` statements in the Pi importer. Includes [#619](https://github.com/SaladDay/cc-switch-cli/pull/619).
+
 ## [5.12.0] - 2026-12-08
 
 ### Added
