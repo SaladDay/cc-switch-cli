@@ -577,7 +577,7 @@ fn add_openmodel_template_is_scriptable_for_every_app() {
     let codex_config = codex.settings_config["config"]
         .as_str()
         .expect("OpenModel Codex config should be TOML");
-    assert!(codex_config.contains("model = \"gpt-6.1-sol\""));
+    assert!(codex_config.contains("model = \"gpt-6.2-sol\""));
     assert!(codex_config.contains("base_url = \"https://api.openmodel.ai/v1\""));
     assert!(codex_config.contains("wire_api = \"responses\""));
 
@@ -659,7 +659,7 @@ fn add_patewayai_template_uses_upstream_claude_and_codex_settings() {
     let config = codex.settings_config["config"]
         .as_str()
         .expect("PatewayAI Codex config should be TOML");
-    assert!(config.contains("model = \"gpt-6.1-sol\""));
+    assert!(config.contains("model = \"gpt-6.2-sol\""));
     assert!(config.contains("base_url = \"https://api.pateway.ai/v1\""));
     assert!(config.contains("name = \"patewayai\""));
     assert!(config.contains("wire_api = \"responses\""));

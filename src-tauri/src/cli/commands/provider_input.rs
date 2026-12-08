@@ -927,7 +927,7 @@ env_key = "OLD_API_KEY"
             .get("config")
             .and_then(Value::as_str)
             .expect("config should be present");
-        assert!(config.contains("model = \"gpt-6.1-sol\""));
+        assert!(config.contains("model = \"gpt-6.2-sol\""));
         assert!(config.contains("base_url = \"https://api.example.com/v1\""));
     }
 
@@ -1387,7 +1387,7 @@ requires_openai_auth = true
         );
         assert_eq!(
             provider.settings_config["env"]["ANTHROPIC_MODEL"],
-            "gpt-6.1-sol"
+            "gpt-6.2-sol"
         );
         assert_eq!(
             provider.settings_config["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"],
@@ -1482,7 +1482,7 @@ requires_openai_auth = true
         let config = codex.settings_config["config"]
             .as_str()
             .expect("PatewayAI Codex config should be TOML");
-        assert!(config.contains("model = \"gpt-6.1-sol\""));
+        assert!(config.contains("model = \"gpt-6.2-sol\""));
         assert!(config.contains("base_url = \"https://api.pateway.ai/v1\""));
         assert!(config.contains("name = \"patewayai\""));
         assert!(config.contains("wire_api = \"responses\""));
@@ -1925,7 +1925,7 @@ requires_openai_auth = true
             .expect("Codex sponsor config should be TOML string");
         assert_eq!(codex.name, "PackyCode");
         assert!(codex_config.contains("base_url = \"https://www.packyapi.ai/v1\""));
-        assert!(codex_config.contains("model = \"gpt-6.1-sol\""));
+        assert!(codex_config.contains("model = \"gpt-6.2-sol\""));
         assert!(codex_config.contains("wire_api = \"responses\""));
         assert_eq!(
             codex
@@ -2077,7 +2077,7 @@ requires_openai_auth = true
         let codex_config = codex.settings_config["config"]
             .as_str()
             .expect("OpenModel Codex config should be TOML");
-        assert!(codex_config.contains("model = \"gpt-6.1-sol\""));
+        assert!(codex_config.contains("model = \"gpt-6.2-sol\""));
         assert!(codex_config.contains("base_url = \"https://api.openmodel.ai/v1\""));
         assert!(codex_config.contains("wire_api = \"responses\""));
         assert!(codex_config.contains("requires_openai_auth = true"));
@@ -4337,7 +4337,7 @@ fn prompt_codex_config(current: Option<&Value>, provider_name: &str) -> Result<V
     let model = if let Some(current) = current_model.as_deref() {
         Text::new(&format!("{}:", texts::model_label()))
             .with_initial_value(current)
-            .with_help_message("Model name (e.g., gpt-6.1-sol, o3)")
+            .with_help_message("Model name (e.g., gpt-6.2-sol, o3)")
             .prompt()
             .map_err(|e| AppError::Message(texts::input_failed_error(&e.to_string())))?
     } else {

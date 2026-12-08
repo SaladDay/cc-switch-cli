@@ -1,13 +1,13 @@
 {
   "claude": {
     "env": {
-      "ANTHROPIC_BASE_URL": "https://api.88api.ai",
+      "ANTHROPIC_BASE_URL": "https://api.88api.net",
       "ANTHROPIC_AUTH_TOKEN": ""
     }
   },
   "gemini": {
     "env": {
-      "GOOGLE_GEMINI_BASE_URL": "https://api.88api.ai",
+      "GOOGLE_GEMINI_BASE_URL": "https://api.88api.net",
       "GEMINI_API_KEY": "",
       "GEMINI_MODEL": "gemini-3.8-flash"
     }
@@ -16,7 +16,7 @@
     "npm": "@ai-sdk/anthropic",
     "name": "88API",
     "options": {
-      "baseURL": "https://api.88api.ai/v1",
+      "baseURL": "https://api.88api.net/v1",
       "apiKey": "",
       "setCacheKey": true
     },
@@ -92,7 +92,7 @@
     }
   },
   "openclaw": {
-    "baseUrl": "https://api.88api.ai",
+    "baseUrl": "https://api.88api.net",
     "apiKey": "",
     "api": "anthropic-messages",
     "models": [
@@ -144,7 +144,7 @@
   },
   "hermes": {
     "name": "88api",
-    "base_url": "https://api.88api.ai",
+    "base_url": "https://api.88api.net",
     "api_key": "",
     "api_mode": "anthropic_messages",
     "models": [
@@ -172,7 +172,7 @@
   },
   "pi": {
     "name": "88API",
-    "baseUrl": "https://api.88api.ai",
+    "baseUrl": "https://api.88api.net",
     "api": "anthropic-messages",
     "apiKey": "",
     "models": [

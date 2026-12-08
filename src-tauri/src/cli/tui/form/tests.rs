@@ -549,7 +549,7 @@ fn provider_add_form_codex_builtin_presets_match_upstream_fields() {
             "OpenRouter",
             "openrouter",
             "https://openrouter.ai/api/v1",
-            "openai/gpt-6.1-sol",
+            "openai/gpt-6.2-sol",
             "openai_responses",
             0,
         ),
@@ -633,7 +633,7 @@ fn provider_add_form_codex_builtin_presets_match_upstream_fields() {
 fn qiniu_and_fenno_templates_keep_distinct_models_in_cli_and_tui() {
     for (label, template, model) in [
         ("Qiniu", ProviderAddTemplate::Qiniu, "gpt-6-astra"),
-        ("FennoAI", ProviderAddTemplate::Fenno, "gpt-6.1-sol"),
+        ("FennoAI", ProviderAddTemplate::Fenno, "gpt-6.2-sol"),
     ] {
         for app in [
             AppType::Codex,
@@ -844,10 +844,10 @@ fn provider_add_form_codex_oauth_template_matches_upstream_contract() {
         form.claude_api_format,
         crate::cli::tui::form::ClaudeApiFormat::OpenAiResponses
     );
-    assert_eq!(form.claude_model.value, "gpt-6.1-sol");
+    assert_eq!(form.claude_model.value, "gpt-6.2-sol");
     assert_eq!(form.claude_haiku_model.value, "gpt-6-luna");
-    assert_eq!(form.claude_sonnet_model.value, "gpt-6.1-sol");
-    assert_eq!(form.claude_opus_model.value, "gpt-6.1-sol");
+    assert_eq!(form.claude_sonnet_model.value, "gpt-6.2-sol");
+    assert_eq!(form.claude_opus_model.value, "gpt-6.2-sol");
     assert!(!form.codex_fast_mode);
     assert!(form.claude_hide_attribution);
 
@@ -1122,7 +1122,7 @@ fn provider_add_form_dds_template_codex_sets_base_url_and_partner_meta() {
         .as_str()
         .expect("settingsConfig.config should be string");
     assert!(cfg.contains("base_url = \"https://www.ddshub.cc\""));
-    assert!(cfg.contains("model = \"gpt-6.1-sol\""));
+    assert!(cfg.contains("model = \"gpt-6.2-sol\""));
     assert!(cfg.contains("wire_api = \"responses\""));
     assert!(cfg.contains("requires_openai_auth = true"));
     let meta = provider["meta"]
@@ -1389,7 +1389,7 @@ fn provider_add_form_runapi_template_codex_sets_v1_base_url() {
     assert!(cfg.contains("[model_providers.custom]"));
     assert!(cfg.contains("name = \"RunAPI\""));
     assert!(cfg.contains("base_url = \"https://runapi.co/v1\""));
-    assert!(cfg.contains("model = \"gpt-6.1-sol\""));
+    assert!(cfg.contains("model = \"gpt-6.2-sol\""));
     assert!(cfg.contains("wire_api = \"responses\""));
     assert_eq!(provider["meta"]["partnerPromotionKey"], "runapi");
 }
@@ -2865,7 +2865,7 @@ fn provider_add_form_aicodemirror_template_codex_preserves_third_party_auth_beha
         .as_str()
         .expect("settingsConfig.config should be string");
     assert!(cfg.contains("base_url = \"https://api.aicodemirror.ai/api/codex/backend-api/codex\""));
-    assert!(cfg.contains("model = \"gpt-6.1-sol\""));
+    assert!(cfg.contains("model = \"gpt-6.2-sol\""));
     assert!(cfg.contains("wire_api = \"responses\""));
     assert!(cfg.contains("requires_openai_auth = true"));
     assert!(form.codex_api_key.value.is_empty());
@@ -2890,7 +2890,7 @@ fn provider_add_form_codex_custom_defaults_to_upstream_model() {
     let form = ProviderAddFormState::new(AppType::Codex);
 
     assert_eq!(form.codex_base_url.value, "");
-    assert_eq!(form.codex_model.value, "gpt-6.1-sol");
+    assert_eq!(form.codex_model.value, "gpt-6.2-sol");
 }
 
 #[test]
@@ -7768,7 +7768,7 @@ fn api88_claude_key_and_pi_catalog_survive_form_save() {
     pi.apply_template(template_index_by_label(AppType::Pi, "88API"), &[]);
     let saved = pi.to_provider_json_value();
     assert_eq!(saved["id"], "cc-switch-88api");
-    assert_eq!(saved["settingsConfig"]["baseUrl"], "https://api.88api.ai");
+    assert_eq!(saved["settingsConfig"]["baseUrl"], "https://api.88api.net");
     assert_eq!(saved["settingsConfig"]["api"], "anthropic-messages");
     assert_eq!(
         saved["settingsConfig"]["models"].as_array().unwrap().len(),
@@ -7780,7 +7780,7 @@ fn api88_claude_key_and_pi_catalog_survive_form_save() {
     );
     assert_eq!(
         crate::provider_preset_sponsors::API88.register_url,
-        "https://88api.ai/sign-up?aff=TeNl"
+        "https://88api.net/sign-up?aff=TeNl"
     );
 }
 
