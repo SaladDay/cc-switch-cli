@@ -1926,16 +1926,22 @@ impl Database {
         Ok(())
     }
 
-    /// 插入默认模型定价数据
     /// 格式: (model_id, display_name, input, output, cache_read, cache_creation)
     /// 注意: model_id 使用短横线格式（如 claude-haiku-4-5），与 API 返回的模型名称标准化后一致
-    fn seed_model_pricing(conn: &Connection) -> Result<(), AppError> {
+    const DEFAULT_MODEL_PRICING_DATA: &'static [(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    )] = {
         macro_rules! rows {
             ($($id:expr, $name:expr, $in:expr, $out:expr, $cr:expr, $cc:expr;)*) => {
                 &[$(($id, $name, $in, $out, $cr, $cc)),*]
             };
         }
-        let pricing_data: &[(&str, &str, &str, &str, &str, &str)] = rows! {
+        rows! {
             "claude-fable-5-2", "Claude Fable 5.2", "8", "40", "0.20", "10";
             "claude-fable-5-1", "Claude Fable 5.1", "10", "50", "0.25", "12.50";
             "claude-mythos-5-1", "Claude Mythos 5.1", "10", "50", "0.25", "12.50";
@@ -2181,7 +2187,11 @@ impl Database {
             "mimo-v2.6-pro", "MiMo V2.6 Pro", "0.435", "0.87", "0.0036", "0";
             "mimo-v2.6-flash", "MiMo V2.6 Flash", "0.14", "0.28", "0.0028", "0";
             "mimo-v2.6-pro-ultraspeed", "MiMo V2.6 Pro UltraSpeed", "4.35", "8.7", "0.036", "0";
-        };
+        }
+    };
+
+    fn seed_model_pricing(conn: &Connection) -> Result<(), AppError> {
+        let pricing_data = Self::DEFAULT_MODEL_PRICING_DATA;
 
         let mut stmt = conn
             .prepare(
@@ -2207,13 +2217,24 @@ impl Database {
         Ok(())
     }
 
-    fn repair_current_model_pricing(conn: &Connection) -> Result<(), AppError> {
+    const DEFAULT_MODEL_PRICING_FIXES: &'static [(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    )] = {
         macro_rules! fixes {
             ($($id:expr, $name:expr, $in:expr, $out:expr, $cr:expr, $cc:expr => $oin:expr, $oout:expr, $ocr:expr, $occ:expr;)*) => {
                 &[$(($id, $name, $in, $out, $cr, $cc, $oin, $oout, $ocr, $occ)),*]
             };
         }
-        let pricing_fixes: &[(&str, &str, &str, &str, &str, &str, &str, &str, &str, &str)] = fixes! {
+        fixes! {
             "kimi-k3", "Kimi K3", "3.00", "15.00", "0.30", "3.00" => "3.00", "15.00", "0.30", "0";
             "k3", "Kimi K3", "3.00", "15.00", "0.30", "3.00" => "3.00", "15.00", "0.30", "0";
             "step-5-preview", "Step 5 Preview", "0.98", "2.80", "0.10", "0" => "0.98", "2.80", "0.05", "0";
@@ -2277,7 +2298,11 @@ impl Database {
             "deepseek-v4-pro", "DeepSeek V4 Pro", "1.32", "3.96", "0.044", "0" => "0.3", "1.2", "0.006", "0";
             "mimo-v2.5", "MiMo V2.5", "0.14", "0.28", "0.0028", "0" => "0.14", "0.29", "0.0028", "0";
             "o3-mini", "OpenAI o3-mini", "1.10", "4.40", "0.55", "0" => "0.55", "2.20", "0.55", "0";
-        };
+        }
+    };
+
+    fn repair_current_model_pricing(conn: &Connection) -> Result<(), AppError> {
+        let pricing_fixes = Self::DEFAULT_MODEL_PRICING_FIXES;
 
         let mut stmt = conn
             .prepare(
@@ -2323,6 +2348,70 @@ impl Database {
         }
 
         Ok(())
+    }
+
+    fn model_pricing_catalog_fingerprint() -> String {
+        let mut hash = 0xcbf29ce484222325_u64;
+        let mix = |hash: &mut u64, bytes: &[u8]| {
+            for &byte in bytes {
+                *hash ^= u64::from(byte);
+                *hash = hash.wrapping_mul(0x100000001b3);
+            }
+            *hash ^= 0xff;
+            *hash = hash.wrapping_mul(0x100000001b3);
+        };
+        for (id, name, i, o, cr, cc) in Self::DEFAULT_MODEL_PRICING_DATA {
+            mix(&mut hash, id.as_bytes());
+            mix(&mut hash, name.as_bytes());
+            mix(&mut hash, i.as_bytes());
+            mix(&mut hash, o.as_bytes());
+            mix(&mut hash, cr.as_bytes());
+            mix(&mut hash, cc.as_bytes());
+        }
+        for (id, name, i, o, cr, cc, oi, oo, ocr, occ) in Self::DEFAULT_MODEL_PRICING_FIXES {
+            mix(&mut hash, id.as_bytes());
+            mix(&mut hash, name.as_bytes());
+            mix(&mut hash, i.as_bytes());
+            mix(&mut hash, o.as_bytes());
+            mix(&mut hash, cr.as_bytes());
+            mix(&mut hash, cc.as_bytes());
+            mix(&mut hash, oi.as_bytes());
+            mix(&mut hash, oo.as_bytes());
+            mix(&mut hash, ocr.as_bytes());
+            mix(&mut hash, occ.as_bytes());
+        }
+        format!("v1:{hash:016x}")
+    }
+
+    pub(crate) fn ensure_model_pricing_seeded_if_needed(&self) -> Result<bool, AppError> {
+        const SEED_FINGERPRINT_KEY: &str = "model_pricing_seed_fingerprint";
+        let conn = lock_conn!(self.conn);
+        let expected = Self::model_pricing_catalog_fingerprint();
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [SEED_FINGERPRINT_KEY],
+                |row| row.get(0),
+            )
+            .ok();
+        let has_rows = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM model_pricing LIMIT 1)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        if has_rows && stored.as_deref() == Some(expected.as_str()) {
+            return Ok(false);
+        }
+        Self::ensure_model_pricing_seeded_on_conn(&conn)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            rusqlite::params![SEED_FINGERPRINT_KEY, expected],
+        )
+        .map_err(|e| AppError::Database(format!("写入模型定价种子指纹失败: {e}")))?;
+        Ok(true)
     }
 
     /// 确保模型定价表具备默认数据

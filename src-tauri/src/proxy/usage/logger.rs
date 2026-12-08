@@ -211,71 +211,135 @@ async fn insert_request_log(
         .unwrap_or(0);
     let input_token_semantics = input_token_semantics_for_app(&context.app_type);
 
-    let conn = match state.db.conn.lock() {
-        Ok(conn) => conn,
-        Err(error) => {
-            log::warn!("record proxy request log failed to lock db: {error}");
-            return;
-        }
+    let db = std::sync::Arc::clone(&state.db);
+    let app_str = context.app_type.as_str().to_string();
+    let provider_id = context.provider.id.clone();
+    let model = model.to_string();
+    let request_model = context.request_model.clone();
+    let pricing_model_val = if cost.is_some() {
+        pricing_model.to_string()
+    } else {
+        String::new()
     };
+    let input_cost_str = cost
+        .as_ref()
+        .map(|value| format_decimal(value.input_cost))
+        .unwrap_or_else(|| "0".to_string());
+    let output_cost_str = cost
+        .as_ref()
+        .map(|value| format_decimal(value.output_cost))
+        .unwrap_or_else(|| "0".to_string());
+    let cache_read_cost_str = cost
+        .as_ref()
+        .map(|value| format_decimal(value.cache_read_cost))
+        .unwrap_or_else(|| "0".to_string());
+    let cache_creation_cost_str = cost
+        .as_ref()
+        .map(|value| format_decimal(value.cache_creation_cost))
+        .unwrap_or_else(|| "0".to_string());
+    let total_cost_str = cost
+        .as_ref()
+        .map(|value| format_decimal(value.total_cost))
+        .unwrap_or_else(|| "0".to_string());
+    let latency_ms = context.latency_ms() as i64;
+    let first_token_ms = first_token_ms.map(|value| value as i64);
+    let session_id = context.session_id.clone();
+    let is_streaming = context.is_streaming as i64;
+    let cost_multiplier = format_decimal(pricing_config.cost_multiplier);
 
-    match conn.execute(
-        "INSERT OR REPLACE INTO proxy_request_logs (
-            request_id, provider_id, app_type, model, request_model, pricing_model,
-            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-            input_token_semantics,
-            input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
-            latency_ms, first_token_ms, status_code, error_message, session_id,
-            provider_type, is_streaming, cost_multiplier, created_at, data_source
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
-        rusqlite::params![
-            request_id,
-            &context.provider.id,
-            context.app_type.as_str(),
-            model,
-            &context.request_model,
-            if cost.is_some() { pricing_model } else { "" },
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_read_tokens,
-            usage.cache_creation_tokens,
-            input_token_semantics,
-            cost.as_ref().map(|value| format_decimal(value.input_cost)).unwrap_or_else(|| "0".to_string()),
-            cost.as_ref().map(|value| format_decimal(value.output_cost)).unwrap_or_else(|| "0".to_string()),
-            cost.as_ref().map(|value| format_decimal(value.cache_read_cost)).unwrap_or_else(|| "0".to_string()),
-            cost.as_ref().map(|value| format_decimal(value.cache_creation_cost)).unwrap_or_else(|| "0".to_string()),
-            cost.as_ref().map(|value| format_decimal(value.total_cost)).unwrap_or_else(|| "0".to_string()),
-            context.latency_ms() as i64,
-            first_token_ms.map(|value| value as i64),
-            status_code as i64,
-            error_message,
-            &context.session_id,
-            Option::<String>::None,
-            context.is_streaming as i64,
-            format_decimal(pricing_config.cost_multiplier),
-            created_at,
-            "proxy",
-        ],
-    ) {
-        Ok(inserted) if inserted > 0 && (200..300).contains(&status_code) => {
-            match crate::services::session_usage::delete_session_logs_covered_by_proxy_log(
-                &conn,
-                context.app_type.as_str(),
-                model,
-                &usage,
-                created_at,
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        let conn = match db.conn.lock() {
+            Ok(conn) => conn,
+            Err(error) => {
+                log::warn!("record proxy request log failed to lock db: {error}");
+                return;
+            }
+        };
+        let tx = match conn.unchecked_transaction() {
+            Ok(tx) => tx,
+            Err(error) => {
+                log::warn!("record proxy request log failed to start tx: {error}");
+                return;
+            }
+        };
+
+        let insert_result = {
+            let mut stmt = match tx.prepare_cached(
+                "INSERT OR REPLACE INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model, pricing_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_token_semantics,
+                    input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
+                    latency_ms, first_token_ms, status_code, error_message, session_id,
+                    provider_type, is_streaming, cost_multiplier, created_at, data_source
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             ) {
-                Ok(deleted) if deleted > 0 => {
-                    log::debug!("removed {deleted} session usage log(s) covered by proxy log");
+                Ok(stmt) => stmt,
+                Err(error) => {
+                    log::warn!("prepare proxy request log insert failed: {error}");
+                    return;
                 }
-                Ok(_) => {}
-                Err(error) => log::warn!("deduplicate proxy/session usage logs failed: {error}"),
+            };
+            stmt.execute(rusqlite::params![
+                request_id,
+                provider_id,
+                app_str,
+                model,
+                request_model,
+                pricing_model_val,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_creation_tokens,
+                input_token_semantics,
+                input_cost_str,
+                output_cost_str,
+                cache_read_cost_str,
+                cache_creation_cost_str,
+                total_cost_str,
+                latency_ms,
+                first_token_ms,
+                status_code as i64,
+                error_message,
+                session_id,
+                Option::<String>::None,
+                is_streaming,
+                cost_multiplier,
+                created_at,
+                "proxy",
+            ])
+        };
+
+        match insert_result {
+            Ok(inserted) if inserted > 0 && (200..300).contains(&status_code) => {
+                match crate::services::session_usage::delete_session_logs_covered_by_proxy_log(
+                    &tx,
+                    &app_str,
+                    &model,
+                    &usage,
+                    created_at,
+                ) {
+                    Ok(deleted) if deleted > 0 => {
+                        log::debug!("removed {deleted} session usage log(s) covered by proxy log");
+                    }
+                    Ok(_) => {}
+                    Err(error) => log::warn!("deduplicate proxy/session usage logs failed: {error}"),
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                log::warn!("record proxy request log failed: {error}");
+                return;
             }
         }
-        Ok(_) => {}
-        Err(error) => {
-            log::warn!("record proxy request log failed: {error}");
+
+        if let Err(error) = tx.commit() {
+            log::warn!("commit proxy request log failed: {error}");
         }
+    })
+    .await
+    {
+        log::warn!("proxy request log task panicked or cancelled: {error}");
     }
 }
 

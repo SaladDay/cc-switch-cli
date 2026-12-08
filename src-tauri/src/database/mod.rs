@@ -704,8 +704,8 @@ impl Database {
         if let Err(err) = db.ensure_incremental_auto_vacuum() {
             log::warn!("Failed to ensure incremental auto-vacuum: {err}");
         }
-        db.ensure_model_pricing_seeded()?;
-        db.run_usage_maintenance("startup");
+        let pricing_seeded = db.ensure_model_pricing_seeded_if_needed()?;
+        db.run_usage_maintenance_if_due("startup", pricing_seeded);
 
         drop(migration_sync_guard);
 
@@ -882,7 +882,25 @@ impl Database {
         })
     }
 
+    fn run_usage_maintenance_if_due(&self, context: &str, force: bool) {
+        const LAST_RUN_KEY: &str = "usage_maintenance_last_run_at";
+        let now = chrono::Utc::now().timestamp();
+        let interval = i64::try_from(USAGE_MAINTENANCE_INTERVAL_SECS).unwrap_or(i64::MAX);
+        if !force {
+            if let Ok(Some(raw)) = self.get_setting(LAST_RUN_KEY) {
+                if let Ok(last_run) = raw.trim().parse::<i64>() {
+                    if now >= last_run && (now - last_run) < interval {
+                        return;
+                    }
+                }
+            }
+        }
+        self.run_usage_maintenance(context);
+        let _ = self.set_setting(LAST_RUN_KEY, &now.to_string());
+    }
+
     fn run_usage_maintenance(&self, context: &str) {
+        let now = chrono::Utc::now().timestamp();
         match self.backfill_missing_usage_costs() {
             Ok(updated) if updated > 0 => {
                 log::info!("Usage maintenance backfilled costs ({context}): updated={updated}");
@@ -914,6 +932,7 @@ impl Database {
                 log::warn!("Usage maintenance rollup_and_prune failed ({context}): {error}")
             }
         }
+        let _ = self.set_setting("usage_maintenance_last_run_at", &now.to_string());
     }
 }
 
