@@ -20,17 +20,17 @@ pub(crate) const API88: SponsorProviderPreset = SponsorProviderPreset {
     id: "88api",
     provider_name: "88API",
     chip_label: "* 88API",
-    website_url: "https://88api.ai",
-    register_url: "https://88api.ai/sign-up?aff=TeNl",
+    website_url: "https://88api.net",
+    register_url: "https://88api.net/sign-up?aff=TeNl",
     promo_code: "",
     partner_promotion_key: "88api",
     claude_api_key_field: ClaudeApiKeyField::AuthToken,
-    claude_base_url: "https://api.88api.ai",
-    codex_base_url: "https://api.88api.ai/v1",
-    gemini_base_url: "https://api.88api.ai",
-    opencode_base_url: "https://api.88api.ai/v1",
-    openclaw_base_url: "https://api.88api.ai",
-    hermes_base_url: "https://api.88api.ai",
+    claude_base_url: "https://api.88api.net",
+    codex_base_url: "https://api.88api.net/v1",
+    gemini_base_url: "https://api.88api.net",
+    opencode_base_url: "https://api.88api.net/v1",
+    openclaw_base_url: "https://api.88api.net",
+    hermes_base_url: "https://api.88api.net",
 };
 
 // Protocol endpoints: https://docs.apimart.ai/cn
@@ -466,8 +466,8 @@ mod tests {
 
     #[test]
     fn api88_presets_match_contract() {
-        assert_eq!(API88.register_url, "https://88api.ai/sign-up?aff=TeNl");
-        assert_eq!(API88.codex_base_url, "https://api.88api.ai/v1");
+        assert_eq!(API88.register_url, "https://88api.net/sign-up?aff=TeNl");
+        assert_eq!(API88.codex_base_url, "https://api.88api.net/v1");
         for app_type in [
             AppType::Claude,
             AppType::Gemini,
