@@ -7,16 +7,32 @@ All notable changes to CC Switch CLI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [5.12.0] - 2026-12-08
+
+### Added
+
+- **Windows / Installer**: Add Windows PowerShell installer (`install.ps1`). Includes [#579](https://github.com/SaladDay/cc-switch-cli/pull/579).
+- **Windows / Start**: Support `cc-switch start` on Windows. Includes [#580](https://github.com/SaladDay/cc-switch-cli/pull/580).
+- **Sponsors**: Add Proxy-Seller as the fourth README sponsor across English, Chinese and Japanese documentation.
+
+### Changed
+
+- **Upstream Backend & Database Compatibility (Schema v27–v31)**: Align backend logic, security hardening and database migrations through schema v31 with CC Switch desktop v4.0.34 through v4.0.50, preserving upstream MCP/Skills flags (`enabled_qoder`, CodeBuddy, ZCode) and Antigravity `proxy_config` rows across migrations and WebDAV/S3 round-trips. Align skill repo host handling for non-GitHub rows and keep existing custom prices intact. Includes [#578](https://github.com/SaladDay/cc-switch-cli/pull/578), [#581](https://github.com/SaladDay/cc-switch-cli/pull/581), [#594](https://github.com/SaladDay/cc-switch-cli/pull/594) and [#602](https://github.com/SaladDay/cc-switch-cli/pull/602), addressing [#576](https://github.com/SaladDay/cc-switch-cli/issues/576).
+- **Performance**: Eliminate `O(N^2)` SSE buffer drains (`iter_sse_blocks` / amortized compaction), add coherent in-memory `model_pricing` snapshot caching with SQLite hook/version invalidation, and switch i18n language lookup to lock-free `AtomicU8`. Includes [#603](https://github.com/SaladDay/cc-switch-cli/pull/603).
+- **Presets / Sponsors**: Migrate 88API website, signup (`aff=TeNl`) and API base URLs to `88api.net` / `api.88api.net`, and bump relay/aggregator default GPT model to `gpt-6.2-sol` (retaining historical `gpt-6.1-sol` pricing seeds). Includes [#609](https://github.com/SaladDay/cc-switch-cli/pull/609).
+- **Codebase & Verification**: Collapse i18n/schema boilerplate and eliminate all `--all-targets` warnings ([#605](https://github.com/SaladDay/cc-switch-cli/pull/605)), add 22 deterministic shrinking property tests ([#606](https://github.com/SaladDay/cc-switch-cli/pull/606)), add 10 Z3 SMT-LIB2 formal invariant specifications with Rust counterexample reproductions ([#607](https://github.com/SaladDay/cc-switch-cli/pull/607)), and prune agent instructions via blinded ablation with CI invariant checks ([#601](https://github.com/SaladDay/cc-switch-cli/pull/601)).
 
 ### Fixed
 
-- **Database / Compatibility**: Support upstream database schemas 27 through 30 for local startup and WebDAV/S3 restore, including snapshots from CC Switch desktop v4.0.34 through v4.0.46, fixing `Remote database schema is too new (30); this app supports up to 27`. Schema 28 adds CodeBuddy MCP/Skills enablement flags, schema 29 adds ZCode flags, and schema 30 rebuilds `proxy_config` so Antigravity can have its own row. Preserve these upstream columns and the Antigravity proxy row through migrations, CLI edits and sync round-trips. As upstream does, adding a GitHub repository with the same owner/name as a synced non-GitHub repository replaces it, a GitHub install no longer reuses a non-GitHub skill with the same name, and synced non-GitHub repositories stop the CLI from re-adding the default repositories. Addresses [#576](https://github.com/SaladDay/cc-switch-cli/issues/576).
+- **WebDAV / S3 / Skills Sync**: Retry idempotent WebDAV `PUT` once after an incomplete HTTP response, scale transfer timeouts dynamically with 120s idle stall detection, surface underlying transport error causes, tolerate `MKCOL 400`, preserve safe Unix executable permissions in `skills.zip`, skip unresolvable symlinks during archive/backup, and keep pre-import recovery snapshots when rollback fails. Includes [#608](https://github.com/SaladDay/cc-switch-cli/pull/608).
+- **Proxy & Protocol Translation**: Preserve `max` reasoning effort for supported GPT models ([#586](https://github.com/SaladDay/cc-switch-cli/pull/586)), extract GitHub Copilot `reasoning_text` in Chat-to-Responses conversion ([#608](https://github.com/SaladDay/cc-switch-cli/pull/608)), harden `usage_script`/SQL import/upstream/browser guards, and align streaming/SSE framing, Gemini schema translation and model-pricing cleanup idempotency ([#602](https://github.com/SaladDay/cc-switch-cli/pull/602), [#606](https://github.com/SaladDay/cc-switch-cli/pull/606)).
+- **Codex / Start / Quota**: Advertise Codex OAuth client version `0.169.0` for GPT-6.2 ([#573](https://github.com/SaladDay/cc-switch-cli/pull/573)), neutralize missing global Claude keys during temporary `start` launches ([#584](https://github.com/SaladDay/cc-switch-cli/pull/584)), recognize the OpenCode Go inference URL ([#569](https://github.com/SaladDay/cc-switch-cli/pull/569)), normalize bare/empty entries in provider model fetching ([#608](https://github.com/SaladDay/cc-switch-cli/pull/608)), and isolate unit/integration tests from the real home directory ([#582](https://github.com/SaladDay/cc-switch-cli/pull/582), [#593](https://github.com/SaladDay/cc-switch-cli/pull/593)).
 
 ### Upgrade notes
 
-- Upgrade all CLI devices and containers before sharing a schema-30 database. CLI v5.11.4 and earlier cannot open the upgraded database. Databases newer than schema 30 are still rejected.
-- This release adds database compatibility, not CodeBuddy or ZCode management in the CLI, and not GitLab skill repository management.
+- Upgrade all CLI devices and containers before sharing a schema-31 database. CLI v5.11.4 and earlier cannot open it. Databases newer than schema 31 remain rejected.
+- Schema compatibility preserves upstream columns for desktop-only apps (Antigravity, CodeBuddy, ZCode, Qoder) without adding CLI management for those apps.
+- Run `cc-switch update`, or use `brew upgrade cc-switch-cli` for Homebrew installations once the formula is updated.
 
 ## [5.11.4] - 2026-11-17
 
