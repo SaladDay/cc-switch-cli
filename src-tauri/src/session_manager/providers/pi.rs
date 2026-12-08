@@ -307,7 +307,7 @@ fn stream_sessions_from_resolution_cancellable(
             }
         },
         |_| true,
-        cache::stat_target,
+        cache::stat_target_strict,
         move |on_target, cancel| {
             visit_session_targets_cancellable(&root, layout, on_target, cancel)
         },

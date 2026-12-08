@@ -15,6 +15,7 @@ pub const TITLE_MAX_CHARS: usize = 80;
 /// run concurrently, so these limits also bound aggregate transient memory.
 pub(crate) const MAX_METADATA_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_METADATA_LINE_BYTES: usize = 256 * 1024;
+const FAST_HEAD_TAIL_PROBE_BYTES: usize = 32 * 1024;
 
 pub(crate) fn file_modified_ms(path: &Path) -> Option<i64> {
     std::fs::metadata(path)
@@ -26,8 +27,107 @@ pub(crate) fn file_modified_ms(path: &Path) -> Option<i64> {
         .and_then(|duration| i64::try_from(duration.as_millis()).ok())
 }
 
-/// Bounded head/tail reader for authoritative metadata scans. It never retains
-/// more than two fixed windows even if a JSONL record itself is enormous.
+fn head_slice_end(bytes: &[u8], hit_eof: bool, head_n: usize) -> usize {
+    if head_n == 0 {
+        return 0;
+    }
+    let complete_end = if hit_eof || bytes.ends_with(b"\n") {
+        bytes.len()
+    } else {
+        bytes
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |idx| idx + 1)
+    };
+    let complete = &bytes[..complete_end];
+    let mut lines_found = 0usize;
+    for (idx, &b) in complete.iter().enumerate() {
+        if b == b'\n' {
+            lines_found += 1;
+            if lines_found == head_n {
+                return idx + 1;
+            }
+        }
+    }
+    complete_end
+}
+
+fn collect_head_lines(bytes: &[u8], hit_eof: bool, head_n: usize) -> Vec<String> {
+    let end = head_slice_end(bytes, hit_eof, head_n);
+    if end == 0 {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&bytes[..end])
+        .lines()
+        .take(head_n)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn count_complete_lines(bytes: &[u8], hit_eof: bool) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    if hit_eof && !bytes.ends_with(b"\n") {
+        newlines + 1
+    } else {
+        newlines
+    }
+}
+
+fn collect_tail_lines(bytes: &[u8], seek_pos: u64, tail_n: usize) -> Vec<String> {
+    if tail_n == 0 || bytes.is_empty() {
+        return Vec::new();
+    }
+    let complete_slice = if seek_pos > 0 {
+        if let Some(first_nl) = bytes.iter().position(|&b| b == b'\n') {
+            &bytes[first_nl + 1..]
+        } else {
+            return Vec::new();
+        }
+    } else {
+        bytes
+    };
+    if complete_slice.is_empty() {
+        return Vec::new();
+    }
+    // Match `str::lines()` semantics: at most one trailing `\n` / `\r\n` terminates the last line.
+    let scan_end = if complete_slice.ends_with(b"\r\n") {
+        complete_slice.len() - 2
+    } else if complete_slice.ends_with(b"\n") {
+        complete_slice.len() - 1
+    } else {
+        complete_slice.len()
+    };
+    let mut lines_needed = tail_n;
+    let mut start = 0usize;
+    let mut idx = scan_end;
+    while idx > 0 {
+        idx -= 1;
+        if complete_slice[idx] == b'\n' {
+            lines_needed -= 1;
+            if lines_needed == 0 {
+                start = idx + 1;
+                break;
+            }
+        }
+    }
+    let lines: Vec<String> = String::from_utf8_lossy(&complete_slice[start..])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let skip = lines.len().saturating_sub(tail_n);
+    if skip == 0 {
+        lines
+    } else {
+        lines.into_iter().skip(skip).collect()
+    }
+}
+
+/// Bounded head/tail reader for authoritative metadata scans. Files up to
+/// `MAX_METADATA_LINE_BYTES` are read in one pass; larger files probe a 32 KiB
+/// head/tail window first and fall back to the 256 KiB ceiling only when needed.
 pub(crate) fn read_head_tail_lines_bounded(
     path: &Path,
     head_n: usize,
@@ -35,36 +135,79 @@ pub(crate) fn read_head_tail_lines_bounded(
 ) -> io::Result<(Vec<String>, Vec<String>)> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
+    if head_n == 0 && tail_n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let window = MAX_METADATA_LINE_BYTES as u64;
-
-    let mut head_bytes = Vec::with_capacity(MAX_METADATA_LINE_BYTES);
-    (&mut file).take(window).read_to_end(&mut head_bytes)?;
-    if file_len > window && head_bytes.last().copied() != Some(b'\n') {
-        if let Some(last_newline) = head_bytes.iter().rposition(|byte| *byte == b'\n') {
-            head_bytes.truncate(last_newline + 1);
-        } else {
-            head_bytes.clear();
+    if file_len <= window {
+        let mut buf = Vec::with_capacity((file_len as usize).saturating_add(1));
+        (&mut file).take(window + 1).read_to_end(&mut buf)?;
+        let hit_eof = buf.len() <= MAX_METADATA_LINE_BYTES;
+        if !hit_eof {
+            buf.truncate(MAX_METADATA_LINE_BYTES);
         }
+        let head = collect_head_lines(&buf, hit_eof, head_n);
+        if hit_eof {
+            let tail = collect_tail_lines(&buf, 0, tail_n);
+            return Ok((head, tail));
+        }
+        // File grew beyond `window` between `metadata()` and reading.
+        let tail_len = file.metadata()?.len().max(file_len);
+        let seek_pos = tail_len.saturating_sub(window);
+        file.seek(SeekFrom::Start(seek_pos))?;
+        let mut tail_bytes = Vec::with_capacity(MAX_METADATA_LINE_BYTES);
+        file.take(window).read_to_end(&mut tail_bytes)?;
+        let tail = collect_tail_lines(&tail_bytes, seek_pos, tail_n);
+        return Ok((head, tail));
     }
-    let head = String::from_utf8_lossy(&head_bytes)
-        .lines()
-        .take(head_n)
-        .map(str::to_owned)
-        .collect();
 
-    let seek_pos = file_len.saturating_sub(window);
-    file.seek(SeekFrom::Start(seek_pos))?;
-    let mut tail_bytes = Vec::with_capacity(MAX_METADATA_LINE_BYTES);
-    file.take(window).read_to_end(&mut tail_bytes)?;
-    let mut tail_lines = String::from_utf8_lossy(&tail_bytes)
-        .lines()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    if seek_pos > 0 && !tail_bytes.starts_with(b"\n") && !tail_lines.is_empty() {
-        tail_lines.remove(0);
-    }
-    let tail_from = tail_lines.len().saturating_sub(tail_n);
-    let tail = tail_lines.into_iter().skip(tail_from).collect();
+    let head = if head_n == 0 {
+        Vec::new()
+    } else {
+        let mut head_bytes = Vec::with_capacity(FAST_HEAD_TAIL_PROBE_BYTES);
+        (&mut file)
+            .take(FAST_HEAD_TAIL_PROBE_BYTES as u64)
+            .read_to_end(&mut head_bytes)?;
+        let mut hit_eof = head_bytes.len() < FAST_HEAD_TAIL_PROBE_BYTES;
+        if !hit_eof && count_complete_lines(&head_bytes, false) < head_n {
+            let remaining = MAX_METADATA_LINE_BYTES.saturating_sub(head_bytes.len());
+            if remaining > 0 {
+                head_bytes.reserve(remaining);
+                let prev_len = head_bytes.len();
+                (&mut file)
+                    .take(remaining as u64)
+                    .read_to_end(&mut head_bytes)?;
+                hit_eof = head_bytes.len() - prev_len < remaining;
+            }
+        }
+        collect_head_lines(&head_bytes, hit_eof, head_n)
+    };
+
+    let tail = if tail_n == 0 {
+        Vec::new()
+    } else {
+        let probe_window = FAST_HEAD_TAIL_PROBE_BYTES as u64;
+        let fast_seek = file_len.saturating_sub(probe_window);
+        file.seek(SeekFrom::Start(fast_seek))?;
+        let mut tail_bytes = Vec::with_capacity(FAST_HEAD_TAIL_PROBE_BYTES);
+        (&mut file)
+            .take(probe_window + 1)
+            .read_to_end(&mut tail_bytes)?;
+        let fast_tail = collect_tail_lines(&tail_bytes, fast_seek, tail_n);
+        if fast_seek > 0 && fast_tail.len() < tail_n {
+            let seek_pos = file_len.saturating_sub(window);
+            if seek_pos < fast_seek {
+                file.seek(SeekFrom::Start(seek_pos))?;
+                let mut wide_bytes = Vec::with_capacity(MAX_METADATA_LINE_BYTES);
+                file.take(window).read_to_end(&mut wide_bytes)?;
+                collect_tail_lines(&wide_bytes, seek_pos, tail_n)
+            } else {
+                fast_tail
+            }
+        } else {
+            fast_tail
+        }
+    };
     Ok((head, tail))
 }
 
@@ -760,6 +903,71 @@ mod tests {
             checks.load(Ordering::Relaxed) < 10,
             "a detached search should stop after a few fixed-size chunks"
         );
+    }
+
+    #[test]
+    fn read_head_tail_lines_bounded_single_pass_and_fallback_match_full_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Medium file (<= 256 KiB, > 32 KiB) with blank lines and CRLF, single read path.
+        let med_path = dir.path().join("medium.jsonl");
+        {
+            let mut f = File::create(&med_path).expect("create");
+            for i in 0..4_500 {
+                if i % 100 == 0 {
+                    f.write_all(b"\r\n").expect("write");
+                } else {
+                    writeln!(f, "med-{i:05}-{}", "x".repeat(20)).expect("write");
+                }
+            }
+            f.write_all(b"last-no-newline").expect("write");
+        }
+        let all_med: Vec<String> = std::io::BufReader::new(File::open(&med_path).expect("open"))
+            .lines()
+            .map_while(Result::ok)
+            .collect();
+        let (head, tail) = read_head_tail_lines_bounded(&med_path, 8, 12).expect("read");
+        assert_eq!(head, all_med.iter().take(8).cloned().collect::<Vec<_>>());
+        assert_eq!(
+            tail,
+            all_med
+                .iter()
+                .skip(all_med.len().saturating_sub(12))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+
+        // 2. Large file (> 256 KiB) with 48 KiB lines requiring >32 KiB fallback.
+        let wide_path = dir.path().join("wide.jsonl");
+        let wide_payload = "w".repeat(48 * 1024);
+        {
+            let mut f = File::create(&wide_path).expect("create");
+            writeln!(f, "first-{wide_payload}").expect("write");
+            writeln!(f, "second-{wide_payload}").expect("write");
+            for i in 0..10 {
+                writeln!(f, "mid-{i}-{}", "m".repeat(48 * 1024)).expect("write");
+            }
+            writeln!(f, "penult-{wide_payload}").expect("write");
+            writeln!(f, "final-{wide_payload}").expect("write");
+        }
+        let all_wide: Vec<String> = std::io::BufReader::new(File::open(&wide_path).expect("open"))
+            .lines()
+            .map_while(Result::ok)
+            .collect();
+        let (w_head, w_tail) = read_head_tail_lines_bounded(&wide_path, 2, 2).expect("read");
+        assert_eq!(w_head, all_wide[..2]);
+        assert_eq!(w_tail, all_wide[all_wide.len() - 2..]);
+
+        // 3. Oversized single line > 256 KiB produces empty slices safely.
+        let huge_path = dir.path().join("huge.jsonl");
+        {
+            let mut f = File::create(&huge_path).expect("create");
+            f.write_all(&vec![b'z'; MAX_METADATA_LINE_BYTES + 128])
+                .expect("write");
+        }
+        let (h_head, h_tail) = read_head_tail_lines_bounded(&huge_path, 5, 5).expect("read");
+        assert!(h_head.is_empty());
+        assert!(h_tail.is_empty());
     }
 
     #[test]

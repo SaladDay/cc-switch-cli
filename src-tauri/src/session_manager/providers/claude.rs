@@ -47,7 +47,7 @@ pub(crate) fn stream_sessions_cancellable(
             }
         },
         |_| true,
-        cache::stat_target,
+        cache::stat_target_strict,
         move |on_target, cancel| {
             cache::visit_targets_recursive_cancellable(&root, "jsonl", on_target, cancel)
         },
@@ -409,7 +409,9 @@ fn parse_session_lines(
         });
 
     let summary = summary.map(|text| truncate_summary(&text, 160));
-    let fallback_time = file_modified_ms(path);
+    let fallback_time = (created_at.is_none() || last_active_at.is_none())
+        .then(|| file_modified_ms(path))
+        .flatten();
 
     Ok(Some(SessionMeta {
         provider_id: PROVIDER_ID.to_string(),

@@ -258,12 +258,14 @@ pub(crate) fn stream_sessions_cancellable(
     Ok(stats)
 }
 
-fn fingerprint_target(message_root: &Path, path: &Path) -> Option<FileScanTarget> {
-    let mut target = cache::stat_target_strict(path).ok().flatten()?;
+fn fingerprint_target(message_root: &Path, path: &Path) -> std::io::Result<Option<FileScanTarget>> {
+    let Some(mut target) = cache::stat_target_strict(path)? else {
+        return Ok(None);
+    };
     if let Some(stem) = path.file_stem().and_then(|value| value.to_str()) {
-        cache::mix_sibling_into_fingerprint_strict(&mut target, &message_root.join(stem)).ok()?;
+        cache::mix_sibling_into_fingerprint_strict(&mut target, &message_root.join(stem))?;
     }
-    Some(target)
+    Ok(Some(target))
 }
 
 fn open_stream_database() -> Result<Option<Connection>, cache::StreamScanStop> {

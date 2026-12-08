@@ -20,7 +20,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
@@ -30,7 +30,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{SessionMeta, CACHED_PROVIDERS};
-use crate::config::{atomic_write, get_app_config_dir, resolve_config_dir, write_json_file};
+use crate::config::{get_app_config_dir, resolve_config_dir, write_json_file};
 
 /// Rows presented on one logical Sessions page.
 pub(crate) const PAGE_SIZE: usize = 100;
@@ -49,7 +49,7 @@ const GENERATION_LEASE_FILE: &str = ".lease.lock";
 const NAMESPACE_LOCK_FILE: &str = ".namespace.lock";
 const QUERY_ROOT_LOCK_FILE: &str = ".query-root.lock";
 const CLI_ROOT_LOCK_FILE: &str = ".cli-root.lock";
-const DEFAULT_SPILL_ROWS: usize = PAGE_SIZE * 8;
+const DEFAULT_SPILL_ROWS: usize = PAGE_SIZE * 16;
 const DEFAULT_MERGE_FAN_IN: usize = 32;
 const MAX_POINTER_BYTES: u64 = 64 * 1024;
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
@@ -372,7 +372,6 @@ impl Drop for NamespaceCleanup {
                     "namespace quarantine rename did not complete".to_string(),
                 ));
             }
-            sync_directory(&self.namespace_parent)?;
             Ok(batch)
         })();
         match retired {
@@ -433,6 +432,10 @@ impl PagedManifestStore {
         })
     }
 
+    fn is_ephemeral(&self) -> bool {
+        self._namespace_cleanup.is_some()
+    }
+
     /// Start a new build. Starting or cancelling a build is scoped: a refresh
     /// for `claude` does not interrupt a refresh for `codex`.
     pub(crate) fn begin_build(&self, scope: &str) -> Result<PagedManifestBuilder, ManifestError> {
@@ -489,7 +492,7 @@ impl PagedManifestStore {
             options,
             staging_dir,
             owner_lock: Some(owner_lock),
-            buffer: Vec::with_capacity(options.spill_rows.min(DEFAULT_SPILL_ROWS)),
+            buffer: Vec::with_capacity(options.spill_rows.min(PAGE_SIZE)),
             run_levels: Vec::new(),
             next_run_id: 0,
             published: false,
@@ -1065,9 +1068,10 @@ impl PagedManifestStore {
         scope: &str,
         disk: &DiskCoordinator,
     ) -> Result<(), ManifestError> {
+        let sync = !self.is_ephemeral();
         let path = self.coordinator_path(scope);
-        write_json_synced(&path, disk)?;
-        sync_directory(&self.scope_dir(scope))
+        write_json_with_sync(&path, disk, sync)?;
+        sync_directory_if(&self.scope_dir(scope), sync)
     }
 
     fn read_min_readable_epoch_locked(&self, scope: &str) -> Result<u64, ManifestError> {
@@ -1086,14 +1090,16 @@ impl PagedManifestStore {
     }
 
     fn write_read_floor_locked(&self, scope: &str, epoch: u64) -> Result<(), ManifestError> {
-        write_json_synced(
+        let sync = !self.is_ephemeral();
+        write_json_with_sync(
             &self.read_floor_path(scope),
             &ReadFloor {
                 format_version: FORMAT_VERSION,
                 min_readable_epoch: epoch,
             },
+            sync,
         )?;
-        sync_directory(&self.scope_dir(scope))
+        sync_directory_if(&self.scope_dir(scope), sync)
     }
 
     fn record_tombstone_bounded(
@@ -1620,14 +1626,18 @@ impl PagedManifestBuilder {
 
     pub(crate) fn publish(mut self) -> Result<PublishedManifest, ManifestError> {
         self.ensure_persistent_active()?;
-        self.flush_buffer(RunOrder::Identity)?;
-        let identity_run = self.finish_runs(RunOrder::Identity)?;
-        self.build_deduplicated_recency_runs(identity_run)?;
-        let recency_run = self.finish_runs(RunOrder::Recency)?;
-        self.ensure_persistent_active()?;
-
         let tombstones = self.tombstones_for_publish()?;
-        let (total_rows, page_count) = self.write_pages(recency_run, &tombstones)?;
+        let (total_rows, page_count) = if self.run_levels.is_empty() {
+            self.write_pages_in_memory(&tombstones)?
+        } else {
+            self.flush_buffer(RunOrder::Identity)?;
+            let identity_run = self.finish_runs(RunOrder::Identity)?;
+            self.build_deduplicated_recency_runs(identity_run)?;
+            let recency_run = self.finish_runs(RunOrder::Recency)?;
+            self.ensure_persistent_active()?;
+            self.write_pages(recency_run, &tombstones)?
+        };
+        let sync = !self.store.is_ephemeral();
         let header = ManifestHeader {
             format_version: FORMAT_VERSION,
             scan_cache_version: super::cache::SCAN_CACHE_VERSION,
@@ -1640,13 +1650,13 @@ impl PagedManifestBuilder {
             page_count,
         };
         let header_path = self.staging_dir.join(HEADER_FILE);
-        write_json_synced(&header_path, &header)?;
+        write_json_with_sync(&header_path, &header, sync)?;
         #[cfg(test)]
         if let Some(page_index) = self.corrupt_page_before_validation {
             let path = self.staging_dir.join(page_file_name(page_index));
             fs::write(&path, b"not-json").map_err(|error| ManifestError::io(&path, error))?;
         }
-        sync_directory(&self.staging_dir)?;
+        sync_directory_if(&self.staging_dir, sync)?;
 
         // Validate the complete immutable generation while it is still in the
         // owner-leased staging directory. This is intentionally outside both
@@ -1727,7 +1737,7 @@ impl PagedManifestBuilder {
                         "published session manifest could not acquire its reader lease".to_string(),
                     )
                 })?;
-                write_json_synced(&pointer_path, &header)?;
+                write_json_with_sync(&pointer_path, &header, sync)?;
                 pointer_updated = true;
 
                 // Every tombstone that existed at build start was applied
@@ -1737,7 +1747,7 @@ impl PagedManifestBuilder {
                     .retain(|item| item.generation > self.started_delete_generation);
                 self.store
                     .write_disk_coordinator_locked(&self.scope, &disk)?;
-                sync_directory(&self.store.scope_dir(&self.scope))?;
+                sync_directory_if(&self.store.scope_dir(&self.scope), sync)?;
                 Ok(reader)
             })();
             let reader = match publication {
@@ -1934,6 +1944,73 @@ impl PagedManifestBuilder {
         Ok(())
     }
 
+    fn write_pages_in_memory(
+        &mut self,
+        tombstones: &TombstoneSet,
+    ) -> Result<(usize, usize), ManifestError> {
+        let mut raw = std::mem::take(&mut self.buffer);
+        if raw.is_empty() {
+            return Ok((0, 0));
+        }
+        raw.sort_by(compare_identity_then_rows);
+
+        let mut deduped = Vec::with_capacity(raw.len());
+        let mut pending: Option<SessionMeta> = None;
+        for (visited, mut row) in raw.into_iter().enumerate() {
+            if visited.is_multiple_of(1_024) {
+                self.ensure_persistent_active()?;
+            }
+            if !self.identity_row_enrichers.is_empty() {
+                for enricher in &mut self.identity_row_enrichers {
+                    enricher.enrich(&mut row);
+                }
+                let Some(sanitized) = sanitize_manifest_row(row)
+                    .map_err(|error| ManifestError::json(&self.staging_dir, error))?
+                else {
+                    continue;
+                };
+                row = sanitized;
+            }
+            if pending
+                .as_ref()
+                .is_some_and(|previous| same_identity(previous, &row))
+            {
+                continue;
+            }
+            if let Some(previous) = pending.replace(row) {
+                if !tombstones.contains(&previous) {
+                    deduped.push(previous);
+                }
+            }
+        }
+        if let Some(last) = pending {
+            if !tombstones.contains(&last) {
+                deduped.push(last);
+            }
+        }
+        if deduped.is_empty() {
+            return Ok((0, 0));
+        }
+
+        deduped.sort_by(compare_rows);
+        let total_rows = deduped.len();
+        let mut page_index = 0usize;
+        let mut page_rows = Vec::with_capacity(PAGE_SIZE);
+        for row in deduped {
+            page_rows.push(row);
+            if page_rows.len() == PAGE_SIZE {
+                self.write_page(page_index, std::mem::take(&mut page_rows))?;
+                page_rows = Vec::with_capacity(PAGE_SIZE);
+                page_index = page_index.saturating_add(1);
+            }
+        }
+        if !page_rows.is_empty() {
+            self.write_page(page_index, page_rows)?;
+            page_index = page_index.saturating_add(1);
+        }
+        Ok((total_rows, page_index))
+    }
+
     fn write_pages(
         &mut self,
         run_path: Option<PathBuf>,
@@ -2004,14 +2081,13 @@ impl PagedManifestBuilder {
             page_index,
             rows,
         };
-        let bytes =
-            serde_json::to_vec_pretty(&page).map_err(|error| ManifestError::json(&path, error))?;
+        let bytes = serde_json::to_vec(&page).map_err(|error| ManifestError::json(&path, error))?;
         if bytes.len() as u64 > MAX_PAGE_BYTES {
             return Err(ManifestError::Corrupt(format!(
                 "page {page_index} exceeds the cache write limit"
             )));
         }
-        write_bytes_synced(&path, &bytes)
+        write_staged_bytes(&path, &bytes, !self.store.is_ephemeral())
     }
 
     fn next_run_path(&mut self, kind: &str) -> PathBuf {
@@ -2733,23 +2809,57 @@ fn open_lock_file(path: &Path) -> Result<File, ManifestError> {
     Ok(file)
 }
 
-fn write_json_synced<T: Serialize>(path: &Path, value: &T) -> Result<(), ManifestError> {
+fn write_json_with_sync<T: Serialize>(
+    path: &Path,
+    value: &T,
+    sync: bool,
+) -> Result<(), ManifestError> {
     write_json_file(path, value).map_err(|error| ManifestError::Corrupt(error.to_string()))?;
-    sync_private_file(path)
+    set_private_permissions(path)?;
+    if sync {
+        sync_file_only(path)?;
+    }
+    Ok(())
 }
 
-fn write_bytes_synced(path: &Path, bytes: &[u8]) -> Result<(), ManifestError> {
-    atomic_write(path, bytes).map_err(|error| ManifestError::Corrupt(error.to_string()))?;
-    sync_private_file(path)
+fn write_staged_bytes(path: &Path, bytes: &[u8], sync: bool) -> Result<(), ManifestError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| ManifestError::io(path, error))?;
+    file.write_all(bytes)
+        .map_err(|error| ManifestError::io(path, error))?;
+    set_private_permissions(path)?;
+    if sync {
+        file.sync_all()
+            .map_err(|error| ManifestError::io(path, error))?;
+    }
+    Ok(())
 }
 
-fn sync_private_file(path: &Path) -> Result<(), ManifestError> {
+fn write_json_synced<T: Serialize>(path: &Path, value: &T) -> Result<(), ManifestError> {
+    write_json_with_sync(path, value, true)
+}
+
+fn set_private_permissions(path: &Path) -> Result<(), ManifestError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .map_err(|error| ManifestError::io(path, error))?;
     }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn sync_file_only(path: &Path) -> Result<(), ManifestError> {
     // Windows FlushFileBuffers requires a handle with write access.
     #[cfg(windows)]
     let file = fs::OpenOptions::new().write(true).open(path);
@@ -2759,7 +2869,15 @@ fn sync_private_file(path: &Path) -> Result<(), ManifestError> {
         .map_err(|error| ManifestError::io(path, error))
 }
 
-fn sync_directory(path: &Path) -> Result<(), ManifestError> {
+fn sync_private_file(path: &Path) -> Result<(), ManifestError> {
+    set_private_permissions(path)?;
+    sync_file_only(path)
+}
+
+fn sync_directory_if(path: &Path, sync: bool) -> Result<(), ManifestError> {
+    if !sync {
+        return Ok(());
+    }
     #[cfg(unix)]
     {
         File::open(path)
@@ -4012,5 +4130,113 @@ mod tests {
             PAGE_SIZE * encoded.len() + MAX_PAGE_ENVELOPE_BYTES <= MAX_PAGE_BYTES as usize,
             "100 rows with source evidence must fit the existing page cap"
         );
+    }
+
+    #[test]
+    fn in_memory_publish_matches_external_sort_dedup_enricher_and_tombstones() {
+        struct UpperTitleEnricher;
+        impl IdentityRowEnricher for UpperTitleEnricher {
+            fn enrich(&mut self, row: &mut SessionMeta) {
+                row.title = row.title.take().map(|title| title.to_uppercase());
+            }
+        }
+
+        let dir_in_mem = tempfile::tempdir().expect("tempdir");
+        let dir_spill = tempfile::tempdir().expect("tempdir");
+        let store_in_mem = PagedManifestStore::open_at(dir_in_mem.path()).expect("open");
+        let store_spill = PagedManifestStore::open_at(dir_spill.path()).expect("open");
+
+        let mut rows = Vec::new();
+        for i in 0..25 {
+            let mut row = meta("claude", &format!("s-{:02}", i % 15), (i * 100) as i64);
+            row.title = Some(format!("title-{i}"));
+            rows.push(row);
+        }
+        let tomb = meta("codex", "tombstoned", 99_999);
+        rows.push(tomb.clone());
+
+        store_in_mem
+            .purge_identity(
+                "all",
+                &tomb.provider_id,
+                &tomb.session_id,
+                tomb.source_path.as_deref().unwrap_or_default(),
+            )
+            .expect("tombstone mem");
+        store_spill
+            .purge_identity(
+                "all",
+                &tomb.provider_id,
+                &tomb.session_id,
+                tomb.source_path.as_deref().unwrap_or_default(),
+            )
+            .expect("tombstone spill");
+
+        let mut b_mem = store_in_mem
+            .begin_build_with_options(
+                "all",
+                BuildOptions {
+                    spill_rows: DEFAULT_SPILL_ROWS,
+                    merge_fan_in: DEFAULT_MERGE_FAN_IN,
+                },
+            )
+            .expect("begin mem");
+        let mut b_spill = store_spill
+            .begin_build_with_options(
+                "all",
+                BuildOptions {
+                    spill_rows: 3,
+                    merge_fan_in: 2,
+                },
+            )
+            .expect("begin spill");
+        b_mem
+            .add_identity_enricher(Box::new(UpperTitleEnricher))
+            .expect("enricher");
+        b_spill
+            .add_identity_enricher(Box::new(UpperTitleEnricher))
+            .expect("enricher");
+
+        for row in &rows {
+            b_mem.push(row.clone()).expect("push mem");
+            b_spill.push(row.clone()).expect("push spill");
+        }
+        let pub_mem = b_mem.publish().expect("publish mem");
+        let pub_spill = b_spill.publish().expect("publish spill");
+        assert_eq!(pub_mem.total_rows, pub_spill.total_rows);
+        assert_eq!(pub_mem.page_count, pub_spill.page_count);
+        assert_eq!(
+            store_in_mem.load_page("all", 0).expect("page mem").rows,
+            store_spill.load_page("all", 0).expect("page spill").rows
+        );
+    }
+
+    #[test]
+    fn cli_manifest_store_is_ephemeral_and_preserves_private_page_permissions() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let persistent = PagedManifestStore::open_at(temp.path()).expect("persistent");
+        assert!(!persistent.is_ephemeral());
+
+        let cli = CliManifestStore::open_at(temp.path()).expect("cli");
+        assert!(cli.inner.is_ephemeral());
+        let mut builder = cli.begin_build("claude").expect("begin");
+        builder.push(meta("claude", "cli-1", 10)).expect("push");
+        let published = builder.publish().expect("publish");
+        assert_eq!(published.total_rows, 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let page_path = cli
+                .inner
+                .generation_dir("claude", &published.generation)
+                .join(page_file_name(0));
+            let mode = fs::metadata(&page_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }
