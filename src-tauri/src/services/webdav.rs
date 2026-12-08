@@ -3,12 +3,17 @@
 //! 提供底层 HTTP 操作：PUT / GET / HEAD / PROPFIND / MKCOL，
 //! 以及 URL 构建、认证、连接测试等公共工具。
 
+use std::error::Error;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::StreamExt;
 use reqwest::{Method, StatusCode};
 use url::Url;
 
+use super::sync_protocol::{
+    transfer_timeout, transport_failure_reason, MAX_SYNC_ARTIFACT_BYTES, TRANSFER_IDLE_TIMEOUT,
+};
 use crate::error::AppError;
 
 // ---------------------------------------------------------------------------
@@ -17,9 +22,6 @@ use crate::error::AppError;
 
 /// 普通请求（PROPFIND / MKCOL / HEAD 等）超时
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
-
-/// 大文件传输（PUT / GET）超时
-const TRANSFER_TIMEOUT_SECS: u64 = 300;
 
 // ---------------------------------------------------------------------------
 // 认证
@@ -248,6 +250,45 @@ fn with_service_hint(base_url: &str, message: impl Into<String>) -> String {
     msg
 }
 
+fn webdav_transport_error(
+    key: &'static str,
+    op_zh: &str,
+    op_en: &str,
+    base_url: &str,
+    err: reqwest::Error,
+) -> AppError {
+    let (zh_reason, en_reason) = transport_failure_reason(err);
+    let zh = with_service_hint(base_url, format!("WebDAV {op_zh}失败（{zh_reason}）"));
+    let en = format!("WebDAV {op_en} failed ({en_reason})");
+    AppError::localized(key, zh, en)
+}
+
+fn webdav_stalled_error(key: &'static str, op_zh: &str, op_en: &str, base_url: &str) -> AppError {
+    let secs = TRANSFER_IDLE_TIMEOUT.as_secs();
+    AppError::localized(
+        key,
+        with_service_hint(
+            base_url,
+            format!("WebDAV {op_zh}失败（{secs} 秒未收到数据）"),
+        ),
+        format!("WebDAV {op_en} failed (no data received for {secs}s)"),
+    )
+}
+
+fn is_incomplete_http_response(error: &reqwest::Error) -> bool {
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if cause
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // 连接测试
 // ---------------------------------------------------------------------------
@@ -261,10 +302,13 @@ pub async fn test_connection(base_url: &str, auth: &WebDavAuth) -> Result<(), Ap
         .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS));
     req = apply_auth(req, auth);
     let resp = req.send().await.map_err(|e| {
-        AppError::Message(with_service_hint(
+        webdav_transport_error(
+            "webdav.connection_failed",
+            "连接测试",
+            "connection test",
             base_url,
-            format!("WebDAV 连接测试失败: {e}"),
-        ))
+            e,
+        )
     })?;
     match resp.status() {
         StatusCode::OK | StatusCode::MULTI_STATUS | StatusCode::NO_CONTENT => Ok(()),
@@ -282,19 +326,37 @@ pub async fn put_bytes(
     bytes: Vec<u8>,
     content_type: &str,
 ) -> Result<(), AppError> {
-    let base_url = url;
     let client = crate::proxy::http_client::get();
-    let mut req = client
-        .put(url)
-        .header("Content-Type", content_type)
-        .timeout(Duration::from_secs(TRANSFER_TIMEOUT_SECS))
-        .body(bytes);
-    req = apply_auth(req, auth);
-    let resp = req.send().await.map_err(|e| {
-        AppError::Message(with_service_hint(
-            base_url,
-            format!("WebDAV PUT 请求失败: {e}"),
-        ))
+    put_bytes_with_client(&client, url, auth, bytes, content_type).await
+}
+
+async fn put_bytes_with_client(
+    client: &reqwest::Client,
+    url: &str,
+    auth: &WebDavAuth,
+    bytes: Vec<u8>,
+    content_type: &str,
+) -> Result<(), AppError> {
+    let base_url = url;
+    let timeout = transfer_timeout(bytes.len() as u64);
+    let bytes = Bytes::from(bytes);
+    let build_request = || {
+        apply_auth(
+            client
+                .put(url)
+                .header("Content-Type", content_type)
+                .timeout(timeout)
+                .body(bytes.clone()),
+            auth,
+        )
+    };
+    let mut result = build_request().send().await;
+    // PUT replaces the same resource; retry once if an idle keep-alive connection dropped mid-response.
+    if result.as_ref().is_err_and(is_incomplete_http_response) {
+        result = build_request().send().await;
+    }
+    let resp = result.map_err(|e| {
+        webdav_transport_error("webdav.put_failed", "PUT 请求", "PUT request", base_url, e)
     })?;
     if !resp.status().is_success() {
         return Err(webdav_status_error(base_url, "PUT", resp.status(), url));
@@ -313,16 +375,17 @@ pub async fn get_bytes(
 ) -> Result<Option<(Vec<u8>, Option<String>)>, AppError> {
     let base_url = url;
     let client = crate::proxy::http_client::get();
-    let mut req = client
-        .get(url)
-        .timeout(Duration::from_secs(TRANSFER_TIMEOUT_SECS));
+    let timeout = transfer_timeout(max_bytes.unwrap_or(MAX_SYNC_ARTIFACT_BYTES));
+    let mut req = client.get(url).timeout(timeout);
     req = apply_auth(req, auth);
-    let resp = req.send().await.map_err(|e| {
-        AppError::Message(with_service_hint(
-            base_url,
-            format!("WebDAV GET 请求失败: {e}"),
-        ))
-    })?;
+    let resp = tokio::time::timeout(TRANSFER_IDLE_TIMEOUT, req.send())
+        .await
+        .map_err(|_| {
+            webdav_stalled_error("webdav.get_failed", "GET 请求", "GET request", base_url)
+        })?
+        .map_err(|e| {
+            webdav_transport_error("webdav.get_failed", "GET 请求", "GET request", base_url, e)
+        })?;
     if resp.status() == StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -345,7 +408,17 @@ pub async fn get_bytes(
         }
         let mut bytes = Vec::new();
         let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
+        while let Some(chunk) = tokio::time::timeout(TRANSFER_IDLE_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| {
+                webdav_stalled_error(
+                    "webdav.response_read_failed",
+                    "读取响应",
+                    "response read",
+                    base_url,
+                )
+            })?
+        {
             let chunk =
                 chunk.map_err(|e| AppError::Message(format!("读取 WebDAV 响应失败: {e}")))?;
             if (bytes.len() as u64).saturating_add(chunk.len() as u64) > limit {
@@ -357,11 +430,24 @@ pub async fn get_bytes(
         }
         Ok(Some((bytes, etag)))
     } else {
-        let bytes = resp
-            .bytes()
+        let mut bytes = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = tokio::time::timeout(TRANSFER_IDLE_TIMEOUT, stream.next())
             .await
-            .map_err(|e| AppError::Message(format!("读取 WebDAV 响应失败: {e}")))?;
-        Ok(Some((bytes.to_vec(), etag)))
+            .map_err(|_| {
+                webdav_stalled_error(
+                    "webdav.response_read_failed",
+                    "读取响应",
+                    "response read",
+                    base_url,
+                )
+            })?
+        {
+            let chunk =
+                chunk.map_err(|e| AppError::Message(format!("读取 WebDAV 响应失败: {e}")))?;
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Some((bytes, etag)))
     }
 }
 
@@ -377,10 +463,13 @@ pub async fn head_etag(url: &str, auth: &WebDavAuth) -> Result<Option<String>, A
         .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS));
     req = apply_auth(req, auth);
     let resp = req.send().await.map_err(|e| {
-        AppError::Message(with_service_hint(
+        webdav_transport_error(
+            "webdav.head_failed",
+            "HEAD 请求",
+            "HEAD request",
             base_url,
-            format!("WebDAV HEAD 请求失败: {e}"),
-        ))
+            e,
+        )
     })?;
     if resp.status() == StatusCode::NOT_FOUND {
         return Ok(None);
@@ -419,10 +508,13 @@ async fn propfind_remote_dir(
         .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS));
     req = apply_auth(req, auth);
     let resp = req.send().await.map_err(|e| {
-        AppError::Message(with_service_hint(
+        webdav_transport_error(
+            "webdav.propfind_failed",
+            "PROPFIND 请求",
+            "PROPFIND request",
             base_url,
-            format!("WebDAV PROPFIND 请求失败: {e}"),
-        ))
+            e,
+        )
     })?;
     match resp.status() {
         StatusCode::OK | StatusCode::MULTI_STATUS | StatusCode::NO_CONTENT => {
@@ -446,10 +538,13 @@ async fn mkcol_remote_dir(
         .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS));
     req = apply_auth(req, auth);
     let resp = req.send().await.map_err(|e| {
-        AppError::Message(with_service_hint(
+        webdav_transport_error(
+            "webdav.mkcol_failed",
+            "MKCOL 请求",
+            "MKCOL request",
             base_url,
-            format!("WebDAV MKCOL 请求失败: {e}"),
-        ))
+            e,
+        )
     })?;
     Ok(resp.status())
 }
@@ -458,6 +553,7 @@ fn should_verify_after_mkcol(status: StatusCode) -> bool {
     matches!(
         status,
         StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::BAD_REQUEST
             | StatusCode::MOVED_PERMANENTLY
             | StatusCode::FOUND
             | StatusCode::TEMPORARY_REDIRECT
@@ -477,10 +573,13 @@ pub async fn delete_resource(url: &str, auth: &WebDavAuth) -> Result<bool, AppEr
         auth,
     );
     let resp = req.send().await.map_err(|e| {
-        AppError::Message(with_service_hint(
+        webdav_transport_error(
+            "webdav.delete_failed",
+            "DELETE 请求",
+            "DELETE request",
             url,
-            format!("WebDAV DELETE 请求失败: {}: {e}", redact_url(url)),
-        ))
+            e,
+        )
     })?;
     let status = resp.status();
     match status {
@@ -670,11 +769,57 @@ mod tests {
     }
 
     #[test]
-    fn mkcol_405_and_409_require_post_verification() {
+    fn mkcol_400_405_and_409_require_post_verification() {
+        assert!(should_verify_after_mkcol(StatusCode::BAD_REQUEST));
         assert!(should_verify_after_mkcol(StatusCode::METHOD_NOT_ALLOWED));
         assert!(should_verify_after_mkcol(StatusCode::CONFLICT));
         assert!(should_verify_after_mkcol(StatusCode::TEMPORARY_REDIRECT));
         assert!(should_verify_after_mkcol(StatusCode::PERMANENT_REDIRECT));
         assert!(!should_verify_after_mkcol(StatusCode::CREATED));
+    }
+
+    #[tokio::test]
+    async fn put_retries_once_after_an_incomplete_http_response() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/backup.sql", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "PUT /backup.sql HTTP/1.1\r\n");
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = [0; 4];
+                reader.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"data");
+                if attempt == 1 {
+                    socket
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+                socket.shutdown().await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            put_bytes_with_client(&client, &url, &None, b"data".to_vec(), "application/sql")
+                .await
+                .unwrap();
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

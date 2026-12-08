@@ -5069,4 +5069,31 @@ mod tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn chat_response_to_responses_extracts_copilot_reasoning_text() {
+        let input = json!({
+            "id": "chatcmpl_copilot",
+            "model": "gemini-4-neon",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "reasoning_text": "Check the config first.",
+                    "reasoning_opaque": "opaque-signature",
+                    "content": "Done"
+                },
+                "finish_reason": "stop"
+            }]
+        });
+
+        let result =
+            chat_completion_to_response_with_context(input, &CodexToolContext::default()).unwrap();
+
+        assert_eq!(result["output"][0]["type"], "reasoning");
+        assert_eq!(
+            result["output"][0]["summary"][0]["text"],
+            "Check the config first."
+        );
+        assert_eq!(result["output"][1]["content"][0]["text"], "Done");
+    }
 }

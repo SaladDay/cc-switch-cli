@@ -15,7 +15,6 @@ use crate::error::AppError;
 use crate::proxy::http_client;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
-const TRANSFER_TIMEOUT_SECS: u64 = 300;
 
 pub(crate) struct S3Credentials {
     pub access_key_id: String,
@@ -213,21 +212,22 @@ fn transport_error(
     key: &'static str,
     operation_zh: &str,
     operation_en: &str,
-    error: &reqwest::Error,
+    error: reqwest::Error,
 ) -> AppError {
-    let (reason_zh, reason_en) = if error.is_timeout() {
-        ("请求超时", "request timed out")
-    } else if error.is_connect() {
-        ("连接失败", "connection failed")
-    } else if error.is_request() {
-        ("请求构造失败", "request build failed")
-    } else {
-        ("网络请求失败", "network request failed")
-    };
+    let (reason_zh, reason_en) = super::sync_protocol::transport_failure_reason(error);
     AppError::localized(
         key,
         format!("S3 {operation_zh}失败（{reason_zh}）"),
         format!("S3 {operation_en} failed ({reason_en})"),
+    )
+}
+
+fn stalled_error(key: &'static str, operation_zh: &str, operation_en: &str) -> AppError {
+    let secs = super::sync_protocol::TRANSFER_IDLE_TIMEOUT.as_secs();
+    AppError::localized(
+        key,
+        format!("S3 {operation_zh}失败（{secs} 秒未收到数据）"),
+        format!("S3 {operation_en} failed (no data received for {secs}s)"),
     )
 }
 
@@ -295,7 +295,7 @@ pub(crate) async fn test_connection(credentials: &S3Credentials) -> Result<(), A
         .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
         .send()
         .await
-        .map_err(|error| transport_error("s3.connection_failed", "连接", "connection", &error))?;
+        .map_err(|error| transport_error("s3.connection_failed", "连接", "connection", error))?;
     if response.status().is_success() {
         Ok(())
     } else {
@@ -321,14 +321,15 @@ pub(crate) async fn put_object(
         credentials,
         chrono::Utc::now(),
     )?;
+    let timeout = super::sync_protocol::transfer_timeout(bytes.len() as u64);
     let response = http_client::get()
         .put(url.as_str())
         .headers(headers)
+        .timeout(timeout)
         .body(bytes)
-        .timeout(Duration::from_secs(TRANSFER_TIMEOUT_SECS))
         .send()
         .await
-        .map_err(|error| transport_error("s3.put_failed", "PUT 请求", "PUT request", &error))?;
+        .map_err(|error| transport_error("s3.put_failed", "PUT 请求", "PUT request", error))?;
     if response.status().is_success() {
         Ok(())
     } else {
@@ -352,13 +353,15 @@ pub(crate) async fn get_object(
         credentials,
         chrono::Utc::now(),
     )?;
-    let response = http_client::get()
+    let request = http_client::get()
         .get(url.as_str())
         .headers(headers)
-        .timeout(Duration::from_secs(TRANSFER_TIMEOUT_SECS))
-        .send()
-        .await
-        .map_err(|error| transport_error("s3.get_failed", "GET 请求", "GET request", &error))?;
+        .timeout(super::sync_protocol::transfer_timeout(max_bytes as u64));
+    let response =
+        tokio::time::timeout(super::sync_protocol::TRANSFER_IDLE_TIMEOUT, request.send())
+            .await
+            .map_err(|_| stalled_error("s3.get_failed", "GET 请求", "GET request"))?
+            .map_err(|error| transport_error("s3.get_failed", "GET 请求", "GET request", error))?;
     if response.status() == StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -374,7 +377,11 @@ pub(crate) async fn get_object(
 
     let mut bytes = Vec::new();
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) =
+        tokio::time::timeout(super::sync_protocol::TRANSFER_IDLE_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| stalled_error("s3.response_read_failed", "读取响应", "response read"))?
+    {
         let chunk = chunk.map_err(|error| {
             AppError::localized(
                 "s3.response_read_failed",
@@ -411,7 +418,7 @@ pub(crate) async fn head_object(
         .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
         .send()
         .await
-        .map_err(|error| transport_error("s3.head_failed", "HEAD 请求", "HEAD request", &error))?;
+        .map_err(|error| transport_error("s3.head_failed", "HEAD 请求", "HEAD request", error))?;
     if response.status() == StatusCode::NOT_FOUND {
         return Ok(None);
     }
