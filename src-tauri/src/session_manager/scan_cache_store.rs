@@ -117,64 +117,77 @@ impl ScanCacheStore {
     }
 
     fn from_connection(conn: Connection) -> Result<Self, AppError> {
+        const SCAN_CACHE_SCHEMA_VERSION: i64 = 1;
+
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(|e| AppError::Database(e.to_string()))?;
         // 与主库一致：WAL 降低写阻塞，NORMAL 免去逐次 COMMIT 的 fsync；
-        // 纯缓存丢最新事务毫无影响。
-        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        // 纯缓存丢最新事务毫无影响。先读再写避免已为 WAL 时拿写锁。
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap_or_default();
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        }
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
 
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS session_scan_cache (
-                file_path TEXT PRIMARY KEY,
-                provider TEXT NOT NULL,
-                mtime_ns INTEGER NOT NULL,
-                size INTEGER NOT NULL,
-                meta TEXT NOT NULL,
-                cache_version INTEGER NOT NULL
-            )",
-            [],
-        )
-        .map_err(|e| AppError::Database(format!("创建 session_scan_cache 表失败: {e}")))?;
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_session_scan_cache_provider
-             ON session_scan_cache(provider)",
-            [],
-        )
-        .map_err(|e| AppError::Database(format!("创建 session_scan_cache 索引失败: {e}")))?;
+        let user_version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap_or(0);
+        if user_version < SCAN_CACHE_SCHEMA_VERSION {
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS session_scan_cache (
+                    file_path TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    meta TEXT NOT NULL,
+                    cache_version INTEGER NOT NULL
+                )",
+                [],
+            )
+            .map_err(|e| AppError::Database(format!("创建 session_scan_cache 表失败: {e}")))?;
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_session_scan_cache_provider
+                 ON session_scan_cache(provider)",
+                [],
+            )
+            .map_err(|e| AppError::Database(format!("创建 session_scan_cache 索引失败: {e}")))?;
 
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS session_sync_resume (
-                file_path TEXT PRIMARY KEY,
-                last_modified INTEGER NOT NULL,
-                last_line_offset INTEGER NOT NULL,
-                byte_offset INTEGER NOT NULL,
-                state TEXT,
-                tail_hash INTEGER,
-                pending_tail_len INTEGER,
-                pending_tail_hash INTEGER,
-                file_identity INTEGER
-            )",
-            [],
-        )
-        .map_err(|e| AppError::Database(format!("创建 session_sync_resume 表失败: {e}")))?;
-        // 纯本地缓存库无版本化迁移：旧文件缺列时就地补列，失败（列已存在）忽略。
-        let _ = conn.execute(
-            "ALTER TABLE session_sync_resume ADD COLUMN tail_hash INTEGER",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE session_sync_resume ADD COLUMN pending_tail_len INTEGER",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE session_sync_resume ADD COLUMN pending_tail_hash INTEGER",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE session_sync_resume ADD COLUMN file_identity INTEGER",
-            [],
-        );
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS session_sync_resume (
+                    file_path TEXT PRIMARY KEY,
+                    last_modified INTEGER NOT NULL,
+                    last_line_offset INTEGER NOT NULL,
+                    byte_offset INTEGER NOT NULL,
+                    state TEXT,
+                    tail_hash INTEGER,
+                    pending_tail_len INTEGER,
+                    pending_tail_hash INTEGER,
+                    file_identity INTEGER
+                )",
+                [],
+            )
+            .map_err(|e| AppError::Database(format!("创建 session_sync_resume 表失败: {e}")))?;
+            // 纯本地缓存库无版本化迁移：旧文件缺列时就地补列，失败（列已存在）忽略。
+            let _ = conn.execute(
+                "ALTER TABLE session_sync_resume ADD COLUMN tail_hash INTEGER",
+                [],
+            );
+            let _ = conn.execute(
+                "ALTER TABLE session_sync_resume ADD COLUMN pending_tail_len INTEGER",
+                [],
+            );
+            let _ = conn.execute(
+                "ALTER TABLE session_sync_resume ADD COLUMN pending_tail_hash INTEGER",
+                [],
+            );
+            let _ = conn.execute(
+                "ALTER TABLE session_sync_resume ADD COLUMN file_identity INTEGER",
+                [],
+            );
+            let _ = conn.pragma_update(None, "user_version", SCAN_CACHE_SCHEMA_VERSION);
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -366,15 +379,28 @@ impl ScanCacheStore {
         }
     }
 
+    pub(crate) fn provider_cache_summary(&self, provider: &str) -> Result<(usize, i64), AppError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0)
+             FROM session_scan_cache
+             WHERE provider = ?1",
+            [provider],
+            |row| Ok((row.get::<_, i64>(0)?.max(0) as usize, row.get::<_, i64>(1)?)),
+        )
+        .map_err(|error| AppError::Database(error.to_string()))
+    }
+
     /// Remove sidecar rows whose source file disappeared, using SQLite's stable
     /// rowid keyset and fixed-size delete batches. This deliberately avoids an
     /// O(N) in-memory `seen` set. Existing files that no longer match a newer
     /// provider discovery policy may remain as harmless cache garbage; they are
     /// never emitted because streaming reads cache rows only by discovered path.
-    pub(crate) fn delete_missing_for_provider_bounded(
+    pub(crate) fn delete_missing_for_provider_bounded_up_to(
         &self,
         provider: &str,
         batch_size: usize,
+        max_rowid: i64,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<usize>, AppError> {
         if batch_size == 0 {
@@ -394,14 +420,14 @@ impl ScanCacheStore {
                     .prepare(
                         "SELECT rowid, file_path
                          FROM session_scan_cache
-                         WHERE provider = ?1 AND rowid > ?2
+                         WHERE provider = ?1 AND rowid > ?2 AND rowid <= ?3
                          ORDER BY rowid ASC
-                         LIMIT ?3",
+                         LIMIT ?4",
                     )
                     .map_err(|error| AppError::Database(error.to_string()))?;
                 let rows = stmt
                     .query_map(
-                        rusqlite::params![provider, after_rowid, batch_size as i64],
+                        rusqlite::params![provider, after_rowid, max_rowid, batch_size as i64],
                         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
                     )
                     .map_err(|error| AppError::Database(error.to_string()))?;

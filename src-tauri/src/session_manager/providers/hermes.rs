@@ -86,7 +86,7 @@ pub(crate) fn stream_sessions_cancellable(
             }
         },
         |_| true,
-        cache::stat_target,
+        cache::stat_target_strict,
         move |on_target, cancel| {
             if cancel() {
                 return Err(cache::StreamScanStop::Cancelled);
