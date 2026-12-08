@@ -75,12 +75,14 @@ struct LoginCompleted {
 }
 
 pub fn execute(cmd: AuthCommand) -> Result<(), AppError> {
-    crate::services::global_proxy::initialize_http_client_from_disk_best_effort();
     let runtime = create_runtime()?;
     match cmd {
         AuthCommand::Status { json } => status(&runtime, json),
         AuthCommand::List { json } => list_accounts(&runtime, json),
-        AuthCommand::Login { json, account_id } => login(&runtime, json, account_id.as_deref()),
+        AuthCommand::Login { json, account_id } => {
+            crate::services::global_proxy::initialize_http_client_from_disk_best_effort();
+            login(&runtime, json, account_id.as_deref())
+        }
         AuthCommand::Default { account_id } => set_default(&runtime, &account_id),
         AuthCommand::Remove { account_id, yes } => remove_account(&runtime, &account_id, yes),
         AuthCommand::Logout { yes } => logout(&runtime, yes),
@@ -89,7 +91,10 @@ pub fn execute(cmd: AuthCommand) -> Result<(), AppError> {
             credit_id,
             confirm,
             json,
-        } => reset_quota(&runtime, account_id, credit_id, confirm, json),
+        } => {
+            crate::services::global_proxy::initialize_http_client_from_disk_best_effort();
+            reset_quota(&runtime, account_id, credit_id, confirm, json)
+        }
     }
 }
 

@@ -1358,7 +1358,11 @@ impl ProviderService {
                 }
             }
 
-            if let Err(e) = crate::services::skill::SkillService::sync_all_enabled_best_effort() {
+            if let Err(e) =
+                crate::services::skill::SkillService::sync_all_enabled_best_effort_with_db(
+                    &state.db,
+                )
+            {
                 log::warn!("同步 Skills 失败: {e}");
             }
             Ok(())
@@ -3349,28 +3353,21 @@ impl ProviderService {
             return pi::enable(state, provider_id).map(|_| ());
         }
         if !app_type.is_additive_mode() {
-            let providers = state.db.get_all_providers(app_type.as_str())?;
-            providers.get(provider_id).ok_or_else(|| {
-                AppError::localized(
-                    "provider.not_found",
-                    format!("供应商不存在: {provider_id}"),
-                    format!("Provider not found: {provider_id}"),
-                )
-            })?;
+            state
+                .db
+                .get_provider_by_id(provider_id, app_type.as_str())?
+                .ok_or_else(|| {
+                    AppError::localized(
+                        "provider.not_found",
+                        format!("供应商不存在: {provider_id}"),
+                        format!("Provider not found: {provider_id}"),
+                    )
+                })?;
 
-            let is_app_taken_over =
-                futures::executor::block_on(state.db.get_live_backup(app_type.as_str()))
-                    .ok()
-                    .flatten()
-                    .is_some();
-            let running_takeover_active = state
+            let should_hot_switch = state
                 .proxy_service
-                .is_app_takeover_active_blocking(&app_type)
+                .is_app_takeover_active_sync(&app_type)
                 .map_err(AppError::Message)?;
-            let live_taken_over = state
-                .proxy_service
-                .detect_takeover_in_live_config_for_app(&app_type);
-            let should_hot_switch = is_app_taken_over || live_taken_over || running_takeover_active;
 
             if should_hot_switch {
                 futures::executor::block_on(

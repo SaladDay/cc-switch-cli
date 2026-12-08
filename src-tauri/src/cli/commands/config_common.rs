@@ -71,9 +71,13 @@ pub enum CommonConfigCommand {
     },
 }
 
-pub fn execute(cmd: CommonConfigCommand, app_type: AppType) -> Result<(), AppError> {
+pub fn execute_with_state(
+    cmd: CommonConfigCommand,
+    app_type: AppType,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     match cmd {
-        CommonConfigCommand::Show => show(app_type),
+        CommonConfigCommand::Show => show(app_type, initial_state),
         CommonConfigCommand::Format { snippet, file } => {
             format(app_type, snippet.as_deref(), file.as_deref())
         }
@@ -88,13 +92,20 @@ pub fn execute(cmd: CommonConfigCommand, app_type: AppType) -> Result<(), AppErr
             settings_config.as_deref(),
             file.as_deref(),
             save,
+            initial_state,
         ),
         CommonConfigCommand::Set {
             snippet,
             file,
             apply,
-        } => set(app_type, snippet.as_deref(), file.as_deref(), apply),
-        CommonConfigCommand::Clear { apply } => clear(app_type, apply),
+        } => set(
+            app_type,
+            snippet.as_deref(),
+            file.as_deref(),
+            apply,
+            initial_state,
+        ),
+        CommonConfigCommand::Clear { apply } => clear(app_type, apply, initial_state),
     }
 }
 
@@ -110,8 +121,11 @@ enum FollowUpMessage {
     Success(&'static str),
 }
 
-fn get_state() -> Result<AppState, AppError> {
-    AppState::try_new()
+fn resolve_state(initial_state: Option<AppState>) -> Result<AppState, AppError> {
+    match initial_state {
+        Some(state) => Ok(state),
+        None => AppState::try_new(),
+    }
 }
 
 fn no_current_provider_message(action: CommonConfigSnippetAction) -> &'static str {
@@ -141,8 +155,8 @@ fn follow_up_message(
     }
 }
 
-fn show(app_type: AppType) -> Result<(), AppError> {
-    let state = get_state()?;
+fn show(app_type: AppType, initial_state: Option<AppState>) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let config = state.config.read()?;
     let snippet = config.common_config_snippets.get(&app_type).cloned();
 
@@ -238,6 +252,7 @@ fn set(
     snippet_text: Option<&str>,
     file: Option<&Path>,
     _apply: bool,
+    initial_state: Option<AppState>,
 ) -> Result<(), AppError> {
     ensure_common_config_mutation_supported(&app_type)?;
     let raw = read_required_text(
@@ -247,7 +262,7 @@ fn set(
     )?;
     let snippet = canonical_common_snippet(app_type.clone(), &raw)?.unwrap_or_default();
 
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     ProviderService::set_common_config_snippet(&state, app_type.clone(), Some(snippet))?;
 
     println!(
@@ -277,11 +292,12 @@ fn extract(
     settings_config_text: Option<&str>,
     file: Option<&Path>,
     save: bool,
+    initial_state: Option<AppState>,
 ) -> Result<(), AppError> {
     if save {
         ensure_common_config_mutation_supported(&app_type)?;
     }
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let extracted = if settings_config_text.is_some() || file.is_some() {
         let raw = read_required_text(
             settings_config_text,
@@ -329,9 +345,9 @@ fn extract(
     Ok(())
 }
 
-fn clear(app_type: AppType, _apply: bool) -> Result<(), AppError> {
+fn clear(app_type: AppType, _apply: bool, initial_state: Option<AppState>) -> Result<(), AppError> {
     ensure_common_config_mutation_supported(&app_type)?;
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     ProviderService::set_common_config_snippet(&state, app_type.clone(), None)?;
 
     println!(
@@ -455,12 +471,13 @@ mod tests {
             AppType::Claude,
             Some(r#"{"language":"chinese"}"#),
             None,
-            true
+            true,
+            None,
         )
         .is_err());
-        assert!(clear(AppType::Claude, true).is_err());
+        assert!(clear(AppType::Claude, true, None).is_err());
         assert_eq!(std::fs::read(get_claude_settings_path()).unwrap(), before);
-        assert!(show(AppType::Claude).is_ok());
+        assert!(show(AppType::Claude, None).is_ok());
     }
 
     #[test]
@@ -473,6 +490,7 @@ mod tests {
             Some("disable_response_storage = true"),
             None,
             false,
+            None,
         )
         .expect("set should accept codex toml snippet");
 
@@ -505,6 +523,7 @@ mod tests {
             Some("disable_response_storage = true"),
             None,
             false,
+            None,
         )
         .expect("set should accept codex toml snippet");
 
@@ -548,7 +567,7 @@ mod tests {
 
     #[test]
     fn set_rejects_non_object_opencode_common_snippet() {
-        let err = set(AppType::OpenCode, Some("[]"), None, false)
+        let err = set(AppType::OpenCode, Some("[]"), None, false, None)
             .expect_err("OpenCode common snippet should require a JSON object");
 
         assert!(
@@ -582,9 +601,9 @@ mod tests {
     #[test]
     fn pi_common_config_mutations_are_rejected_before_state_access() {
         for result in [
-            set(AppType::Pi, Some("{}"), None, false),
-            extract(AppType::Pi, None, Some("{}"), None, true),
-            clear(AppType::Pi, false),
+            set(AppType::Pi, Some("{}"), None, false, None),
+            extract(AppType::Pi, None, Some("{}"), None, true, None),
+            clear(AppType::Pi, false, None),
         ] {
             assert!(matches!(
                 result,

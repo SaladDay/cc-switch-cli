@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-use crate::app_config::{AppType, McpConfig, MultiAppConfig};
+use crate::app_config::{AppType, McpConfig, McpServer, MultiAppConfig};
 use crate::error::AppError;
 
 /// 基础校验：允许 stdio/http/sse；或省略 type（视为 stdio）。对应必填字段存在
@@ -1575,6 +1575,162 @@ pub fn remove_server_from_hermes(id: &str) -> Result<(), AppError> {
     })
 }
 
+pub fn sync_servers_to_claude(servers: &HashMap<String, McpServer>) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::Claude) {
+        return Ok(());
+    }
+    let current = crate::claude_mcp::read_mcp_servers_map()?;
+    let mut updated = current.clone();
+    for server in servers.values() {
+        if server.apps.is_enabled_for(&AppType::Claude) {
+            updated.insert(server.id.clone(), server.server.clone());
+        } else {
+            updated.remove(&server.id);
+        }
+    }
+    if updated == current {
+        return Ok(());
+    }
+    crate::claude_mcp::set_mcp_servers_map(&updated)
+}
+
+pub fn sync_servers_to_gemini(servers: &HashMap<String, McpServer>) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::Gemini) {
+        return Ok(());
+    }
+    let current = crate::gemini_mcp::read_mcp_servers_map()?;
+    let mut updated = current.clone();
+    for server in servers.values() {
+        if server.apps.is_enabled_for(&AppType::Gemini) {
+            updated.insert(server.id.clone(), server.server.clone());
+        } else {
+            updated.remove(&server.id);
+        }
+    }
+    if updated == current {
+        return Ok(());
+    }
+    crate::gemini_mcp::set_mcp_servers_map(&updated)
+}
+
+pub fn sync_servers_to_codex(servers: &HashMap<String, McpServer>) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::Codex) {
+        return Ok(());
+    }
+    let config_path = crate::codex_config::get_codex_config_path();
+    let has_enabled = servers
+        .values()
+        .any(|server| server.apps.is_enabled_for(&AppType::Codex));
+    let original_content = if config_path.exists() {
+        Some(std::fs::read_to_string(&config_path).map_err(|e| AppError::io(&config_path, e))?)
+    } else {
+        if !has_enabled {
+            return Ok(());
+        }
+        None
+    };
+
+    let mut doc = match original_content.as_deref() {
+        Some(content) => match content.parse::<toml_edit::DocumentMut>() {
+            Ok(doc) => doc,
+            Err(e) => {
+                if has_enabled {
+                    return Err(AppError::McpValidation(format!(
+                        "解析 config.toml 失败: {e}"
+                    )));
+                }
+                log::warn!("解析 Codex config.toml 失败: {e}，跳过删除操作");
+                return Ok(());
+            }
+        },
+        None => toml_edit::DocumentMut::new(),
+    };
+
+    if has_enabled {
+        if let Some(mcp_item) = doc.get_mut("mcp") {
+            if let Some(tbl) = mcp_item.as_table_like_mut() {
+                if tbl.contains_key("servers") {
+                    log::warn!(
+                        "检测到错误的 MCP 格式 [mcp.servers]，正在清理并迁移到 [mcp_servers]"
+                    );
+                    tbl.remove("servers");
+                }
+            }
+        }
+    }
+
+    for server in servers.values() {
+        if server.apps.is_enabled_for(&AppType::Codex) {
+            let toml_table = json_server_to_toml_table(&server.server)?;
+            upsert_mcp_server_table(&mut doc, &server.id, toml_table)?;
+        } else {
+            remove_mcp_server_from_doc(&mut doc, &server.id);
+        }
+    }
+
+    let new_text = doc.to_string();
+    if original_content.as_deref() == Some(new_text.as_str()) {
+        return Ok(());
+    }
+    crate::config::write_text_file(&config_path, &new_text)?;
+    Ok(())
+}
+
+pub fn sync_servers_to_opencode(servers: &HashMap<String, McpServer>) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::OpenCode) {
+        return Ok(());
+    }
+    let mut updates = Vec::new();
+    let mut removals = Vec::new();
+    for server in servers.values() {
+        if server.apps.is_enabled_for(&AppType::OpenCode) {
+            let spec = convert_to_opencode_mcp_spec(&server.server)?;
+            updates.push((server.id.as_str(), spec));
+        } else {
+            removals.push(server.id.as_str());
+        }
+    }
+    crate::opencode_config::sync_mcp_servers_batch(&updates, &removals)
+}
+
+pub fn sync_servers_to_hermes(servers: &HashMap<String, McpServer>) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::Hermes) {
+        return Ok(());
+    }
+    if !should_sync_hermes_mcp() {
+        return Ok(());
+    }
+
+    let mut prepared_updates = Vec::new();
+    let mut removals = Vec::new();
+    for server in servers.values() {
+        if server.apps.is_enabled_for(&AppType::Hermes) {
+            let hermes_spec = convert_to_hermes_mcp_spec(&server.server)?;
+            prepared_updates.push((server.id.as_str(), hermes_spec, &server.server));
+        } else {
+            removals.push(server.id.as_str());
+        }
+    }
+
+    crate::hermes_config::update_mcp_servers_yaml(|yaml_servers| {
+        for (id, hermes_spec, unified_spec) in &prepared_updates {
+            let id_yaml = serde_yaml::Value::String((*id).to_string());
+            let merged_json = if let Some(existing_yaml) = yaml_servers.get(&id_yaml) {
+                let existing_json = crate::hermes_config::yaml_to_json(existing_yaml)?;
+                merge_into_existing_entry(&existing_json, hermes_spec, unified_spec)
+            } else {
+                hermes_spec.clone()
+            };
+            let merged_yaml_value = crate::hermes_config::json_to_yaml(&merged_json)?;
+            yaml_servers.insert(id_yaml, merged_yaml_value);
+        }
+        for id in &removals {
+            yaml_servers.remove(serde_yaml::Value::String((*id).to_string()));
+        }
+        Ok(())
+    })
+}
+
 /// Import MCP servers from the Hermes `mcp_servers:` section into the
 /// unified store.
 pub fn import_from_hermes(config: &mut MultiAppConfig) -> Result<usize, AppError> {
@@ -2044,5 +2200,105 @@ mod hermes_mcp_tests {
         assert_eq!(merged["url"], "https://mcp.example.com/updated");
         assert_eq!(merged["headers"]["X-Trace"], "abc");
         assert_eq!(merged["auth"], "oauth");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(home_settings)]
+    fn batched_mcp_sync_applies_adds_and_removes_and_skips_noop_writes() {
+        use crate::app_config::McpApps;
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _env = crate::test_support::TestEnvGuard::isolated(temp.path());
+
+        let claude_path = temp.path().join(".claude.json");
+        std::fs::write(
+            &claude_path,
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "drop": { "command": "old" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let codex_dir = crate::codex_config::get_codex_config_dir();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let codex_path = crate::codex_config::get_codex_config_path();
+        std::fs::write(&codex_path, "[mcp_servers.drop]\ncommand = \"old\"\n").unwrap();
+        let gemini_dir = crate::gemini_config::get_gemini_dir();
+        std::fs::create_dir_all(&gemini_dir).unwrap();
+        let gemini_path = gemini_dir.join("settings.json");
+        std::fs::write(
+            &gemini_path,
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "drop": { "command": "old" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut servers = HashMap::new();
+        servers.insert(
+            "keep".to_string(),
+            McpServer {
+                id: "keep".to_string(),
+                name: "keep".to_string(),
+                server: json!({ "command": "npx", "args": ["-y", "demo"] }),
+                apps: McpApps {
+                    claude: true,
+                    codex: true,
+                    gemini: true,
+                    opencode: false,
+                    hermes: false,
+                },
+                description: None,
+                homepage: None,
+                docs: None,
+                tags: Vec::new(),
+            },
+        );
+        servers.insert(
+            "drop".to_string(),
+            McpServer {
+                id: "drop".to_string(),
+                name: "drop".to_string(),
+                server: json!({ "command": "old" }),
+                apps: McpApps::default(),
+                description: None,
+                homepage: None,
+                docs: None,
+                tags: Vec::new(),
+            },
+        );
+
+        sync_servers_to_claude(&servers).expect("claude batch sync");
+        sync_servers_to_codex(&servers).expect("codex batch sync");
+        sync_servers_to_gemini(&servers).expect("gemini batch sync");
+
+        let claude_map = crate::claude_mcp::read_mcp_servers_map().expect("read claude");
+        assert!(claude_map.contains_key("keep"));
+        assert!(!claude_map.contains_key("drop"));
+        let gemini_map = crate::gemini_mcp::read_mcp_servers_map().expect("read gemini");
+        assert!(gemini_map.contains_key("keep"));
+        assert!(!gemini_map.contains_key("drop"));
+        let codex_text = std::fs::read_to_string(&codex_path).expect("read codex");
+        assert!(codex_text.contains("mcp_servers.keep"));
+        assert!(!codex_text.contains("mcp_servers.drop"));
+
+        let claude_ino = std::fs::metadata(&claude_path).unwrap().ino();
+        let codex_ino = std::fs::metadata(&codex_path).unwrap().ino();
+        let gemini_ino = std::fs::metadata(&gemini_path).unwrap().ino();
+
+        sync_servers_to_claude(&servers).expect("claude noop sync");
+        sync_servers_to_codex(&servers).expect("codex noop sync");
+        sync_servers_to_gemini(&servers).expect("gemini noop sync");
+
+        assert_eq!(std::fs::metadata(&claude_path).unwrap().ino(), claude_ino);
+        assert_eq!(std::fs::metadata(&codex_path).unwrap().ino(), codex_ino);
+        assert_eq!(std::fs::metadata(&gemini_path).unwrap().ino(), gemini_ino);
     }
 }

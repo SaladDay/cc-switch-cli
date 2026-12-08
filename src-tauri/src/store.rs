@@ -217,9 +217,12 @@ impl AppState {
     }
 
     fn migrate_codex_provider_buckets_on_startup(&self) {
-        run_codex_provider_bucket_migrations(&self.db);
-        if let Err(error) = self.refresh_config_from_db() {
-            log::warn!("✗ Failed to refresh config after Codex provider bucket migration: {error}");
+        if run_codex_provider_bucket_migrations(&self.db) {
+            if let Err(error) = self.refresh_config_from_db() {
+                log::warn!(
+                    "✗ Failed to refresh config after Codex provider bucket migration: {error}"
+                );
+            }
         }
     }
 
@@ -466,8 +469,8 @@ impl AppState {
     }
 }
 
-fn run_codex_provider_bucket_migrations(db: &Database) {
-    let _ = run_required_codex_provider_bucket_migrations(db);
+fn run_codex_provider_bucket_migrations(db: &Database) -> bool {
+    let mutated_providers = run_required_codex_provider_bucket_migrations(db).unwrap_or(false);
 
     match crate::codex_history_migration::maybe_migrate_codex_official_history_to_unified_bucket() {
         Ok(outcome) => {
@@ -485,9 +488,11 @@ fn run_codex_provider_bucket_migrations(db: &Database) {
             log::warn!("✗ Codex official history unify migration failed: {error}");
         }
     }
+
+    mutated_providers
 }
 
-fn run_required_codex_provider_bucket_migrations(db: &Database) -> Result<(), AppError> {
+fn run_required_codex_provider_bucket_migrations(db: &Database) -> Result<bool, AppError> {
     match crate::codex_history_migration::maybe_migrate_codex_third_party_history_provider_bucket(
         db,
     ) {
@@ -514,11 +519,13 @@ fn run_required_codex_provider_bucket_migrations(db: &Database) -> Result<(), Ap
         }
     }
 
+    let mut mutated_providers = false;
     match crate::codex_history_migration::maybe_migrate_codex_provider_template_bucket(db) {
         Ok(outcome) => {
             if let Some(reason) = outcome.skipped_reason {
                 log::debug!("○ Codex provider template bucket migration skipped: {reason}");
             } else if !outcome.migrated_provider_ids.is_empty() {
+                mutated_providers = true;
                 log::info!(
                     "✓ Codex provider template bucket migration completed: providers={}",
                     outcome.migrated_provider_ids.len()
@@ -531,7 +538,7 @@ fn run_required_codex_provider_bucket_migrations(db: &Database) -> Result<(), Ap
         }
     }
 
-    Ok(())
+    Ok(mutated_providers)
 }
 
 fn export_db_to_multi_app_config(db: &Database) -> Result<MultiAppConfig, AppError> {
@@ -588,69 +595,7 @@ fn persist_multi_app_config_to_db_preserving_current_providers(
     config: &MultiAppConfig,
     app_types: &[crate::app_config::AppType],
 ) -> Result<(), AppError> {
-    use crate::app_config::AppType;
-
-    let preserved_current_apps = app_types
-        .iter()
-        .map(crate::app_config::AppType::as_str)
-        .collect::<std::collections::HashSet<_>>();
-
-    for app in [
-        AppType::Claude,
-        AppType::Codex,
-        AppType::Gemini,
-        AppType::OpenCode,
-        AppType::Hermes,
-        AppType::OpenClaw,
-    ] {
-        let app_key = app.as_str();
-        let manager = config.get_manager(&app);
-
-        let desired = manager
-            .map(|m| {
-                m.providers
-                    .keys()
-                    .cloned()
-                    .collect::<std::collections::HashSet<_>>()
-            })
-            .unwrap_or_default();
-        let existing = db.get_all_providers(app_key)?;
-
-        // Upsert desired
-        if let Some(m) = manager {
-            for provider in m.providers.values() {
-                db.save_provider(app_key, provider)?;
-            }
-
-            if !preserved_current_apps.contains(app_key) && !m.current.trim().is_empty() {
-                db.set_current_provider(app_key, &m.current)?;
-            }
-        }
-
-        // Delete removed (only within supported apps)
-        for (id, _) in existing.iter() {
-            if !desired.contains(id) {
-                db.delete_provider(app_key, id)?;
-            }
-        }
-
-        // Common config snippets
-        db.set_config_snippet(app_key, config.common_config_snippets.get(&app).cloned())?;
-    }
-
-    // MCP servers (global, unified)
-    let desired_servers = config.mcp.servers.as_ref().cloned().unwrap_or_default();
-    let existing_servers = db.get_all_mcp_servers()?;
-    for server in desired_servers.values() {
-        db.save_mcp_server(server)?;
-    }
-    for (id, _) in existing_servers.iter() {
-        if !desired_servers.contains_key(id) {
-            db.delete_mcp_server(id)?;
-        }
-    }
-
-    Ok(())
+    db.persist_multi_app_config_preserving_current_providers(config, app_types)
 }
 
 fn load_skills_index_for_migration(

@@ -2,14 +2,52 @@
 //!
 //! 提供供应商（Provider）的 CRUD 操作。
 
+use crate::app_config::{AppType, McpServer, MultiAppConfig};
 use crate::database::dao::providers_seed::{is_official_seed_id, OFFICIAL_SEEDS};
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::provider::{Provider, ProviderMeta};
 use indexmap::IndexMap;
-use rusqlite::params;
+use rusqlite::{params, Connection, Transaction};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+
+fn provider_persisted_fields_eq(existing: &Provider, desired: &Provider) -> bool {
+    if existing.name != desired.name
+        || existing.settings_config != desired.settings_config
+        || existing.website_url != desired.website_url
+        || existing.category != desired.category
+        || existing.created_at != desired.created_at
+        || existing.sort_index != desired.sort_index
+        || existing.notes != desired.notes
+        || existing.icon != desired.icon
+        || existing.icon_color != desired.icon_color
+    {
+        return false;
+    }
+
+    let mut existing_meta = existing.meta.clone().unwrap_or_default();
+    existing_meta.custom_endpoints.clear();
+    let mut desired_meta = desired.meta.clone().unwrap_or_default();
+    desired_meta.custom_endpoints.clear();
+
+    serde_json::to_value(&existing_meta).ok() == serde_json::to_value(&desired_meta).ok()
+}
+
+fn mcp_server_eq(a: &McpServer, b: &McpServer) -> bool {
+    a.id == b.id
+        && a.name == b.name
+        && a.server == b.server
+        && a.apps.claude == b.apps.claude
+        && a.apps.codex == b.apps.codex
+        && a.apps.gemini == b.apps.gemini
+        && a.apps.opencode == b.apps.opencode
+        && a.apps.hermes == b.apps.hermes
+        && a.description == b.description
+        && a.homepage == b.homepage
+        && a.docs == b.docs
+        && a.tags == b.tags
+}
 
 impl Database {
     pub(crate) fn unbind_codex_managed_accounts(
@@ -100,12 +138,11 @@ impl Database {
     }
 
     /// 获取指定应用类型的所有供应商
-    pub fn get_all_providers(
-        &self,
+    pub(crate) fn get_all_providers_on_conn(
+        conn: &Connection,
         app_type: &str,
     ) -> Result<IndexMap<String, Provider>, AppError> {
-        let conn = lock_conn!(self.conn);
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, settings_config, website_url, category, created_at, sort_index, notes, icon, icon_color, meta, in_failover_queue
              FROM providers WHERE app_type = ?1
              ORDER BY COALESCE(sort_index, 999999), created_at ASC, id ASC"
@@ -131,9 +168,9 @@ impl Database {
                 let meta: ProviderMeta = serde_json::from_str(&meta_str).unwrap_or_default();
 
                 Ok((
-                    id,
+                    id.clone(),
                     Provider {
-                        id: "".to_string(), // Placeholder, set below
+                        id,
                         name,
                         settings_config,
                         website_url,
@@ -152,51 +189,77 @@ impl Database {
 
         let mut providers = IndexMap::new();
         for provider_res in provider_iter {
-            let (id, mut provider) = provider_res.map_err(|e| AppError::Database(e.to_string()))?;
-            provider.id = id.clone();
+            let (id, provider) = provider_res.map_err(|e| AppError::Database(e.to_string()))?;
+            providers.insert(id, provider);
+        }
 
-            // 加载 endpoints
-            let mut stmt_endpoints = conn.prepare(
-                "SELECT url, added_at FROM provider_endpoints WHERE provider_id = ?1 AND app_type = ?2 ORDER BY added_at ASC, url ASC"
-            ).map_err(|e| AppError::Database(e.to_string()))?;
+        if !providers.is_empty() {
+            let mut stmt_endpoints = conn
+                .prepare_cached(
+                    "SELECT provider_id, url, added_at
+                     FROM provider_endpoints
+                     WHERE app_type = ?1
+                     ORDER BY added_at ASC, url ASC",
+                )
+                .map_err(|e| AppError::Database(e.to_string()))?;
 
             let endpoints_iter = stmt_endpoints
-                .query_map(params![id, app_type], |row| {
-                    let url: String = row.get(0)?;
-                    let added_at: Option<i64> = row.get(1)?;
-                    Ok((
-                        url,
-                        crate::settings::CustomEndpoint {
-                            url: "".to_string(),
-                            added_at: added_at.unwrap_or(0),
-                            last_used: None,
-                        },
-                    ))
+                .query_map(params![app_type], |row| {
+                    let provider_id: String = row.get(0)?;
+                    let url: String = row.get(1)?;
+                    let added_at: Option<i64> = row.get(2)?;
+                    Ok((provider_id, url, added_at.unwrap_or(0)))
                 })
                 .map_err(|e| AppError::Database(e.to_string()))?;
 
-            let mut custom_endpoints = HashMap::new();
+            let mut endpoints_by_provider: HashMap<
+                String,
+                HashMap<String, crate::settings::CustomEndpoint>,
+            > = HashMap::new();
             for ep_res in endpoints_iter {
-                let (url, mut ep) = ep_res.map_err(|e| AppError::Database(e.to_string()))?;
-                ep.url = url.clone();
-                custom_endpoints.insert(url, ep);
+                let (provider_id, url, added_at) =
+                    ep_res.map_err(|e| AppError::Database(e.to_string()))?;
+                endpoints_by_provider
+                    .entry(provider_id)
+                    .or_default()
+                    .insert(
+                        url.clone(),
+                        crate::settings::CustomEndpoint {
+                            url,
+                            added_at,
+                            last_used: None,
+                        },
+                    );
             }
 
-            if let Some(meta) = &mut provider.meta {
-                meta.custom_endpoints = custom_endpoints;
+            for (provider_id, custom_endpoints) in endpoints_by_provider {
+                if let Some(provider) = providers.get_mut(&provider_id) {
+                    if let Some(meta) = &mut provider.meta {
+                        meta.custom_endpoints = custom_endpoints;
+                    }
+                }
             }
-
-            providers.insert(id, provider);
         }
 
         Ok(providers)
     }
 
-    /// 获取当前激活的供应商 ID
-    pub fn get_current_provider(&self, app_type: &str) -> Result<Option<String>, AppError> {
+    pub fn get_all_providers(
+        &self,
+        app_type: &str,
+    ) -> Result<IndexMap<String, Provider>, AppError> {
         let conn = lock_conn!(self.conn);
+        Self::get_all_providers_on_conn(&conn, app_type)
+    }
+
+    pub(crate) fn get_current_provider_on_conn(
+        conn: &Connection,
+        app_type: &str,
+    ) -> Result<Option<String>, AppError> {
         let mut stmt = conn
-            .prepare("SELECT id FROM providers WHERE app_type = ?1 AND is_current = 1 LIMIT 1")
+            .prepare_cached(
+                "SELECT id FROM providers WHERE app_type = ?1 AND is_current = 1 LIMIT 1",
+            )
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         let mut rows = stmt
@@ -210,6 +273,12 @@ impl Database {
         } else {
             Ok(None)
         }
+    }
+
+    /// 获取当前激活的供应商 ID
+    pub fn get_current_provider(&self, app_type: &str) -> Result<Option<String>, AppError> {
+        let conn = lock_conn!(self.conn);
+        Self::get_current_provider_on_conn(&conn, app_type)
     }
 
     /// 根据 ID 获取单个供应商
@@ -357,12 +426,11 @@ impl Database {
     ///
     /// 注意：更新模式下不同步 endpoints，因为编辑模式下端点通过单独的 API 管理
     /// （add_custom_endpoint / remove_custom_endpoint），避免覆盖用户的修改。
-    pub fn save_provider(&self, app_type: &str, provider: &Provider) -> Result<(), AppError> {
-        let mut conn = lock_conn!(self.conn);
-        let tx = conn
-            .transaction()
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
+    pub(crate) fn save_provider_on_tx(
+        tx: &Transaction<'_>,
+        app_type: &str,
+        provider: &Provider,
+    ) -> Result<(), AppError> {
         // 处理 meta：取出 endpoints 以便单独处理
         let mut meta_clone = provider.meta.clone().unwrap_or_default();
         let endpoints = std::mem::take(&mut meta_clone.custom_endpoints);
@@ -458,16 +526,29 @@ impl Database {
             }
         }
 
+        Ok(())
+    }
+
+    pub fn save_provider(&self, app_type: &str, provider: &Provider) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        Self::save_provider_on_tx(&tx, app_type, provider)?;
+
         tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
-        if let Ok(app) = app_type.parse::<crate::app_config::AppType>() {
+        if let Ok(app) = app_type.parse::<AppType>() {
             self.advance_route_revision(&app);
         }
         Ok(())
     }
 
-    /// 删除供应商
-    pub fn delete_provider(&self, app_type: &str, id: &str) -> Result<(), AppError> {
-        let conn = lock_conn!(self.conn);
+    pub(crate) fn delete_provider_on_conn(
+        conn: &Connection,
+        app_type: &str,
+        id: &str,
+    ) -> Result<(), AppError> {
         let (takeover_enabled, auto_failover_enabled, queued_count, deleting_queued): (
             bool,
             bool,
@@ -506,13 +587,17 @@ impl Database {
         Ok(())
     }
 
-    /// 设置当前供应商
-    pub fn set_current_provider(&self, app_type: &str, id: &str) -> Result<(), AppError> {
-        let mut conn = lock_conn!(self.conn);
-        let tx = conn
-            .transaction()
-            .map_err(|e| AppError::Database(e.to_string()))?;
+    /// 删除供应商
+    pub fn delete_provider(&self, app_type: &str, id: &str) -> Result<(), AppError> {
+        let conn = lock_conn!(self.conn);
+        Self::delete_provider_on_conn(&conn, app_type, id)
+    }
 
+    pub(crate) fn set_current_provider_on_tx(
+        tx: &Transaction<'_>,
+        app_type: &str,
+        id: &str,
+    ) -> Result<(), AppError> {
         // 重置所有为 0
         tx.execute(
             "UPDATE providers SET is_current = 0 WHERE app_type = ?1",
@@ -527,10 +612,121 @@ impl Database {
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+        Ok(())
+    }
+
+    /// 设置当前供应商
+    pub fn set_current_provider(&self, app_type: &str, id: &str) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        Self::set_current_provider_on_tx(&tx, app_type, id)?;
+
         tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
-        if let Ok(app) = app_type.parse::<crate::app_config::AppType>() {
+        if let Ok(app) = app_type.parse::<AppType>() {
             self.advance_route_revision(&app);
         }
+        Ok(())
+    }
+
+    /// Persist a full `MultiAppConfig` snapshot in a single SQLite transaction,
+    /// skipping unchanged rows while optionally preserving `current` provider on specified apps.
+    pub fn persist_multi_app_config_preserving_current_providers(
+        &self,
+        config: &MultiAppConfig,
+        preserved_current_apps: &[AppType],
+    ) -> Result<(), AppError> {
+        let preserved_set = preserved_current_apps
+            .iter()
+            .map(AppType::as_str)
+            .collect::<HashSet<_>>();
+        let mut apps_to_advance_revision: Vec<AppType> = Vec::new();
+
+        {
+            let mut conn = lock_conn!(self.conn);
+            let tx = conn
+                .transaction()
+                .map_err(|e| AppError::Database(e.to_string()))?;
+
+            for app in [
+                AppType::Claude,
+                AppType::Codex,
+                AppType::Gemini,
+                AppType::OpenCode,
+                AppType::Hermes,
+                AppType::OpenClaw,
+            ] {
+                let app_key = app.as_str();
+                let manager = config.get_manager(&app);
+                let desired_ids = manager
+                    .map(|m| m.providers.keys().cloned().collect::<HashSet<_>>())
+                    .unwrap_or_default();
+                let existing = Self::get_all_providers_on_conn(&tx, app_key)?;
+                let mut app_route_changed = false;
+
+                if let Some(m) = manager {
+                    for provider in m.providers.values() {
+                        let unchanged = existing
+                            .get(&provider.id)
+                            .is_some_and(|prev| provider_persisted_fields_eq(prev, provider));
+                        if !unchanged {
+                            Self::save_provider_on_tx(&tx, app_key, provider)?;
+                            app_route_changed = true;
+                        }
+                    }
+
+                    if !preserved_set.contains(app_key) && !m.current.trim().is_empty() {
+                        let current_in_db = Self::get_current_provider_on_conn(&tx, app_key)?;
+                        if current_in_db.as_deref() != Some(m.current.as_str()) {
+                            Self::set_current_provider_on_tx(&tx, app_key, &m.current)?;
+                            app_route_changed = true;
+                        }
+                    }
+                }
+
+                for (id, _) in existing.iter() {
+                    if !desired_ids.contains(id) {
+                        Self::delete_provider_on_conn(&tx, app_key, id)?;
+                        app_route_changed = true;
+                    }
+                }
+
+                if app_route_changed {
+                    apps_to_advance_revision.push(app.clone());
+                }
+
+                let desired_snippet = config.common_config_snippets.get(&app).cloned();
+                let current_snippet = Self::get_config_snippet_on_conn(&tx, app_key)?;
+                if current_snippet != desired_snippet {
+                    Self::set_config_snippet_on_conn(&tx, app_key, desired_snippet)?;
+                }
+            }
+
+            let desired_servers = config.mcp.servers.as_ref().cloned().unwrap_or_default();
+            let existing_servers = Self::get_all_mcp_servers_on_conn(&tx)?;
+            for server in desired_servers.values() {
+                let unchanged = existing_servers
+                    .get(&server.id)
+                    .is_some_and(|existing| mcp_server_eq(existing, server));
+                if !unchanged {
+                    Self::save_mcp_server_on_conn(&tx, server)?;
+                }
+            }
+            for (id, _) in existing_servers.iter() {
+                if !desired_servers.contains_key(id) {
+                    Self::delete_mcp_server_on_conn(&tx, id)?;
+                }
+            }
+
+            tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
+        }
+
+        for app in apps_to_advance_revision {
+            self.advance_route_revision(&app);
+        }
+
         Ok(())
     }
 
@@ -658,6 +854,90 @@ mod tests {
 
         assert!(matches!(err, AppError::InvalidInput(_)));
         assert!(db.get_provider_by_id("queued", "claude")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn get_all_providers_batches_endpoints_across_providers() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        db.save_provider("claude", &provider("p0"))?;
+        db.save_provider("claude", &provider("p1"))?;
+        db.save_provider("claude", &provider("p2"))?;
+
+        db.add_custom_endpoint("claude", "p1", "https://ep1.example.com")?;
+        db.add_custom_endpoint("claude", "p2", "https://ep2b.example.com")?;
+        db.add_custom_endpoint("claude", "p2", "https://ep2a.example.com")?;
+
+        let all = db.get_all_providers("claude")?;
+        assert_eq!(all.len(), 3);
+        assert!(all["p0"].meta.as_ref().unwrap().custom_endpoints.is_empty());
+        assert_eq!(all["p1"].meta.as_ref().unwrap().custom_endpoints.len(), 1);
+        assert!(all["p1"]
+            .meta
+            .as_ref()
+            .unwrap()
+            .custom_endpoints
+            .contains_key("https://ep1.example.com"));
+        let p2_eps = &all["p2"].meta.as_ref().unwrap().custom_endpoints;
+        assert_eq!(p2_eps.len(), 2);
+        assert!(p2_eps.contains_key("https://ep2a.example.com"));
+        assert!(p2_eps.contains_key("https://ep2b.example.com"));
+        Ok(())
+    }
+
+    #[test]
+    fn persist_multi_app_config_single_tx_skips_unchanged_and_preserves_state(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        db.save_provider("claude", &provider("keep"))?;
+        db.save_provider("claude", &provider("remove-me"))?;
+        db.set_current_provider("claude", "keep")?;
+        db.add_to_failover_queue("claude", "keep")?;
+        db.add_custom_endpoint("claude", "keep", "https://kept.example.com")?;
+
+        let mut cfg = MultiAppConfig::default();
+        cfg.ensure_app(&AppType::Claude);
+        let manager = cfg.get_manager_mut(&AppType::Claude).unwrap();
+        let mut keep_updated = provider("keep");
+        keep_updated.in_failover_queue = false;
+        let mut added = provider("added");
+        added.name = "Added Provider".to_string();
+        manager.providers.insert("keep".to_string(), keep_updated);
+        manager.providers.insert("added".to_string(), added);
+        manager.current = "added".to_string();
+        cfg.common_config_snippets
+            .set(&AppType::Claude, Some("{\"k\":1}".to_string()));
+
+        db.persist_multi_app_config_preserving_current_providers(&cfg, &[AppType::Claude])?;
+
+        // Preserved current provider on AppType::Claude and preserved failover/endpoints on update.
+        assert_eq!(
+            db.get_current_provider("claude")?.as_deref(),
+            Some("keep"),
+            "current provider should be preserved for AppType::Claude"
+        );
+        let reloaded_all = db.get_all_providers("claude")?;
+        let reloaded_keep = reloaded_all
+            .get("keep")
+            .expect("keep provider should exist");
+        assert!(reloaded_keep.in_failover_queue);
+        assert!(reloaded_keep
+            .meta
+            .as_ref()
+            .unwrap()
+            .custom_endpoints
+            .contains_key("https://kept.example.com"));
+        assert!(reloaded_all.contains_key("added"));
+        assert!(!reloaded_all.contains_key("remove-me"));
+        assert_eq!(
+            db.get_config_snippet("claude")?.as_deref(),
+            Some("{\"k\":1}")
+        );
+
+        // Second identical persist (with empty preserved list) switches current to "added"
+        // and leaves everything else intact cleanly.
+        db.persist_multi_app_config_preserving_current_providers(&cfg, &[])?;
+        assert_eq!(db.get_current_provider("claude")?.as_deref(), Some("added"));
         Ok(())
     }
 }

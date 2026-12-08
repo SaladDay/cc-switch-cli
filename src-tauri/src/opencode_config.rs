@@ -281,6 +281,37 @@ pub fn remove_mcp_server(id: &str) -> Result<(), AppError> {
     write_opencode_config(&config)
 }
 
+pub fn sync_mcp_servers_batch(
+    updates: &[(&str, Value)],
+    removals: &[&str],
+) -> Result<(), AppError> {
+    let path = get_opencode_config_path();
+    if !path.exists() && updates.is_empty() {
+        return Ok(());
+    }
+
+    let mut config = read_opencode_config()?;
+    let before = config.clone();
+
+    if !updates.is_empty() && config.get("mcp").is_none() {
+        config["mcp"] = json!({});
+    }
+    if let Some(mcp) = config.get_mut("mcp").and_then(Value::as_object_mut) {
+        for (id, spec) in updates {
+            mcp.insert((*id).to_string(), spec.clone());
+        }
+        for id in removals {
+            mcp.remove(*id);
+        }
+    }
+
+    if config == before {
+        return Ok(());
+    }
+
+    write_opencode_config(&config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

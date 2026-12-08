@@ -67,6 +67,14 @@ pub enum McpCommand {
 }
 
 pub fn execute(cmd: McpCommand, app: Option<AppType>) -> Result<(), AppError> {
+    execute_with_state(cmd, app, None)
+}
+
+pub fn execute_with_state(
+    cmd: McpCommand,
+    app: Option<AppType>,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     let app_type = app.unwrap_or(AppType::Claude);
     if matches!(app_type, AppType::Pi) {
         return Err(AppError::InvalidInput(
@@ -75,25 +83,32 @@ pub fn execute(cmd: McpCommand, app: Option<AppType>) -> Result<(), AppError> {
     }
 
     match cmd {
-        McpCommand::List => list_servers(app_type),
-        McpCommand::Add => add_server(app_type),
-        McpCommand::Edit { id } => edit_server(app_type, &id),
-        McpCommand::Delete { id } => delete_server(&id),
-        McpCommand::Enable { id, apps } => set_server_enabled(app_type, &id, &apps, true),
-        McpCommand::Disable { id, apps } => set_server_enabled(app_type, &id, &apps, false),
-        McpCommand::SetApps { id, apps } => set_server_apps(&id, &apps),
+        McpCommand::List => list_servers(app_type, initial_state),
+        McpCommand::Add => add_server(app_type, initial_state),
+        McpCommand::Edit { id } => edit_server(app_type, &id, initial_state),
+        McpCommand::Delete { id } => delete_server(&id, initial_state),
+        McpCommand::Enable { id, apps } => {
+            set_server_enabled(app_type, &id, &apps, true, initial_state)
+        }
+        McpCommand::Disable { id, apps } => {
+            set_server_enabled(app_type, &id, &apps, false, initial_state)
+        }
+        McpCommand::SetApps { id, apps } => set_server_apps(&id, &apps, initial_state),
         McpCommand::Validate { command } => validate_command(&command),
-        McpCommand::Sync => sync_servers(),
-        McpCommand::Import => import_servers(),
+        McpCommand::Sync => sync_servers(initial_state),
+        McpCommand::Import => import_servers(initial_state),
     }
 }
 
-fn get_state() -> Result<AppState, AppError> {
-    AppState::try_new()
+fn resolve_state(initial_state: Option<AppState>) -> Result<AppState, AppError> {
+    match initial_state {
+        Some(state) => Ok(state),
+        None => AppState::try_new(),
+    }
 }
 
-fn list_servers(app_type: AppType) -> Result<(), AppError> {
-    let state = get_state()?;
+fn list_servers(app_type: AppType, initial_state: Option<AppState>) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let servers = McpService::get_all_servers(&state)?;
 
     if servers.is_empty() {
@@ -145,8 +160,8 @@ fn list_servers(app_type: AppType) -> Result<(), AppError> {
     Ok(())
 }
 
-fn delete_server(id: &str) -> Result<(), AppError> {
-    let state = get_state()?;
+fn delete_server(id: &str, initial_state: Option<AppState>) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
 
     // 检查服务器是否存在
     let servers = McpService::get_all_servers(&state)?;
@@ -232,8 +247,9 @@ fn set_server_enabled(
     id: &str,
     raw_apps: &[String],
     enabled: bool,
+    initial_state: Option<AppState>,
 ) -> Result<(), AppError> {
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let apps = app_targets_or_default(raw_apps, app_type, "MCP")?;
 
     // 检查服务器是否存在
@@ -267,8 +283,12 @@ fn set_server_enabled(
     Ok(())
 }
 
-fn set_server_apps(id: &str, raw_apps: &[String]) -> Result<(), AppError> {
-    let state = get_state()?;
+fn set_server_apps(
+    id: &str,
+    raw_apps: &[String],
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let targets = parse_app_targets(raw_apps, "MCP")?;
     let mut apps = McpApps::default();
     for target in &targets {
@@ -295,8 +315,8 @@ fn set_server_apps(id: &str, raw_apps: &[String]) -> Result<(), AppError> {
     Ok(())
 }
 
-fn sync_servers() -> Result<(), AppError> {
-    let state = get_state()?;
+fn sync_servers(initial_state: Option<AppState>) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
 
     println!("{}", info("Syncing all enabled MCP servers..."));
 
@@ -311,8 +331,8 @@ fn sync_servers() -> Result<(), AppError> {
     Ok(())
 }
 
-fn import_servers() -> Result<(), AppError> {
-    let state = get_state()?;
+fn import_servers(initial_state: Option<AppState>) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
 
     println!(
         "{}",
@@ -343,7 +363,7 @@ fn import_servers() -> Result<(), AppError> {
     Ok(())
 }
 
-fn add_server(_app_type: AppType) -> Result<(), AppError> {
+fn add_server(_app_type: AppType, initial_state: Option<AppState>) -> Result<(), AppError> {
     let mut apps = McpApps::default();
     apps.set_enabled_for(&_app_type, true);
 
@@ -377,7 +397,7 @@ fn add_server(_app_type: AppType) -> Result<(), AppError> {
 
     // The external editor may stay open for a while, so load the latest state
     // only when the user is ready to submit.
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     if McpService::get_all_servers(&state)?.contains_key(server.id.trim()) {
         return Err(AppError::InvalidInput(format!(
             "MCP server ID already exists: {}",
@@ -395,8 +415,12 @@ fn add_server(_app_type: AppType) -> Result<(), AppError> {
     Ok(())
 }
 
-fn edit_server(_app_type: AppType, id: &str) -> Result<(), AppError> {
-    let state = get_state()?;
+fn edit_server(
+    _app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let servers = McpService::get_all_servers(&state)?;
     let Some(existing) = servers.get(id).cloned() else {
         return Err(AppError::InvalidInput(format!(
