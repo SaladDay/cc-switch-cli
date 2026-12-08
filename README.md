@@ -145,7 +145,7 @@ cc-switch provider list              # List providers
 cc-switch provider switch <id>       # Switch provider
 cc-switch use <id>                   # Switch provider (shortcut)
 cc-switch provider export <id>       # Export a Claude provider to a standalone settings file
-cc-switch provider stream-check <id> # Check provider stream health
+cc-switch provider stream-check <id> # Check provider HTTP reachability
 cc-switch start claude <id>          # Launch Claude with this provider without switching globally
 cc-switch start codex <id>           # Launch Codex with this provider without switching globally
 cc-switch start codex <id> --shared-sessions # Share persistent Codex history across providers
@@ -334,7 +334,7 @@ cc-switch provider duplicate <id>    # Duplicate a provider
 cc-switch provider delete <id>       # Delete provider
 cc-switch provider export <id>       # Export to ./.claude/settings.local.json for Claude auto-load
 cc-switch provider speedtest <id>    # Test API latency
-cc-switch provider stream-check <id> # Run stream health check
+cc-switch provider stream-check <id> # Check provider HTTP reachability
 cc-switch provider fetch-models <id> # Fetch remote model list
 cc-switch provider export <id> --output ~/.claude/settings-demo.json # Custom settings file path
 ```

@@ -143,7 +143,7 @@ cc-switch provider list              # 列出供应商
 cc-switch provider switch <id>       # 切换供应商
 cc-switch use <id>                   # 切换供应商（快捷命令）
 cc-switch provider export <id>       # 导出 Claude 供应商为独立 settings 文件
-cc-switch provider stream-check <id> # 检查供应商流式健康
+cc-switch provider stream-check <id> # 检查供应商 HTTP 连通性
 cc-switch start claude <id>          # 用指定供应商启动 Claude，不切换全局供应商
 cc-switch start codex <id>           # 用指定供应商启动 Codex，不切换全局供应商
 cc-switch start codex <id> --shared-sessions # 不同供应商共享持久化 Codex 历史
@@ -323,7 +323,7 @@ sudo cp target/release/cc-switch /usr/local/bin/
 Pi 供应商遵循原生的增量管理模型：是否启用完全取决于 `models.json.providers` 中的成员关系。CC-Switch 不会修改 Pi 的登录凭据或全局默认供应商/模型。
 Pi TUI 延续其他应用的表格、表单与快捷键交互，并将预设、系统提示词和 Prompt Templates 分为独立页面。
 
-**功能：** 一键切换、Claude 独立 settings 导出、多端点支持、API 密钥管理、远端模型发现，以及按应用提供的速度测试、流式健康检查等诊断能力。
+**功能：** 一键切换、Claude 独立 settings 导出、多端点支持、API 密钥管理、远端模型发现，以及按应用提供的速度测试、HTTP 连通性检查等诊断能力。
 
 ```bash
 cc-switch provider list              # 列出所有供应商
@@ -336,7 +336,7 @@ cc-switch provider duplicate <id>    # 复制供应商
 cc-switch provider delete <id>       # 删除供应商
 cc-switch provider export <id>       # 导出到当前目录 ./.claude/settings.local.json 并供 Claude 自动加载
 cc-switch provider speedtest <id>    # 测试 API 延迟
-cc-switch provider stream-check <id> # 执行流式健康检查
+cc-switch provider stream-check <id> # 执行HTTP 连通性检查
 cc-switch provider fetch-models <id> # 拉取远端模型列表
 cc-switch provider export <id> --output ~/.claude/settings-demo.json # 自定义 settings 文件路径
 ```

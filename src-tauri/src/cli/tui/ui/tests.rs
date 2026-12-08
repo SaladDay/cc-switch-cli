@@ -12887,7 +12887,7 @@ fn openclaw_provider_list_key_bar_shows_test_hint_only() {
 
     assert!(all.contains("t test"));
     assert!(!all.contains("speedtest"));
-    assert!(!all.contains("stream check"));
+    assert!(!all.contains("connectivity check"));
 }
 
 #[test]
@@ -12908,7 +12908,7 @@ fn provider_test_menu_renders_supported_test_actions() {
 
     assert!(all.contains("Test"), "{all}");
     assert!(all.contains("speedtest"), "{all}");
-    assert!(all.contains("stream check"), "{all}");
+    assert!(all.contains("connectivity check"), "{all}");
 }
 
 #[test]
@@ -12928,7 +12928,7 @@ fn openclaw_provider_test_menu_hides_stream_check() {
     let all = all_text(&render(&app, &data));
 
     assert!(all.contains("speedtest"), "{all}");
-    assert!(!all.contains("stream check"), "{all}");
+    assert!(!all.contains("connectivity check"), "{all}");
 }
 
 #[test]
@@ -13195,7 +13195,7 @@ fn opencode_provider_list_key_bar_uses_config_membership_actions() {
     assert!(all.contains("Space add/remove"), "{all}");
     assert!(all.contains("t test"), "{all}");
     assert!(!all.contains("s add/remove"), "{all}");
-    assert!(!all.contains("c stream check"), "{all}");
+    assert!(!all.contains("c connectivity check"), "{all}");
     assert!(!all.contains("x set default"), "{all}");
 }
 
