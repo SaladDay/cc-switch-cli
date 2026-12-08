@@ -155,20 +155,32 @@ impl fmt::Display for UsageQueryTemplate {
     }
 }
 
-pub fn execute(cmd: ProviderUsageQueryCommand, app_type: AppType) -> Result<(), AppError> {
+pub fn execute_with_state(
+    cmd: ProviderUsageQueryCommand,
+    app_type: AppType,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     match cmd {
-        ProviderUsageQueryCommand::Show { id, json } => show(app_type, &id, json),
-        ProviderUsageQueryCommand::Set(command) => set(app_type, command),
-        ProviderUsageQueryCommand::Clear { id } => clear(app_type, &id),
+        ProviderUsageQueryCommand::Show { id, json } => show(app_type, &id, json, initial_state),
+        ProviderUsageQueryCommand::Set(command) => set(app_type, command, initial_state),
+        ProviderUsageQueryCommand::Clear { id } => clear(app_type, &id, initial_state),
     }
 }
 
-fn get_state() -> Result<AppState, AppError> {
-    AppState::try_new()
+fn resolve_state(initial_state: Option<AppState>) -> Result<AppState, AppError> {
+    match initial_state {
+        Some(state) => Ok(state),
+        None => AppState::try_new(),
+    }
 }
 
-fn show(app_type: AppType, id: &str, json: bool) -> Result<(), AppError> {
-    let state = get_state()?;
+fn show(
+    app_type: AppType,
+    id: &str,
+    json: bool,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let provider = find_provider(&state, &app_type, id)?;
     let usage_script = provider
         .meta
@@ -227,8 +239,12 @@ fn show(app_type: AppType, id: &str, json: bool) -> Result<(), AppError> {
     Ok(())
 }
 
-fn set(app_type: AppType, command: ProviderUsageQuerySetCommand) -> Result<(), AppError> {
-    let state = get_state()?;
+fn set(
+    app_type: AppType,
+    command: ProviderUsageQuerySetCommand,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let mut provider = find_provider(&state, &app_type, &command.id)?;
     let existing = provider
         .meta
@@ -331,8 +347,8 @@ fn validate_usage_template_compatibility(
     Ok(())
 }
 
-fn clear(app_type: AppType, id: &str) -> Result<(), AppError> {
-    let state = get_state()?;
+fn clear(app_type: AppType, id: &str, initial_state: Option<AppState>) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     if app_type == AppType::Pi {
         ProviderService::clear_pi_usage_script(&state, id)?;
         println!("{}", success("✓ Usage Query configuration cleared"));

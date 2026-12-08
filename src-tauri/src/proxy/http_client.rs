@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 struct ProxyHttpState {
+    configured: bool,
     proxy_url: Option<String>,
     client: Option<Client>,
     generation: u64,
@@ -14,6 +15,7 @@ struct ProxyHttpState {
 }
 
 static PROXY_STATE: RwLock<ProxyHttpState> = RwLock::new(ProxyHttpState {
+    configured: false,
     proxy_url: None,
     client: None,
     generation: 0,
@@ -104,19 +106,66 @@ fn get_proxy_port() -> u16 {
         .unwrap_or(15721)
 }
 
+fn validate_proxy_url(proxy_url: Option<&str>) -> Result<Option<&str>, String> {
+    let effective_url = proxy_url.filter(|value| !value.trim().is_empty());
+    if let Some(url) = effective_url {
+        let parsed = url::Url::parse(url)
+            .map_err(|error| format!("Invalid proxy URL '{}': {}", mask_url(url), error))?;
+
+        let scheme = parsed.scheme();
+        if !["http", "https", "socks5", "socks5h"].contains(&scheme) {
+            return Err(format!(
+                "Invalid proxy scheme '{}' in URL '{}'. Supported: http, https, socks5, socks5h",
+                scheme,
+                mask_url(url)
+            ));
+        }
+
+        reqwest::Proxy::all(url)
+            .map_err(|error| format!("Invalid proxy URL '{}': {}", mask_url(url), error))?;
+    }
+    Ok(effective_url)
+}
+
 pub fn init(proxy_url: Option<&str>) -> Result<(), String> {
-    apply_proxy(proxy_url)
+    let effective_url = validate_proxy_url(proxy_url)?;
+
+    let mut state = PROXY_STATE.write().map_err(|error| {
+        log::error!("[GlobalProxy] [GP-001] Failed to acquire write lock: {error}");
+        "Failed to initialize proxy: lock poisoned".to_string()
+    })?;
+    if state.configured && state.proxy_url.as_deref() == effective_url {
+        return Ok(());
+    }
+
+    let next = ProxyHttpState {
+        configured: true,
+        proxy_url: effective_url.map(str::to_owned),
+        client: None,
+        generation: state.generation.wrapping_add(1),
+        no_redirect: None,
+    };
+    let previous = std::mem::replace(&mut *state, next);
+    drop(state);
+    drop(previous);
+
+    log::info!(
+        "[GlobalProxy] Configured (lazy): {}",
+        effective_url
+            .map(mask_url)
+            .unwrap_or_else(|| "direct connection".to_string())
+    );
+
+    Ok(())
 }
 
 #[allow(dead_code)]
 pub fn validate_proxy(proxy_url: Option<&str>) -> Result<(), String> {
-    let effective_url = proxy_url.filter(|value| !value.trim().is_empty());
-    build_client(effective_url)?;
-    Ok(())
+    validate_proxy_url(proxy_url).map(|_| ())
 }
 
 pub fn apply_proxy(proxy_url: Option<&str>) -> Result<(), String> {
-    let effective_url = proxy_url.filter(|value| !value.trim().is_empty());
+    let effective_url = validate_proxy_url(proxy_url)?;
     let new_client = build_client(effective_url)?;
 
     let mut state = PROXY_STATE.write().map_err(|error| {
@@ -124,6 +173,7 @@ pub fn apply_proxy(proxy_url: Option<&str>) -> Result<(), String> {
         "Failed to update proxy: lock poisoned".to_string()
     })?;
     let next = ProxyHttpState {
+        configured: true,
         proxy_url: effective_url.map(str::to_owned),
         client: Some(new_client),
         generation: state.generation.wrapping_add(1),
@@ -154,12 +204,35 @@ fn fallback_client() -> Client {
 }
 
 pub fn get() -> Client {
-    if let Ok(state) = PROXY_STATE.read() {
-        if let Some(client) = state.client.clone() {
-            return client;
+    let (configured, proxy_url, observed_gen) = match PROXY_STATE.read() {
+        Ok(state) => {
+            if let Some(client) = state.client.clone() {
+                return client;
+            }
+            (state.configured, state.proxy_url.clone(), state.generation)
+        }
+        Err(_) => return fallback_client(),
+    };
+
+    if !configured {
+        return fallback_client();
+    }
+
+    let client = match build_client(proxy_url.as_deref()) {
+        Ok(client) => client,
+        Err(error) => {
+            log::error!("[GlobalProxy] Failed to lazily build HTTP client: {error}");
+            return fallback_client();
+        }
+    };
+
+    if let Ok(mut state) = PROXY_STATE.write() {
+        if state.configured && state.generation == observed_gen && state.client.is_none() {
+            state.client = Some(client.clone());
         }
     }
-    fallback_client()
+
+    client
 }
 
 pub fn get_current_proxy_url() -> Option<String> {
@@ -198,11 +271,15 @@ pub(crate) fn upstream_for_url(url: &str) -> (Option<String>, Client) {
     if is_loopback_url(url) {
         return (None, direct_client());
     }
-    PROXY_STATE
+    let is_configured = PROXY_STATE
         .read()
         .ok()
-        .and_then(|state| Some((state.proxy_url.clone(), state.client.clone()?)))
-        .unwrap_or_else(|| (None, fallback_client()))
+        .is_some_and(|state| state.configured || state.client.is_some());
+    if is_configured {
+        (get_current_proxy_url(), get())
+    } else {
+        (None, fallback_client())
+    }
 }
 
 pub(crate) fn system_proxy_candidate() -> Option<(Client, u64)> {
@@ -252,19 +329,7 @@ fn configure_client_from(
     mut builder: reqwest::ClientBuilder,
     proxy_url: Option<&str>,
 ) -> Result<Client, String> {
-    if let Some(url) = proxy_url {
-        let parsed = url::Url::parse(url)
-            .map_err(|error| format!("Invalid proxy URL '{}': {}", mask_url(url), error))?;
-
-        let scheme = parsed.scheme();
-        if !["http", "https", "socks5", "socks5h"].contains(&scheme) {
-            return Err(format!(
-                "Invalid proxy scheme '{}' in URL '{}'. Supported: http, https, socks5, socks5h",
-                scheme,
-                mask_url(url)
-            ));
-        }
-
+    if let Some(url) = validate_proxy_url(proxy_url)? {
         let proxy = reqwest::Proxy::all(url)
             .map_err(|error| format!("Invalid proxy URL '{}': {}", mask_url(url), error))?;
         builder = builder.proxy(proxy);
@@ -877,5 +942,40 @@ mod tests {
                 .as_u16(),
             200
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_lazy_init_defers_client_build_until_get_and_validates_url() {
+        let previous = get_current_proxy_url();
+        apply_proxy(Some("http://127.0.0.1:7890")).expect("apply valid explicit proxy");
+        let gen_before_invalid = generation();
+        assert!(init(Some("invalid-scheme://127.0.0.1:7890")).is_err());
+        assert_eq!(generation(), gen_before_invalid);
+        assert_eq!(
+            get_current_proxy_url().as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        init(None).expect("lazy init direct");
+        assert!(
+            PROXY_STATE
+                .read()
+                .expect("read proxy state")
+                .client
+                .is_none(),
+            "init must defer building reqwest::Client until first get()"
+        );
+        let _ = get();
+        assert!(
+            PROXY_STATE
+                .read()
+                .expect("read proxy state")
+                .client
+                .is_some(),
+            "first get() must populate cached reqwest::Client"
+        );
+
+        apply_proxy(previous.as_deref()).expect("restore proxy state");
     }
 }

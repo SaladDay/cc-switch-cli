@@ -68,11 +68,18 @@ struct ProviderQuotaOutput {
     error: Option<String>,
 }
 
-fn get_state() -> Result<AppState, AppError> {
-    AppState::try_new()
+fn resolve_state(initial_state: Option<AppState>) -> Result<AppState, AppError> {
+    match initial_state {
+        Some(state) => Ok(state),
+        None => AppState::try_new(),
+    }
 }
-pub(crate) fn list_providers(app_type: AppType) -> Result<(), AppError> {
-    let state = get_state()?;
+
+pub(crate) fn list_providers(
+    app_type: AppType,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let app_str = app_type.as_str().to_string();
     let providers = ProviderService::list(&state, app_type.clone())?;
     let current_id = ProviderService::current(&state, app_type.clone())?;
@@ -138,14 +145,17 @@ pub(crate) fn list_providers(app_type: AppType) -> Result<(), AppError> {
     Ok(())
 }
 
-pub(crate) fn show_current(app_type: AppType) -> Result<(), AppError> {
+pub(crate) fn show_current(
+    app_type: AppType,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     if matches!(app_type, AppType::Pi) {
         return Err(AppError::InvalidInput(
             "Pi owns the current/default provider; CC Switch only manages explicit models.json entries"
                 .to_string(),
         ));
     }
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let current_id = ProviderService::current(&state, app_type.clone())?;
     let providers = ProviderService::list(&state, app_type.clone())?;
 
@@ -227,8 +237,12 @@ pub(crate) fn show_current(app_type: AppType) -> Result<(), AppError> {
     Ok(())
 }
 
-pub(crate) fn speedtest_provider(app_type: AppType, id: &str) -> Result<(), AppError> {
-    let state = get_state()?;
+pub(crate) fn speedtest_provider(
+    app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let providers = ProviderService::list(&state, app_type.clone())?;
     let provider = providers
         .get(id)
@@ -281,8 +295,12 @@ pub(crate) fn speedtest_provider(app_type: AppType, id: &str) -> Result<(), AppE
     Ok(())
 }
 
-pub(crate) fn stream_check_provider(app_type: AppType, id: &str) -> Result<(), AppError> {
-    let state = get_state()?;
+pub(crate) fn stream_check_provider(
+    app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let providers = ProviderService::list(&state, app_type.clone())?;
     let provider = providers
         .get(id)
@@ -321,8 +339,12 @@ pub(crate) fn stream_check_provider(app_type: AppType, id: &str) -> Result<(), A
     Ok(())
 }
 
-pub(crate) fn fetch_models_provider(app_type: AppType, id: &str) -> Result<(), AppError> {
-    let state = get_state()?;
+pub(crate) fn fetch_models_provider(
+    app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let providers = ProviderService::list(&state, app_type.clone())?;
     let provider = providers
         .get(id)
@@ -432,8 +454,9 @@ pub(crate) fn quota_provider(
     reset: bool,
     credit_id: Option<String>,
     confirm: bool,
+    initial_state: Option<AppState>,
 ) -> Result<(), AppError> {
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let providers = ProviderService::list(&state, app_type.clone())?;
     let provider = providers
         .get(id)

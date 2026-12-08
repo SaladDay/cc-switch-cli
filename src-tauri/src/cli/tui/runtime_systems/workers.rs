@@ -34,6 +34,20 @@ static SESSION_SCAN_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SESSION_PROJECT_CATALOG_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SESSION_PROJECT_FILTER_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+fn lazy_current_thread_runtime(
+    slot: &mut Option<Result<tokio::runtime::Runtime, String>>,
+) -> Result<&tokio::runtime::Runtime, String> {
+    match slot.get_or_insert_with(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(err) => Err(err.clone()),
+    }
+}
+
 pub(crate) fn start_proxy_system() -> Result<ProxySystem, AppError> {
     let (result_tx, result_rx) = mpsc::channel::<ProxyMsg>();
     let (req_tx, req_rx) = mpsc::channel::<ProxyReq>();
@@ -176,44 +190,7 @@ fn codex_history_operation_loop(
 }
 
 fn proxy_worker_loop(rx: mpsc::Receiver<ProxyReq>, tx: mpsc::Sender<ProxyMsg>) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            let err = e.to_string();
-            while let Ok(req) = rx.recv() {
-                match req {
-                    ProxyReq::SetManagedSessionForCurrentApp {
-                        request_id,
-                        app_type,
-                        enabled,
-                        base_reload_token,
-                    } => {
-                        let _ = tx.send(ProxyMsg::ManagedSessionFinished {
-                            request_id,
-                            app_type,
-                            enabled,
-                            base_reload_token,
-                            outcome: ManagedSessionOutcome::Failed(err.clone()),
-                        });
-                    }
-                    ProxyReq::RefreshSnapshot {
-                        request_id,
-                        app_type,
-                    } => {
-                        let _ = tx.send(ProxyMsg::SnapshotRefreshed {
-                            request_id,
-                            app_type,
-                            result: Err(err.clone()),
-                        });
-                    }
-                }
-            }
-            return;
-        }
-    };
+    let mut rt_slot = None;
 
     while let Ok(req) = rx.recv() {
         match req {
@@ -223,21 +200,24 @@ fn proxy_worker_loop(rx: mpsc::Receiver<ProxyReq>, tx: mpsc::Sender<ProxyMsg>) {
                 enabled,
                 base_reload_token,
             } => {
-                let outcome = match load_state().map_err(|e| e.to_string()) {
+                let outcome = match lazy_current_thread_runtime(&mut rt_slot) {
                     Err(error) => ManagedSessionOutcome::Failed(error),
-                    Ok(state) => match rt.block_on(
-                        state
-                            .proxy_service
-                            .set_managed_session_for_app(app_type.as_str(), enabled),
-                    ) {
+                    Ok(rt) => match load_state().map_err(|e| e.to_string()) {
                         Err(error) => ManagedSessionOutcome::Failed(error),
-                        Ok(()) => ManagedSessionOutcome::Applied {
-                            snapshot: rt
-                                .block_on(load_provider_runtime_snapshot_from_state_async(
-                                    &state, &app_type,
-                                ))
-                                .map(Box::new)
-                                .map_err(|error| error.to_string()),
+                        Ok(state) => match rt.block_on(
+                            state
+                                .proxy_service
+                                .set_managed_session_for_app(app_type.as_str(), enabled),
+                        ) {
+                            Err(error) => ManagedSessionOutcome::Failed(error),
+                            Ok(()) => ManagedSessionOutcome::Applied {
+                                snapshot: rt
+                                    .block_on(load_provider_runtime_snapshot_from_state_async(
+                                        &state, &app_type,
+                                    ))
+                                    .map(Box::new)
+                                    .map_err(|error| error.to_string()),
+                            },
                         },
                     },
                 };
@@ -254,10 +234,13 @@ fn proxy_worker_loop(rx: mpsc::Receiver<ProxyReq>, tx: mpsc::Sender<ProxyMsg>) {
                 request_id,
                 app_type,
             } => {
-                let result = load_state().map_err(|e| e.to_string()).and_then(|state| {
-                    rt.block_on(load_proxy_snapshot_from_state_async(&state, &app_type))
-                        .map_err(|e| e.to_string())
-                });
+                let result = match lazy_current_thread_runtime(&mut rt_slot) {
+                    Err(error) => Err(error),
+                    Ok(rt) => load_state().map_err(|e| e.to_string()).and_then(|state| {
+                        rt.block_on(load_proxy_snapshot_from_state_async(&state, &app_type))
+                            .map_err(|e| e.to_string())
+                    }),
+                };
 
                 let _ = tx.send(ProxyMsg::SnapshotRefreshed {
                     request_id,
@@ -289,35 +272,18 @@ pub(crate) fn start_update_system() -> Result<UpdateSystem, AppError> {
 }
 
 fn update_worker_loop(rx: mpsc::Receiver<UpdateReq>, tx: mpsc::Sender<UpdateMsg>) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            let err = e.to_string();
-            while let Ok(req) = rx.recv() {
-                let msg = match req {
-                    UpdateReq::Check { request_id } => UpdateMsg::CheckFinished {
-                        request_id,
-                        result: Err(err.clone()),
-                    },
-                    UpdateReq::Download => UpdateMsg::DownloadFinished(Err(err.clone())),
-                };
-                let _ = tx.send(msg);
-            }
-            return;
-        }
-    };
-
+    let mut rt_slot = None;
     let mut last_tag: Option<String> = None;
 
     while let Ok(req) = rx.recv() {
         match req {
             UpdateReq::Check { request_id } => {
-                let result = rt
-                    .block_on(crate::cli::commands::update::check_for_update())
-                    .map_err(|e| e.to_string());
+                let result = match lazy_current_thread_runtime(&mut rt_slot) {
+                    Err(error) => Err(error),
+                    Ok(rt) => rt
+                        .block_on(crate::cli::commands::update::check_for_update())
+                        .map_err(|e| e.to_string()),
+                };
                 if let Ok(ref info) = result {
                     last_tag = Some(info.target_tag.clone());
                 }
@@ -331,18 +297,21 @@ fn update_worker_loop(rx: mpsc::Receiver<UpdateReq>, tx: mpsc::Sender<UpdateMsg>
                     continue;
                 };
                 let tx2 = tx.clone();
-                let result = rt
-                    .block_on(crate::cli::commands::update::download_and_apply(
-                        &tag,
-                        move |dl, total| {
-                            let _ = tx2.send(UpdateMsg::DownloadProgress {
-                                downloaded: dl,
-                                total,
-                            });
-                        },
-                    ))
-                    .map(|()| tag)
-                    .map_err(|e| e.to_string());
+                let result = match lazy_current_thread_runtime(&mut rt_slot) {
+                    Err(error) => Err(error),
+                    Ok(rt) => rt
+                        .block_on(crate::cli::commands::update::download_and_apply(
+                            &tag,
+                            move |dl, total| {
+                                let _ = tx2.send(UpdateMsg::DownloadProgress {
+                                    downloaded: dl,
+                                    total,
+                                });
+                            },
+                        ))
+                        .map(|()| tag)
+                        .map_err(|e| e.to_string()),
+                };
                 let _ = tx.send(UpdateMsg::DownloadFinished(result));
             }
         }
@@ -465,22 +434,7 @@ pub(crate) fn start_stream_check_system() -> Result<StreamCheckSystem, AppError>
 }
 
 fn stream_check_worker_loop(rx: mpsc::Receiver<StreamCheckReq>, tx: mpsc::Sender<StreamCheckMsg>) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            let err = e.to_string();
-            while let Ok(req) = rx.recv() {
-                let _ = tx.send(StreamCheckMsg::Finished {
-                    req,
-                    result: Err(err.clone()),
-                });
-            }
-            return;
-        }
-    };
+    let mut rt_slot = None;
 
     while let Ok(mut req) = rx.recv() {
         for next in rx.try_iter() {
@@ -509,11 +463,15 @@ fn stream_check_worker_loop(rx: mpsc::Receiver<StreamCheckReq>, tx: mpsc::Sender
             }
         };
 
-        let result = rt
-            .block_on(async {
-                StreamCheckService::check_with_retry(&req.app_type, &req.provider, &config).await
-            })
-            .map_err(|err| err.to_string());
+        let result = match lazy_current_thread_runtime(&mut rt_slot) {
+            Err(err) => Err(err),
+            Ok(rt) => rt
+                .block_on(async {
+                    StreamCheckService::check_with_retry(&req.app_type, &req.provider, &config)
+                        .await
+                })
+                .map_err(|err| err.to_string()),
+        };
 
         if let Ok(ref ok) = result {
             let _ = db.save_stream_check_log(
@@ -548,33 +506,21 @@ pub(crate) fn start_speedtest_system() -> Result<SpeedtestSystem, AppError> {
 }
 
 fn speedtest_worker_loop(rx: mpsc::Receiver<String>, tx: mpsc::Sender<SpeedtestMsg>) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            let err = e.to_string();
-            while let Ok(url) = rx.recv() {
-                let _ = tx.send(SpeedtestMsg::Finished {
-                    url,
-                    result: Err(err.clone()),
-                });
-            }
-            return;
-        }
-    };
+    let mut rt_slot = None;
 
     while let Ok(mut url) = rx.recv() {
         for next in rx.try_iter() {
             url = next;
         }
 
-        let result = rt
-            .block_on(async {
-                crate::services::SpeedtestService::test_endpoints(vec![url.clone()], None).await
-            })
-            .map_err(|e| e.to_string());
+        let result = match lazy_current_thread_runtime(&mut rt_slot) {
+            Err(e) => Err(e),
+            Ok(rt) => rt
+                .block_on(async {
+                    crate::services::SpeedtestService::test_endpoints(vec![url.clone()], None).await
+                })
+                .map_err(|e| e.to_string()),
+        };
 
         let _ = tx.send(SpeedtestMsg::Finished { url, result });
     }
@@ -600,30 +546,7 @@ pub(crate) fn start_model_fetch_system() -> Result<ModelFetchSystem, AppError> {
 }
 
 fn model_fetch_worker_loop(rx: mpsc::Receiver<ModelFetchReq>, tx: mpsc::Sender<ModelFetchMsg>) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            let err = e.to_string();
-            while let Ok(req) = rx.recv() {
-                let ModelFetchReq::Fetch {
-                    request_id,
-                    field,
-                    claude_idx,
-                    ..
-                } = req;
-                let _ = tx.send(ModelFetchMsg::Finished {
-                    request_id,
-                    field,
-                    claude_idx,
-                    result: Err(err.clone()),
-                });
-            }
-            return;
-        }
-    };
+    let mut rt_slot = None;
 
     while let Ok(req) = rx.recv() {
         let ModelFetchReq::Fetch {
@@ -639,30 +562,37 @@ fn model_fetch_worker_loop(rx: mpsc::Receiver<ModelFetchReq>, tx: mpsc::Sender<M
             field,
             claude_idx,
         } = req;
-        let result = if codex_oauth {
-            rt.block_on(async {
-                crate::services::CodexOAuthService::get_models(codex_oauth_account_id.as_deref())
-                    .await
-                    .map(|models| models.into_iter().map(|model| model.id).collect())
-            })
-        } else {
-            let strategy = match api_protocol.as_deref() {
-                Some("anthropic-messages") => ModelFetchStrategy::Anthropic,
-                Some("google-generative-ai") => ModelFetchStrategy::GoogleApiKey,
-                _ => model_fetch_strategy_for_field(field),
-            };
-            rt.block_on(async {
-                fetch_provider_models_for_tui(
-                    &base_url,
-                    is_full_url,
-                    api_key.as_deref(),
-                    custom_user_agent.as_deref(),
-                    strategy,
-                    request_headers.as_ref(),
-                )
-                .await
-            })
-            .map_err(|e| e.to_string())
+        let result = match lazy_current_thread_runtime(&mut rt_slot) {
+            Err(e) => Err(e),
+            Ok(rt) => {
+                if codex_oauth {
+                    rt.block_on(async {
+                        crate::services::CodexOAuthService::get_models(
+                            codex_oauth_account_id.as_deref(),
+                        )
+                        .await
+                        .map(|models| models.into_iter().map(|model| model.id).collect())
+                    })
+                } else {
+                    let strategy = match api_protocol.as_deref() {
+                        Some("anthropic-messages") => ModelFetchStrategy::Anthropic,
+                        Some("google-generative-ai") => ModelFetchStrategy::GoogleApiKey,
+                        _ => model_fetch_strategy_for_field(field),
+                    };
+                    rt.block_on(async {
+                        fetch_provider_models_for_tui(
+                            &base_url,
+                            is_full_url,
+                            api_key.as_deref(),
+                            custom_user_agent.as_deref(),
+                            strategy,
+                            request_headers.as_ref(),
+                        )
+                        .await
+                    })
+                    .map_err(|e| e.to_string())
+                }
+            }
         };
 
         let _ = tx.send(ModelFetchMsg::Finished {
@@ -694,60 +624,16 @@ pub(crate) fn start_managed_auth_system() -> Result<ManagedAuthSystem, AppError>
 }
 
 fn managed_auth_worker_loop(rx: mpsc::Receiver<ManagedAuthReq>, tx: mpsc::Sender<ManagedAuthMsg>) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            let err = e.to_string();
-            while let Ok(req) = rx.recv() {
-                let msg = match req {
-                    ManagedAuthReq::Refresh { auth_provider } => ManagedAuthMsg::Status {
-                        auth_provider,
-                        result: Err(err.clone()),
-                    },
-                    ManagedAuthReq::StartLogin { auth_provider, .. } => {
-                        ManagedAuthMsg::LoginStarted {
-                            auth_provider,
-                            result: Err(err.clone()),
-                        }
-                    }
-                    ManagedAuthReq::PollLogin {
-                        auth_provider,
-                        device_code,
-                    } => ManagedAuthMsg::LoginPolled {
-                        auth_provider,
-                        device_code,
-                        result: Err(err.clone()),
-                    },
-                    ManagedAuthReq::SetDefault {
-                        auth_provider,
-                        account_id,
-                    } => ManagedAuthMsg::DefaultSet {
-                        auth_provider,
-                        account_id,
-                        result: Err(err.clone()),
-                    },
-                    ManagedAuthReq::Remove {
-                        auth_provider,
-                        account_id,
-                    } => ManagedAuthMsg::Removed {
-                        auth_provider,
-                        account_id,
-                        result: Err(err.clone()),
-                    },
-                };
-                let _ = tx.send(msg);
-            }
-            return;
-        }
-    };
+    let mut rt_slot = None;
 
     while let Ok(req) = rx.recv() {
+        let rt_res = lazy_current_thread_runtime(&mut rt_slot);
         match req {
             ManagedAuthReq::Refresh { auth_provider } => {
-                let result = rt.block_on(crate::services::AuthService::get_status(&auth_provider));
+                let result = match rt_res {
+                    Err(err) => Err(err),
+                    Ok(rt) => rt.block_on(crate::services::AuthService::get_status(&auth_provider)),
+                };
                 let _ = tx.send(ManagedAuthMsg::Status {
                     auth_provider,
                     result,
@@ -757,10 +643,13 @@ fn managed_auth_worker_loop(rx: mpsc::Receiver<ManagedAuthReq>, tx: mpsc::Sender
                 auth_provider,
                 account_id,
             } => {
-                let result = rt.block_on(crate::services::AuthService::start_login_for_account(
-                    &auth_provider,
-                    account_id.as_deref(),
-                ));
+                let result = match rt_res {
+                    Err(err) => Err(err),
+                    Ok(rt) => rt.block_on(crate::services::AuthService::start_login_for_account(
+                        &auth_provider,
+                        account_id.as_deref(),
+                    )),
+                };
                 let _ = tx.send(ManagedAuthMsg::LoginStarted {
                     auth_provider,
                     result,
@@ -770,10 +659,13 @@ fn managed_auth_worker_loop(rx: mpsc::Receiver<ManagedAuthReq>, tx: mpsc::Sender
                 auth_provider,
                 device_code,
             } => {
-                let result = rt.block_on(crate::services::AuthService::poll_for_account(
-                    &auth_provider,
-                    &device_code,
-                ));
+                let result = match rt_res {
+                    Err(err) => Err(err),
+                    Ok(rt) => rt.block_on(crate::services::AuthService::poll_for_account(
+                        &auth_provider,
+                        &device_code,
+                    )),
+                };
                 let _ = tx.send(ManagedAuthMsg::LoginPolled {
                     auth_provider,
                     device_code,
@@ -784,11 +676,17 @@ fn managed_auth_worker_loop(rx: mpsc::Receiver<ManagedAuthReq>, tx: mpsc::Sender
                 auth_provider,
                 account_id,
             } => {
-                let result = rt.block_on(async {
-                    crate::services::AuthService::set_default_account(&auth_provider, &account_id)
+                let result = match rt_res {
+                    Err(err) => Err(err),
+                    Ok(rt) => rt.block_on(async {
+                        crate::services::AuthService::set_default_account(
+                            &auth_provider,
+                            &account_id,
+                        )
                         .await?;
-                    crate::services::AuthService::get_status(&auth_provider).await
-                });
+                        crate::services::AuthService::get_status(&auth_provider).await
+                    }),
+                };
                 let _ = tx.send(ManagedAuthMsg::DefaultSet {
                     auth_provider,
                     account_id,
@@ -799,11 +697,14 @@ fn managed_auth_worker_loop(rx: mpsc::Receiver<ManagedAuthReq>, tx: mpsc::Sender
                 auth_provider,
                 account_id,
             } => {
-                let result = rt.block_on(async {
-                    crate::services::AuthService::remove_account(&auth_provider, &account_id)
-                        .await?;
-                    crate::services::AuthService::get_status(&auth_provider).await
-                });
+                let result = match rt_res {
+                    Err(err) => Err(err),
+                    Ok(rt) => rt.block_on(async {
+                        crate::services::AuthService::remove_account(&auth_provider, &account_id)
+                            .await?;
+                        crate::services::AuthService::get_status(&auth_provider).await
+                    }),
+                };
                 let _ = tx.send(ManagedAuthMsg::Removed {
                     auth_provider,
                     account_id,
@@ -817,14 +718,18 @@ fn managed_auth_worker_loop(rx: mpsc::Receiver<ManagedAuthReq>, tx: mpsc::Sender
 pub(crate) fn start_local_env_system() -> Result<LocalEnvSystem, AppError> {
     let (result_tx, result_rx) = mpsc::channel::<LocalEnvMsg>();
     let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel::<LocalEnvReq>();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| AppError::Message(format!("failed to start local env runtime: {e}")))?;
 
     let handle = std::thread::Builder::new()
         .name("cc-switch-local-env".to_string())
-        .spawn(move || runtime.block_on(local_env_worker_loop(req_rx, result_tx)))
+        .spawn(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(local_env_worker_loop(req_rx, result_tx)),
+                Err(error) => log::warn!("failed to start local env runtime: {error}"),
+            }
+        })
         .map_err(|e| AppError::IoContext {
             context: "failed to spawn local env worker thread".to_string(),
             source: e,
@@ -2414,28 +2319,14 @@ pub(crate) fn start_quota_system() -> Result<QuotaSystem, AppError> {
 }
 
 fn quota_worker_loop(rx: mpsc::Receiver<QuotaReq>, tx: mpsc::Sender<QuotaMsg>) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            let err = e.to_string();
-            while let Ok(req) = rx.recv() {
-                let QuotaReq::Refresh { generation, target } = req;
-                let _ = tx.send(QuotaMsg::Finished {
-                    generation,
-                    target,
-                    result: Err(err.clone()),
-                });
-            }
-            return;
-        }
-    };
+    let mut rt_slot = None;
 
     while let Ok(req) = rx.recv() {
         let QuotaReq::Refresh { generation, target } = req;
-        let result = rt.block_on(crate::cli::provider_quota::query_quota(&target));
+        let result = match lazy_current_thread_runtime(&mut rt_slot) {
+            Err(e) => Err(e),
+            Ok(rt) => rt.block_on(crate::cli::provider_quota::query_quota(&target)),
+        };
 
         let _ = tx.send(QuotaMsg::Finished {
             generation,
@@ -2502,13 +2393,15 @@ pub(crate) fn start_session_usage_sync_system() -> Result<SessionUsageSyncSystem
     })
 }
 
-pub(crate) fn start_app_data_system() -> Result<AppDataSystem, AppError> {
+pub(crate) fn start_app_data_system_with_state(
+    initial_state: Option<crate::store::AppState>,
+) -> Result<AppDataSystem, AppError> {
     let (result_tx, result_rx) = mpsc::channel::<AppDataMsg>();
     let (req_tx, req_rx) = mpsc::channel::<AppDataReq>();
 
     let handle = std::thread::Builder::new()
         .name("cc-switch-app-data".to_string())
-        .spawn(move || app_data_worker_loop(req_rx, result_tx))
+        .spawn(move || app_data_worker_loop(req_rx, result_tx, initial_state))
         .map_err(|e| AppError::IoContext {
             context: "failed to spawn app data worker thread".to_string(),
             source: e,
@@ -2581,8 +2474,23 @@ fn session_usage_sync_failure(req: SessionUsageSyncReq, error: String) -> Sessio
     }
 }
 
-fn app_data_worker_loop(rx: mpsc::Receiver<AppDataReq>, tx: mpsc::Sender<AppDataMsg>) {
-    let mut state_cache: Option<(u64, crate::store::AppState)> = None;
+struct AppDataCachedState {
+    epoch: u64,
+    is_rw: bool,
+    state: crate::store::AppState,
+}
+
+fn app_data_worker_loop(
+    rx: mpsc::Receiver<AppDataReq>,
+    tx: mpsc::Sender<AppDataMsg>,
+    initial_state: Option<crate::store::AppState>,
+) {
+    let mut state_cache: Option<AppDataCachedState> =
+        initial_state.map(|state| AppDataCachedState {
+            epoch: 0,
+            is_rw: true,
+            state,
+        });
     let mut deferred = VecDeque::new();
 
     while let Some(req) = deferred.pop_front().or_else(|| rx.recv().ok()) {
@@ -2975,20 +2883,27 @@ fn usage_pricing_req_matches_app(req: &UsagePricingReq, app_type: &AppType) -> b
 }
 
 fn state_for_epoch(
-    state_cache: &mut Option<(u64, crate::store::AppState)>,
+    state_cache: &mut Option<AppDataCachedState>,
     epoch: u64,
-) -> Result<&crate::store::AppState, AppError> {
+) -> Result<(&crate::store::AppState, bool), AppError> {
     let needs_reload = state_cache
         .as_ref()
-        .is_none_or(|(cached_epoch, _)| *cached_epoch != epoch);
+        .is_none_or(|cached| cached.epoch != epoch);
     if needs_reload {
-        *state_cache = Some((epoch, load_snapshot_state()?));
+        *state_cache = Some(AppDataCachedState {
+            epoch,
+            is_rw: false,
+            state: load_snapshot_state()?,
+        });
     }
-    Ok(&state_cache.as_ref().expect("state cache initialized").1)
+    Ok((
+        &state_cache.as_ref().expect("state cache initialized").state,
+        needs_reload,
+    ))
 }
 
 fn handle_app_data_req(
-    state_cache: &mut Option<(u64, crate::store::AppState)>,
+    state_cache: &mut Option<AppDataCachedState>,
     req: AppDataReq,
     tx: &mpsc::Sender<AppDataMsg>,
 ) {
@@ -3001,12 +2916,14 @@ fn handle_app_data_req(
             extras,
         } => {
             // Build the active app first and send it immediately so the UI paints
-            // as soon as possible; the config snapshot is reloaded once here.
+            // as soon as possible; reload the config snapshot only when reusing a
+            // previously cached state across requests.
             let result = state_for_epoch(state_cache, app_state_epoch)
-                .and_then(|state| {
-                    state
-                        .reload_config_snapshot_from_db()
-                        .and_then(|()| UiData::load_fast_snapshot_from_state(state, &app_type))
+                .and_then(|(state, freshly_loaded)| {
+                    if !freshly_loaded {
+                        state.reload_config_snapshot_from_db()?;
+                    }
+                    UiData::load_fast_snapshot_from_state(state, &app_type)
                 })
                 .map_err(|err| err.to_string());
             let _ = tx.send(AppDataMsg::Loaded {
@@ -3022,7 +2939,7 @@ fn handle_app_data_req(
             // DB open, SnapshotOnly), one Initial message each.
             for (extra_app, extra_request_id) in extras {
                 let extra_result = state_for_epoch(state_cache, app_state_epoch)
-                    .and_then(|state| UiData::load_fast_snapshot_from_state(state, &extra_app))
+                    .and_then(|(state, _)| UiData::load_fast_snapshot_from_state(state, &extra_app))
                     .map_err(|err| err.to_string());
                 let _ = tx.send(AppDataMsg::Loaded {
                     kind: AppDataLoadKind::Initial,
@@ -3042,10 +2959,11 @@ fn handle_app_data_req(
             app_type,
         } => {
             let result = state_for_epoch(state_cache, app_state_epoch)
-                .and_then(|state| {
-                    state
-                        .reload_config_snapshot_from_db()
-                        .and_then(|()| UiData::load_fast_snapshot_from_state(state, &app_type))
+                .and_then(|(state, freshly_loaded)| {
+                    if !freshly_loaded {
+                        state.reload_config_snapshot_from_db()?;
+                    }
+                    UiData::load_fast_snapshot_from_state(state, &app_type)
                 })
                 .map_err(|err| err.to_string());
             (
@@ -3065,8 +2983,18 @@ fn handle_app_data_req(
         } => {
             // Skip the usage/pricing aggregation here; it is deferred and loaded
             // lazily by the usage-pricing worker when the Usage view is opened.
-            let result =
-                UiData::load_without_usage_pricing(&app_type).map_err(|err| err.to_string());
+            // When we already hold the writable startup AppState for this epoch,
+            // refresh from its open DB instead of running Database::init() again.
+            let result = match state_cache.as_ref() {
+                Some(cached) if cached.epoch == app_state_epoch && cached.is_rw => cached
+                    .state
+                    .refresh_config_from_db()
+                    .and_then(|()| {
+                        UiData::load_without_usage_pricing_from_state(&cached.state, &app_type)
+                    })
+                    .map_err(|err| err.to_string()),
+                _ => UiData::load_without_usage_pricing(&app_type).map_err(|err| err.to_string()),
+            };
             (
                 AppDataLoadKind::Full,
                 request_id,
@@ -3766,55 +3694,7 @@ pub(crate) fn start_skills_system() -> Result<SkillsSystem, AppError> {
 }
 
 fn skills_worker_loop(rx: mpsc::Receiver<SkillsReq>, tx: mpsc::Sender<SkillsMsg>) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            let err = e.to_string();
-            while let Ok(req) = rx.recv() {
-                match req {
-                    SkillsReq::Discover {
-                        request_id,
-                        query,
-                        source,
-                        ..
-                    } => {
-                        let _ = tx.send(SkillsMsg::DiscoverFinished {
-                            request_id,
-                            query,
-                            source,
-                            result: Err(err.clone()),
-                        });
-                    }
-                    SkillsReq::Install { spec, .. } => {
-                        let _ = tx.send(SkillsMsg::InstallFinished {
-                            spec,
-                            result: Err(err.clone()),
-                        });
-                    }
-                    SkillsReq::CheckUpdates => {
-                        let _ = tx.send(SkillsMsg::UpdatesChecked {
-                            result: Err(err.clone()),
-                        });
-                    }
-                    SkillsReq::Update { .. } => {
-                        let _ = tx.send(SkillsMsg::SkillsUpdated {
-                            result: Err(err.clone()),
-                        });
-                    }
-                    SkillsReq::MigrateStorage { target } => {
-                        let _ = tx.send(SkillsMsg::StorageMigrated {
-                            target,
-                            result: Err(err.clone()),
-                        });
-                    }
-                }
-            }
-            return;
-        }
-    };
+    let mut rt_slot = None;
 
     let service = match SkillService::new() {
         Ok(service) => service,
@@ -3895,34 +3775,37 @@ fn skills_worker_loop(rx: mpsc::Receiver<SkillsReq>, tx: mpsc::Sender<SkillsMsg>
                             .collect::<std::collections::HashSet<_>>()
                     })
                     .unwrap_or_default();
-                let result = match source {
-                    crate::cli::tui::app::SkillsDiscoverSource::Repos => rt
-                        .block_on(async { service.list_skills_cached(force).await })
-                        .map_err(|e| e.to_string()),
-                    crate::cli::tui::app::SkillsDiscoverSource::Marketplace => rt
-                        .block_on(async { service.search_skills_sh(&query, 50, 0).await })
-                        .map(|result| {
-                            result
-                                .skills
-                                .into_iter()
-                                .map(|skill| crate::services::skill::Skill {
-                                    installed: installed_skill_keys.contains(&(
-                                        skill.directory.to_lowercase(),
-                                        skill.repo_owner.to_lowercase(),
-                                        skill.repo_name.to_lowercase(),
-                                    )),
-                                    key: skill.key,
-                                    name: skill.name,
-                                    description: format!("{} installs", skill.installs),
-                                    directory: skill.directory,
-                                    readme_url: skill.readme_url,
-                                    repo_owner: Some(skill.repo_owner),
-                                    repo_name: Some(skill.repo_name),
-                                    repo_branch: Some(skill.repo_branch),
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .map_err(|e| e.to_string()),
+                let result = match lazy_current_thread_runtime(&mut rt_slot) {
+                    Err(e) => Err(e),
+                    Ok(rt) => match source {
+                        crate::cli::tui::app::SkillsDiscoverSource::Repos => rt
+                            .block_on(async { service.list_skills_cached(force).await })
+                            .map_err(|e| e.to_string()),
+                        crate::cli::tui::app::SkillsDiscoverSource::Marketplace => rt
+                            .block_on(async { service.search_skills_sh(&query, 50, 0).await })
+                            .map(|result| {
+                                result
+                                    .skills
+                                    .into_iter()
+                                    .map(|skill| crate::services::skill::Skill {
+                                        installed: installed_skill_keys.contains(&(
+                                            skill.directory.to_lowercase(),
+                                            skill.repo_owner.to_lowercase(),
+                                            skill.repo_name.to_lowercase(),
+                                        )),
+                                        key: skill.key,
+                                        name: skill.name,
+                                        description: format!("{} installs", skill.installs),
+                                        directory: skill.directory,
+                                        readme_url: skill.readme_url,
+                                        repo_owner: Some(skill.repo_owner),
+                                        repo_name: Some(skill.repo_name),
+                                        repo_branch: Some(skill.repo_branch),
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .map_err(|e| e.to_string()),
+                    },
                 }
                 .map(|mut skills| {
                     if !query_trimmed.is_empty() {
@@ -3946,19 +3829,28 @@ fn skills_worker_loop(rx: mpsc::Receiver<SkillsReq>, tx: mpsc::Sender<SkillsMsg>
             SkillsReq::Install { spec, app } => {
                 let spec_clone = spec.clone();
                 let app_clone = app.clone();
-                let result = rt
-                    .block_on(async { service.install(&spec_clone, &app_clone).await })
-                    .map_err(|e| e.to_string());
+                let result = match lazy_current_thread_runtime(&mut rt_slot) {
+                    Err(e) => Err(e),
+                    Ok(rt) => rt
+                        .block_on(async { service.install(&spec_clone, &app_clone).await })
+                        .map_err(|e| e.to_string()),
+                };
                 let _ = tx.send(SkillsMsg::InstallFinished { spec, result });
             }
             SkillsReq::CheckUpdates => {
-                let result = rt
-                    .block_on(service.check_updates())
-                    .map_err(|e| e.to_string());
+                let result = match lazy_current_thread_runtime(&mut rt_slot) {
+                    Err(e) => Err(e),
+                    Ok(rt) => rt
+                        .block_on(service.check_updates())
+                        .map_err(|e| e.to_string()),
+                };
                 let _ = tx.send(SkillsMsg::UpdatesChecked { result });
             }
             SkillsReq::Update { ids } => {
-                let result = Ok(rt.block_on(service.update_skills(&ids)));
+                let result = match lazy_current_thread_runtime(&mut rt_slot) {
+                    Err(e) => Err(e),
+                    Ok(rt) => Ok(rt.block_on(service.update_skills(&ids))),
+                };
                 let _ = tx.send(SkillsMsg::SkillsUpdated { result });
             }
             SkillsReq::MigrateStorage { target } => {

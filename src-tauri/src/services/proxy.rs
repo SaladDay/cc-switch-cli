@@ -192,9 +192,7 @@ impl ProxyService {
     pub fn should_skip_startup_recovery_for_active_managed_session_blocking(
         &self,
     ) -> Result<bool, String> {
-        self.run_in_blocking_runtime(|service| async move {
-            Ok(service.should_skip_startup_recovery_for_active_managed_session())
-        })
+        Ok(self.should_skip_startup_recovery_for_active_managed_session())
     }
 
     fn should_skip_startup_recovery_for_active_managed_session(&self) -> bool {
@@ -206,6 +204,19 @@ impl ProxyService {
     pub fn recover_takeovers_on_startup_blocking(&self) -> Result<(), String> {
         self.run_in_blocking_runtime(|service| async move {
             service.recover_takeovers_on_startup().await
+        })
+    }
+
+    pub(crate) fn recover_takeovers_on_startup_if_not_running_blocking(
+        &self,
+    ) -> Result<bool, String> {
+        self.run_in_blocking_runtime(|service| async move {
+            if service.is_running().await {
+                Ok(false)
+            } else {
+                service.recover_takeovers_on_startup().await?;
+                Ok(true)
+            }
         })
     }
 

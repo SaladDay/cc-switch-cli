@@ -54,10 +54,10 @@ use runtime_systems::{
     handle_codex_history_msg, handle_local_env_msg, handle_managed_auth_msg,
     handle_model_fetch_msg, handle_proxy_msg, handle_quota_msg, handle_session_msg,
     handle_skills_msg, handle_speedtest_msg, handle_stream_check_msg, handle_update_msg,
-    handle_webdav_msg, start_app_data_system, start_codex_history_system, start_local_env_system,
-    start_managed_auth_system, start_model_fetch_system, start_proxy_system, start_quota_system,
-    start_session_system, start_session_usage_sync_system, start_skills_system,
-    start_speedtest_system, start_stream_check_system, start_update_system,
+    handle_webdav_msg, start_app_data_system_with_state, start_codex_history_system,
+    start_local_env_system, start_managed_auth_system, start_model_fetch_system,
+    start_proxy_system, start_quota_system, start_session_system, start_session_usage_sync_system,
+    start_skills_system, start_speedtest_system, start_stream_check_system, start_update_system,
     start_usage_pricing_system, start_webdav_system, AppDataLoadKind, AppDataMsg, AppDataReq,
     CodexHistoryReq, LocalEnvReq, ManagedAuthReq, ModelFetchReq, ProxyMsgEffect, ProxyReq,
     QuotaReq, RequestTracker, SessionReq, SessionUsageSyncMsg, SessionUsageSyncReq, SkillsReq,
@@ -70,6 +70,7 @@ pub(super) const TUI_TICK_RATE: Duration = Duration::from_millis(200);
 /// Maximum steady-state redraw rate. Input can still be reduced more often,
 /// but terminal writes are coalesced to one frame per interval.
 pub(super) const TUI_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+pub(super) const TUI_ACTIVE_WORKER_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const TUI_TICKS_PER_MINUTE: u64 = 60 * 1000 / 200;
 
 /// Returns how long a dirty frame must wait before it may be drawn.
@@ -89,6 +90,19 @@ fn frame_draw_wait(dirty: bool, elapsed_since_draw: Option<Duration>) -> Option<
 
 fn next_loop_timeout(tick_wait: Duration, frame_wait: Option<Duration>) -> Duration {
     frame_wait.map_or(tick_wait, |wait| tick_wait.min(wait))
+}
+
+fn poll_timeout_with_active_workers(
+    tick_wait: Duration,
+    frame_wait: Option<Duration>,
+    has_active_worker: bool,
+) -> Duration {
+    let base = next_loop_timeout(tick_wait, frame_wait);
+    if has_active_worker {
+        base.min(TUI_ACTIVE_WORKER_POLL_INTERVAL)
+    } else {
+        base
+    }
 }
 
 #[derive(Debug)]
@@ -3050,7 +3064,15 @@ fn is_lightweight_preseed_app(app_type: &AppType) -> bool {
     matches!(app_type, AppType::Claude | AppType::Codex | AppType::Gemini)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn run(app_override: Option<AppType>) -> Result<(), AppError> {
+    run_with_state(app_override, None)
+}
+
+pub fn run_with_state(
+    app_override: Option<AppType>,
+    mut startup_state: Option<crate::store::AppState>,
+) -> Result<(), AppError> {
     #[cfg(unix)]
     let _hangup_guard =
         terminal_hangup::HangupGuard::start().map_err(|e| AppError::Message(e.to_string()))?;
@@ -3059,6 +3081,10 @@ pub fn run(app_override: Option<AppType>) -> Result<(), AppError> {
     let (mut app, mut data) =
         initialize_app_shell_with(app_override, apply_visible_apps_startup_policy)?;
     let mut startup_overlay = (!matches!(app.overlay, Overlay::None)).then(|| app.overlay.clone());
+
+    if let Some(state) = startup_state.as_ref() {
+        data = data::UiData::load_fast_snapshot_from_state(state, &app.app_type)?;
+    }
 
     let tick_rate = TUI_TICK_RATE;
     let mut last_tick = Instant::now();
@@ -3166,7 +3192,8 @@ pub fn run(app_override: Option<AppType>) -> Result<(), AppError> {
         }
     };
 
-    let app_data = match start_app_data_system() {
+    let has_startup_snapshot = startup_state.is_some();
+    let app_data = match start_app_data_system_with_state(startup_state.take()) {
         Ok(system) => Some(system),
         Err(err) => {
             app.push_toast(
@@ -3245,7 +3272,30 @@ pub fn run(app_override: Option<AppType>) -> Result<(), AppError> {
     let mut initial_data_loading = false;
     let mut initial_data_error: Option<AppError> = None;
     let mut initial_loading_quit_requested = false;
-    if let Some(app_data) = app_data.as_ref() {
+    if has_startup_snapshot {
+        app.overlay = startup_overlay.take().unwrap_or(Overlay::None);
+        initialize_loaded_app(
+            &mut app,
+            &mut data,
+            &mut data_cache,
+            quota.as_ref().map(|s| &s.req_tx),
+        );
+        if let Some(app_data) = app_data.as_ref() {
+            let extra_apps: Vec<AppType> = crate::settings::get_visible_apps()
+                .ordered_enabled()
+                .into_iter()
+                .filter(|candidate| candidate != &app.app_type)
+                .filter(is_lightweight_preseed_app)
+                .collect();
+            for extra in &extra_apps {
+                let _ = data_cache.queue_app_data_load(&mut app, Some(&app_data.req_tx), extra);
+            }
+            let current_app_type = app.app_type.clone();
+            let _ = data_cache
+                .queue_current_app_data_refresh(Some(&app_data.req_tx), &current_app_type);
+        }
+        queue_local_env_refresh_if_available(&mut app, local_env.as_ref().map(|s| &s.req_tx));
+    } else if let Some(app_data) = app_data.as_ref() {
         initial_data_loading = true;
         // Pre-seed the OTHER visible apps from the same startup snapshot so cold
         // switches are instant — but only the lightweight ones whose snapshot is
@@ -3361,9 +3411,10 @@ pub fn run(app_override: Option<AppType>) -> Result<(), AppError> {
                 continue;
             }
 
-            let timeout = next_loop_timeout(
+            let timeout = poll_timeout_with_active_workers(
                 tick_rate.saturating_sub(last_tick.elapsed()),
                 frame_scheduler.wait(Instant::now()),
+                true,
             );
             if event::poll(timeout).map_err(|e| AppError::Message(e.to_string()))? {
                 let event = event::read().map_err(|e| AppError::Message(e.to_string()))?;
@@ -3689,9 +3740,25 @@ pub fn run(app_override: Option<AppType>) -> Result<(), AppError> {
             }
         }
 
-        let timeout = next_loop_timeout(
+        let has_active_worker = app.sessions.loading
+            || app.sessions.scan_active.is_some()
+            || app.sessions.messages_loading
+            || app.sessions.message_active.is_some()
+            || app.sessions.deep_search_active.is_some()
+            || app.sessions.project_catalog_loading
+            || app.sessions.project_filter_active.is_some()
+            || !app.sessions.delete_active.is_empty()
+            || !data_cache.pending_by_app.is_empty()
+            || !data_cache.pending_usage_pricing_by_key.is_empty()
+            || proxy_loading.active.is_some()
+            || proxy_snapshot_refresh.active.is_some()
+            || webdav_loading.active.is_some()
+            || update_check.active.is_some()
+            || codex_history_save.active.is_some();
+        let timeout = poll_timeout_with_active_workers(
             tick_rate.saturating_sub(last_tick.elapsed()),
             frame_scheduler.wait(Instant::now()),
+            has_active_worker,
         );
         let inputs = input_reader
             .read_batch(timeout)

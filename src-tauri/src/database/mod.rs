@@ -556,12 +556,12 @@ impl Database {
             .map(acquire_database_init_lock)
             .transpose()?;
 
-        // Re-check after taking the init lock. This closes the probe-to-lock
-        // race with an already-running v15 TUI/foreground proxy and also
-        // protects daemon-owned startup, which intentionally bypasses
-        // self-quiescence because it already owns daemon.pid.
+        // Re-check after taking the init lock when the initial probe observed
+        // a migration-pending database. This closes the probe-to-lock race with
+        // an already-running v15 TUI/foreground proxy and protects daemon-owned
+        // startup without opening a second read-only connection on every fast boot.
         #[cfg(unix)]
-        if Self::existing_database_needs_migration(&db_path)? {
+        if migration_probe {
             if let Err(error) =
                 crate::daemon::migration::ensure_no_external_database_holders(&db_path)
             {
@@ -610,19 +610,49 @@ impl Database {
 
         Self::configure_connection(&conn)?;
 
+        let version = Self::get_user_version(&conn)?;
+        if version > SCHEMA_VERSION {
+            return Err(Self::future_schema_error(version));
+        }
+
+        let mut pre_migration_backup_created = pre_migration_backup_created;
+
+        if !migration_probe && version < SCHEMA_VERSION && Self::has_user_tables(&conn)? {
+            #[cfg(unix)]
+            if let Err(error) =
+                crate::daemon::migration::ensure_no_external_database_holders(&db_path)
+            {
+                drop(conn);
+                drop(init_lock);
+                if let Some(guard) = daemon_migration_guard {
+                    guard.resume_after_safe_abort();
+                }
+                return Err(AppError::Message(error));
+            }
+            if version > 0 && !pre_migration_backup_created {
+                Self::create_pre_migration_backup(&db_path)?;
+                pre_migration_backup_created = true;
+            }
+        }
+
         // 全新库：在建表、且在切到 WAL 之前启用增量 auto-vacuum。
         // 顺序很重要——`journal_mode=WAL` 会写入 page 1，之后再设 `auto_vacuum`
         // 对空库将静默失效（模式仍为 NONE，需整库 VACUUM 才能切换）。
         // unix 下文件已被预创建为空，因此以「是否已存在用户表」判断是否为全新库。
-        if !Self::has_user_tables(&conn)? {
+        if version == 0 && !Self::has_user_tables(&conn)? {
             conn.execute("PRAGMA auto_vacuum = INCREMENTAL;", [])
                 .map_err(|e| AppError::Database(e.to_string()))?;
         }
 
         // 多进程并发：daemon 与 worker 都会打开这个文件，WAL + busy_timeout 让
         // 短暂的 SQLITE_BUSY 自动重试而不是直接失败。
-        conn.pragma_update(None, "journal_mode", "WAL")
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
             .map_err(|e| AppError::Database(e.to_string()))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            conn.pragma_update(None, "journal_mode", "WAL")
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        }
 
         // synchronous 保持 SQLite 默认（FULL）：本库除可重建的 usage 行外还存
         // provider/settings 等权威配置，不应全局降低耐久性。批量导入期间由
@@ -633,18 +663,6 @@ impl Database {
             runtime_key: format!("file:{}", db_path.display()),
             db_path: Some(db_path.clone()),
             route_revisions: Arc::default(),
-        };
-
-        let version = {
-            let conn = lock_conn!(db.conn);
-            let version = Self::get_user_version(&conn)?;
-            drop(conn);
-
-            if version > SCHEMA_VERSION {
-                return Err(Self::future_schema_error(version));
-            }
-
-            version
         };
 
         // New-version foreground processes and daemons rendezvous here before
