@@ -14,7 +14,7 @@ use crate::settings::{set_webdav_sync_settings, webdav_jianguoyun_preset};
 
 use super::super::data::{
     load_provider_runtime_snapshot_from_state_async, load_proxy_snapshot_from_state_async,
-    load_snapshot_state, load_state, load_usage_pricing_data_from_state_for_range, UiData,
+    load_snapshot_state, load_state, load_usage_pricing_data_from_database_for_range, UiData,
     UsageRangePreset,
 };
 use super::types::{
@@ -2418,15 +2418,32 @@ fn session_usage_sync_worker_loop(
     rx: mpsc::Receiver<SessionUsageSyncReq>,
     tx: mpsc::Sender<SessionUsageSyncMsg>,
 ) {
+    let mut cached_db: Option<crate::Database> = None;
     while let Ok(mut req) = rx.recv() {
         for next in rx.try_iter() {
             req = next;
         }
 
-        let msg = match crate::Database::init() {
-            Ok(db) => execute_session_usage_sync_request(&db, req),
-            Err(error) => session_usage_sync_failure(req, error.to_string()),
-        };
+        if cached_db.is_none() {
+            match crate::Database::init() {
+                Ok(db) => cached_db = Some(db),
+                Err(error) => {
+                    let _ = tx.send(session_usage_sync_failure(req, error.to_string()));
+                    continue;
+                }
+            }
+        }
+
+        let db = cached_db.as_ref().expect("cached_db initialized");
+        let msg = execute_session_usage_sync_request(db, req);
+        let had_error = matches!(
+            &msg,
+            SessionUsageSyncMsg::Finished { result: Err(_), .. }
+                | SessionUsageSyncMsg::CodexRebuilt { result: Err(_), .. }
+        );
+        if had_error {
+            cached_db = None;
+        }
         let _ = tx.send(msg);
     }
 }
@@ -3612,16 +3629,16 @@ fn handle_usage_pricing_aggregate_req_with_cancel<F>(
     let result = if cancel_token.load(Ordering::Acquire) {
         Err(UsagePricingLoadError::Cancelled)
     } else {
-        let loaded = load_snapshot_state().and_then(|state| {
+        let loaded = crate::Database::open_readonly_current_schema().and_then(|db| {
             if cancel_token.load(Ordering::Acquire) {
                 return Err(AppError::Message("usage aggregate cancelled".to_string()));
             }
             let handle = {
-                let conn = state.db.conn.lock().map_err(AppError::from)?;
+                let conn = db.conn.lock().map_err(AppError::from)?;
                 install_usage_query_cancellation(&conn, Arc::clone(&cancel_token))
             };
             on_interrupt_handle(handle);
-            load_usage_pricing_data_from_state_for_range(&state, &app_type, range)
+            load_usage_pricing_data_from_database_for_range(&db, &app_type, range)
         });
         if cancel_token.load(Ordering::Acquire) {
             Err(UsagePricingLoadError::Cancelled)

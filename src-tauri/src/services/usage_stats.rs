@@ -8,7 +8,7 @@ use crate::proxy::usage::calculator::ModelPricing;
 use crate::services::sql_helpers::{
     fresh_input_sql, INPUT_TOKEN_SEMANTICS_FRESH, INPUT_TOKEN_SEMANTICS_TOTAL,
 };
-use chrono::{Local, NaiveDate, TimeZone, Timelike};
+use chrono::{Datelike, Days, Local, NaiveDate, TimeZone, Timelike};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -284,6 +284,112 @@ fn session_proxy_model_match_sql(
             )
         )"
     )
+}
+
+pub(crate) fn has_effective_proxy_usage_rows(
+    conn: &Connection,
+    app_type: Option<&str>,
+    range: Option<(i64, i64)>,
+) -> bool {
+    let result: Result<bool, rusqlite::Error> = (|| {
+        // Fast O(1) prefix probe against `idx_request_logs_dedup_lookup_expr`.
+        let has_any_proxy = match app_type {
+            Some(app) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM proxy_request_logs
+                        WHERE app_type = ?1
+                          AND COALESCE(data_source, 'proxy') = 'proxy'
+                        LIMIT 1
+                    )",
+                )?;
+                stmt.query_row([app], |row| row.get::<_, i64>(0))? != 0
+            }
+            None => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM proxy_request_logs
+                        WHERE COALESCE(data_source, 'proxy') = 'proxy'
+                        LIMIT 1
+                    )",
+                )?;
+                stmt.query_row([], |row| row.get::<_, i64>(0))? != 0
+            }
+        };
+        if !has_any_proxy {
+            return Ok(false);
+        }
+
+        match (app_type, range) {
+            (Some(app), Some((start, end))) => {
+                let min_ts = start.saturating_sub(SESSION_PROXY_DEDUP_WINDOW_SECONDS);
+                let max_ts = end.saturating_add(SESSION_PROXY_DEDUP_WINDOW_SECONDS);
+                let mut stmt = conn.prepare_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM proxy_request_logs
+                        WHERE app_type = ?1
+                          AND COALESCE(data_source, 'proxy') = 'proxy'
+                          AND status_code >= 200 AND status_code < 300
+                          AND created_at >= ?2 AND created_at <= ?3
+                        LIMIT 1
+                    )",
+                )?;
+                Ok(stmt.query_row(params![app, min_ts, max_ts], |row| row.get::<_, i64>(0))? != 0)
+            }
+            (Some(app), None) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM proxy_request_logs
+                        WHERE app_type = ?1
+                          AND COALESCE(data_source, 'proxy') = 'proxy'
+                          AND status_code >= 200 AND status_code < 300
+                        LIMIT 1
+                    )",
+                )?;
+                Ok(stmt.query_row([app], |row| row.get::<_, i64>(0))? != 0)
+            }
+            (None, Some((start, end))) => {
+                let min_ts = start.saturating_sub(SESSION_PROXY_DEDUP_WINDOW_SECONDS);
+                let max_ts = end.saturating_add(SESSION_PROXY_DEDUP_WINDOW_SECONDS);
+                let mut stmt = conn.prepare_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM proxy_request_logs
+                        WHERE COALESCE(data_source, 'proxy') = 'proxy'
+                          AND status_code >= 200 AND status_code < 300
+                          AND created_at >= ?1 AND created_at <= ?2
+                        LIMIT 1
+                    )",
+                )?;
+                Ok(stmt.query_row(params![min_ts, max_ts], |row| row.get::<_, i64>(0))? != 0)
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM proxy_request_logs
+                        WHERE COALESCE(data_source, 'proxy') = 'proxy'
+                          AND status_code >= 200 AND status_code < 300
+                        LIMIT 1
+                    )",
+                )?;
+                Ok(stmt.query_row([], |row| row.get::<_, i64>(0))? != 0)
+            }
+        }
+    })();
+
+    result.unwrap_or(true)
+}
+
+pub(crate) fn effective_usage_log_filter_for_scope(
+    conn: &Connection,
+    log_alias: &str,
+    app_type: Option<&str>,
+    range: Option<(i64, i64)>,
+) -> String {
+    if has_effective_proxy_usage_rows(conn, app_type, range) {
+        effective_usage_log_filter(log_alias)
+    } else {
+        "1 = 1".to_string()
+    }
 }
 
 pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
@@ -562,7 +668,10 @@ impl Database {
         let conn = lock_conn!(self.conn);
 
         // Build detail WHERE clause
-        let mut conditions = vec![effective_usage_log_filter("l")];
+        let range = start_date.zip(end_date);
+        let mut conditions = vec![effective_usage_log_filter_for_scope(
+            &conn, "l", app_type, range,
+        )];
         let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
         if let Some(start) = start_date {
@@ -693,7 +802,10 @@ impl Database {
     ) -> Result<Vec<UsageSummaryByApp>, AppError> {
         let conn = lock_conn!(self.conn);
 
-        let mut detail_conditions = vec![effective_usage_log_filter("l")];
+        let range = start_date.zip(end_date);
+        let mut detail_conditions = vec![effective_usage_log_filter_for_scope(
+            &conn, "l", None, range,
+        )];
         let mut detail_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(start) = start_date {
             detail_conditions.push("l.created_at >= ?".to_string());
@@ -852,7 +964,12 @@ impl Database {
                 ""
             };
 
-            let effective_filter = effective_usage_log_filter("l");
+            let effective_filter = effective_usage_log_filter_for_scope(
+                &conn,
+                "l",
+                app_type,
+                Some((start_ts, end_ts)),
+            );
             let fresh_input = fresh_input_sql("l");
             // Fold an inclusive end on an hour boundary into the last bucket before summing.
             let sql = format!(
@@ -943,7 +1060,8 @@ impl Database {
             ""
         };
 
-        let effective_filter = effective_usage_log_filter("l");
+        let effective_filter =
+            effective_usage_log_filter_for_scope(&conn, "l", app_type, Some((start_ts, end_ts)));
         let fresh_input = fresh_input_sql("l");
         let detail_sql = format!(
             "SELECT
@@ -1109,7 +1227,10 @@ impl Database {
     ) -> Result<Vec<ProviderStats>, AppError> {
         let conn = lock_conn!(self.conn);
 
-        let mut detail_conditions = vec![effective_usage_log_filter("l")];
+        let range = start_date.zip(end_date);
+        let mut detail_conditions = vec![effective_usage_log_filter_for_scope(
+            &conn, "l", app_type, range,
+        )];
         let mut detail_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(start) = start_date {
             detail_conditions.push("l.created_at >= ?".to_string());
@@ -1235,7 +1356,10 @@ impl Database {
     ) -> Result<Vec<ModelStats>, AppError> {
         let conn = lock_conn!(self.conn);
 
-        let mut detail_conditions = vec![effective_usage_log_filter("l")];
+        let range = start_date.zip(end_date);
+        let mut detail_conditions = vec![effective_usage_log_filter_for_scope(
+            &conn, "l", app_type, range,
+        )];
         let mut detail_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(start) = start_date {
             detail_conditions.push("l.created_at >= ?".to_string());
@@ -1345,7 +1469,13 @@ impl Database {
     ) -> Result<PaginatedLogs, AppError> {
         let conn = lock_conn!(self.conn);
 
-        let mut conditions = vec![effective_usage_log_filter("l")];
+        let range = filters.start_date.zip(filters.end_date);
+        let mut conditions = vec![effective_usage_log_filter_for_scope(
+            &conn,
+            "l",
+            filters.app_type.as_deref(),
+            range,
+        )];
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
         if let Some(ref app_type) = filters.app_type {
@@ -1379,10 +1509,15 @@ impl Database {
             format!("WHERE {}", conditions.join(" AND "))
         };
 
-        // 获取总数
+        // 获取总数（无 provider_name 过滤时省去不必要的 LEFT JOIN providers）
+        let count_join = if filters.provider_name.is_some() {
+            "LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type"
+        } else {
+            ""
+        };
         let count_sql = format!(
             "SELECT COUNT(*) FROM proxy_request_logs l
-             LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
+             {count_join}
              {where_clause}"
         );
         let count_params: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
@@ -1417,11 +1552,11 @@ impl Database {
         let rows = stmt.query_map(params_refs.as_slice(), row_to_request_log_detail)?;
 
         let mut logs = Vec::new();
-        let mut pricing_cache = HashMap::new();
+        let mut pricing_cache: HashMap<String, Option<PricingInfo>> = HashMap::new();
 
         for row in rows {
             let mut log = row?;
-            Self::maybe_backfill_log_costs(&conn, &mut log, &mut pricing_cache)?;
+            Self::maybe_backfill_log_costs(&conn, &mut log, &mut pricing_cache, None)?;
             logs.push(log);
         }
 
@@ -1458,8 +1593,8 @@ impl Database {
 
         match result {
             Ok(mut detail) => {
-                let mut pricing_cache = HashMap::new();
-                Self::maybe_backfill_log_costs(&conn, &mut detail, &mut pricing_cache)?;
+                let mut pricing_cache: HashMap<String, Option<PricingInfo>> = HashMap::new();
+                Self::maybe_backfill_log_costs(&conn, &mut detail, &mut pricing_cache, None)?;
                 Ok(Some(detail))
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -1500,40 +1635,81 @@ impl Database {
             })
             .unwrap_or((None, None));
 
-        // 计算今日使用量 (detail logs + rollup)
+        let today = Local::now().date_naive();
+        let tomorrow = today.checked_add_days(Days::new(1)).unwrap_or(today);
+        let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
+        let next_month_start = if today.month() == 12 {
+            NaiveDate::from_ymd_opt(today.year().saturating_add(1), 1, 1)
+        } else {
+            NaiveDate::from_ymd_opt(today.year(), today.month().saturating_add(1), 1)
+        }
+        .unwrap_or(tomorrow);
+        let local_midnight_ts = |date: NaiveDate| -> i64 {
+            date.and_hms_opt(0, 0, 0)
+                .and_then(|naive| {
+                    Local
+                        .from_local_datetime(&naive)
+                        .earliest()
+                        .or_else(|| Local.from_local_datetime(&naive).latest())
+                })
+                .map(|dt| dt.timestamp())
+                .unwrap_or(0)
+        };
+        let today_start_ts = local_midnight_ts(today);
+        let tomorrow_start_ts = local_midnight_ts(tomorrow);
+        let month_start_ts = local_midnight_ts(month_start);
+        let next_month_start_ts = local_midnight_ts(next_month_start);
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let month_start_str = month_start.format("%Y-%m-%d").to_string();
+        let next_month_start_str = next_month_start.format("%Y-%m-%d").to_string();
+
+        // 计算今日使用量 (detail logs + rollup)，使用裸列区间命中索引
         let daily_usage: f64 = conn
             .query_row(
                 "SELECT COALESCE(SUM(cost), 0) FROM (
                     SELECT CAST(total_cost_usd AS REAL) as cost
                     FROM proxy_request_logs
-                    WHERE provider_id = ? AND app_type = ?
-                      AND date(datetime(created_at, 'unixepoch', 'localtime')) = date('now', 'localtime')
+                    WHERE provider_id = ?1 AND app_type = ?2
+                      AND created_at >= ?3 AND created_at < ?4
                     UNION ALL
                     SELECT CAST(total_cost_usd AS REAL)
                     FROM usage_daily_rollups
-                    WHERE provider_id = ? AND app_type = ?
-                      AND date = date('now', 'localtime')
+                    WHERE provider_id = ?1 AND app_type = ?2
+                      AND date = ?5
                 )",
-                params![provider_id, app_type, provider_id, app_type],
+                params![
+                    provider_id,
+                    app_type,
+                    today_start_ts,
+                    tomorrow_start_ts,
+                    today_str
+                ],
                 |row| row.get(0),
             )
             .unwrap_or(0.0);
 
-        // 计算本月使用量 (detail logs + rollup)
+        // 计算本月使用量 (detail logs + rollup)，使用裸列区间命中索引
         let monthly_usage: f64 = conn
             .query_row(
                 "SELECT COALESCE(SUM(cost), 0) FROM (
                     SELECT CAST(total_cost_usd AS REAL) as cost
                     FROM proxy_request_logs
-                    WHERE provider_id = ? AND app_type = ?
-                      AND strftime('%Y-%m', datetime(created_at, 'unixepoch', 'localtime')) = strftime('%Y-%m', 'now', 'localtime')
+                    WHERE provider_id = ?1 AND app_type = ?2
+                      AND created_at >= ?3 AND created_at < ?4
                     UNION ALL
                     SELECT CAST(total_cost_usd AS REAL)
                     FROM usage_daily_rollups
-                    WHERE provider_id = ? AND app_type = ?
-                      AND strftime('%Y-%m', date) = strftime('%Y-%m', 'now', 'localtime')
+                    WHERE provider_id = ?1 AND app_type = ?2
+                      AND date >= ?5 AND date < ?6
                 )",
-                params![provider_id, app_type, provider_id, app_type],
+                params![
+                    provider_id,
+                    app_type,
+                    month_start_ts,
+                    next_month_start_ts,
+                    month_start_str,
+                    next_month_start_str
+                ],
                 |row| row.get(0),
             )
             .unwrap_or(0.0);
@@ -1638,10 +1814,16 @@ impl Database {
             .unchecked_transaction()
             .map_err(|e| AppError::Database(format!("启动用量成本回填事务失败: {e}")))?;
 
+        let pricing_snapshot = ModelPricingSnapshot::from_conn(&tx)?;
         let mut updated = 0u64;
-        let mut pricing_cache = HashMap::new();
+        let mut pricing_cache: HashMap<String, Option<PricingInfo>> = HashMap::new();
         for log in &mut logs {
-            if Self::maybe_backfill_log_costs(&tx, log, &mut pricing_cache)? {
+            if Self::maybe_backfill_log_costs(
+                &tx,
+                log,
+                &mut pricing_cache,
+                Some(&pricing_snapshot),
+            )? {
                 updated += 1;
             }
         }
@@ -1659,7 +1841,8 @@ impl Database {
     fn maybe_backfill_log_costs(
         conn: &Connection,
         log: &mut RequestLogDetail,
-        pricing_cache: &mut HashMap<String, PricingInfo>,
+        pricing_cache: &mut HashMap<String, Option<PricingInfo>>,
+        snapshot: Option<&ModelPricingSnapshot>,
     ) -> Result<bool, AppError> {
         let existing_cost = rust_decimal::Decimal::from_str(&log.total_cost_usd)
             .unwrap_or(rust_decimal::Decimal::ZERO);
@@ -1678,7 +1861,7 @@ impl Database {
         }
 
         let (pricing_model, pricing) =
-            match Self::get_log_model_pricing_cached(conn, pricing_cache, log)? {
+            match Self::get_log_model_pricing_cached(conn, pricing_cache, log, snapshot)? {
                 Some(resolved) => resolved,
                 None => return Ok(false),
             };
@@ -1741,25 +1924,27 @@ impl Database {
         log.total_cost_usd = cost_string(total_cost);
         log.pricing_model = Some(pricing_model.clone());
 
-        conn.execute(
-            "UPDATE proxy_request_logs
-             SET input_cost_usd = ?1,
-                 output_cost_usd = ?2,
-                 cache_read_cost_usd = ?3,
-                 cache_creation_cost_usd = ?4,
-                 total_cost_usd = ?5,
-                 pricing_model = ?6
-             WHERE request_id = ?7",
-            params![
-                log.input_cost_usd,
-                log.output_cost_usd,
-                log.cache_read_cost_usd,
-                log.cache_creation_cost_usd,
-                log.total_cost_usd,
-                pricing_model,
-                log.request_id
-            ],
-        )
+        let mut stmt = conn
+            .prepare_cached(
+                "UPDATE proxy_request_logs
+                 SET input_cost_usd = ?1,
+                     output_cost_usd = ?2,
+                     cache_read_cost_usd = ?3,
+                     cache_creation_cost_usd = ?4,
+                     total_cost_usd = ?5,
+                     pricing_model = ?6
+                 WHERE request_id = ?7",
+            )
+            .map_err(|e| AppError::Database(format!("准备更新请求成本语句失败: {e}")))?;
+        stmt.execute(params![
+            log.input_cost_usd,
+            log.output_cost_usd,
+            log.cache_read_cost_usd,
+            log.cache_creation_cost_usd,
+            log.total_cost_usd,
+            pricing_model,
+            log.request_id
+        ])
         .map_err(|e| AppError::Database(format!("更新请求成本失败: {e}")))?;
 
         Ok(true)
@@ -1767,39 +1952,58 @@ impl Database {
 
     fn get_model_pricing_cached(
         conn: &Connection,
-        cache: &mut HashMap<String, PricingInfo>,
+        cache: &mut HashMap<String, Option<PricingInfo>>,
         model: &str,
+        snapshot: Option<&ModelPricingSnapshot>,
     ) -> Result<Option<PricingInfo>, AppError> {
-        if let Some(info) = cache.get(model) {
-            return Ok(Some(info.clone()));
+        if let Some(cached) = cache.get(model) {
+            return Ok(cached.clone());
         }
 
-        let row = find_model_pricing_row(conn, model)?;
-        let Some((input, output, cache_read, cache_creation)) = row else {
-            return Ok(None);
-        };
-
-        let pricing = PricingInfo {
-            input: rust_decimal::Decimal::from_str(&input)
-                .map_err(|e| AppError::Database(format!("解析输入价格失败: {e}")))?,
-            output: rust_decimal::Decimal::from_str(&output)
-                .map_err(|e| AppError::Database(format!("解析输出价格失败: {e}")))?,
-            cache_read: rust_decimal::Decimal::from_str(&cache_read)
-                .map_err(|e| AppError::Database(format!("解析缓存读取价格失败: {e}")))?,
-            cache_creation: rust_decimal::Decimal::from_str(&cache_creation)
-                .map_err(|e| AppError::Database(format!("解析缓存写入价格失败: {e}")))?,
+        let pricing = if let Some(snapshot) = snapshot {
+            match snapshot.resolve(model) {
+                Some(entry) => {
+                    let parsed = entry
+                        .parsed_pricing
+                        .as_ref()
+                        .map_err(|e| AppError::Database(format!("解析模型定价失败: {e}")))?;
+                    Some(PricingInfo {
+                        input: parsed.input_cost_per_million,
+                        output: parsed.output_cost_per_million,
+                        cache_read: parsed.cache_read_cost_per_million,
+                        cache_creation: parsed.cache_creation_cost_per_million,
+                    })
+                }
+                None => None,
+            }
+        } else {
+            let row = find_model_pricing_row(conn, model)?;
+            match row {
+                Some((input, output, cache_read, cache_creation)) => Some(PricingInfo {
+                    input: rust_decimal::Decimal::from_str(&input)
+                        .map_err(|e| AppError::Database(format!("解析输入价格失败: {e}")))?,
+                    output: rust_decimal::Decimal::from_str(&output)
+                        .map_err(|e| AppError::Database(format!("解析输出价格失败: {e}")))?,
+                    cache_read: rust_decimal::Decimal::from_str(&cache_read)
+                        .map_err(|e| AppError::Database(format!("解析缓存读取价格失败: {e}")))?,
+                    cache_creation: rust_decimal::Decimal::from_str(&cache_creation)
+                        .map_err(|e| AppError::Database(format!("解析缓存写入价格失败: {e}")))?,
+                }),
+                None => None,
+            }
         };
 
         cache.insert(model.to_string(), pricing.clone());
-        Ok(Some(pricing))
+        Ok(pricing)
     }
 
     fn get_log_model_pricing_cached(
         conn: &Connection,
-        cache: &mut HashMap<String, PricingInfo>,
+        cache: &mut HashMap<String, Option<PricingInfo>>,
         log: &RequestLogDetail,
+        snapshot: Option<&ModelPricingSnapshot>,
     ) -> Result<Option<(String, PricingInfo)>, AppError> {
-        if let Some(pricing) = Self::get_model_pricing_cached(conn, cache, &log.model)? {
+        if let Some(pricing) = Self::get_model_pricing_cached(conn, cache, &log.model, snapshot)? {
             return Ok(Some((log.model.clone(), pricing)));
         }
 
@@ -1810,8 +2014,10 @@ impl Database {
             return Ok(None);
         }
 
-        Ok(Self::get_model_pricing_cached(conn, cache, request_model)?
-            .map(|pricing| (request_model.to_string(), pricing)))
+        Ok(
+            Self::get_model_pricing_cached(conn, cache, request_model, snapshot)?
+                .map(|pricing| (request_model.to_string(), pricing)),
+        )
     }
 }
 
@@ -1889,6 +2095,10 @@ static PRICING_CACHE: OnceLock<Mutex<HashMap<usize, Arc<PricingCacheSlot>>>> = O
 
 thread_local! {
     static LAST_PRICING_SLOT: RefCell<Option<(usize, Arc<PricingCacheSlot>)>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn current_pricing_epoch() -> u64 {
+    GLOBAL_PRICING_EPOCH.load(Ordering::Acquire)
 }
 
 pub(crate) fn invalidate_model_pricing_cache() {
@@ -4830,6 +5040,189 @@ mod tests {
         );
         assert_eq!(summary.total_requests, 15_000);
         assert_eq!(logs.data.len(), 50);
+        Ok(())
+    }
+
+    #[test]
+    fn effective_usage_log_filter_for_scope_short_circuits_without_proxy_rows(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        conn.execute(
+            "INSERT INTO proxy_request_logs (
+                request_id, provider_id, app_type, model, request_model,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                total_cost_usd, latency_ms, status_code, created_at, data_source
+            ) VALUES ('sess-1', '_claude_session', 'claude', 'claude-sonnet-4-5', 'claude-sonnet-4-5',
+                      100, 50, 0, 0, '0.001', '0.001', '0', '0', '0.002', 0, 200, 1750000000, 'session_log')",
+            [],
+        )?;
+        assert_eq!(
+            effective_usage_log_filter_for_scope(
+                &conn,
+                "l",
+                Some("claude"),
+                Some((1_749_999_000, 1_750_001_000))
+            ),
+            "1 = 1"
+        );
+
+        // Failed proxy rows outside 2xx still do not require dedup filtering.
+        conn.execute(
+            "INSERT INTO proxy_request_logs (
+                request_id, provider_id, app_type, model, request_model,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                total_cost_usd, latency_ms, status_code, created_at, data_source
+            ) VALUES ('proxy-500', 'p1', 'claude', 'claude-sonnet-4-5', 'claude-sonnet-4-5',
+                      100, 50, 0, 0, '0', '0', '0', '0', '0', 10, 500, 1750000005, 'proxy')",
+            [],
+        )?;
+        assert_eq!(
+            effective_usage_log_filter_for_scope(
+                &conn,
+                "l",
+                Some("claude"),
+                Some((1_749_999_000, 1_750_001_000))
+            ),
+            "1 = 1"
+        );
+
+        // Adding a 2xx proxy row inside the ±600s window enables the dedup filter,
+        // while an earlier range still bypasses it.
+        conn.execute(
+            "INSERT INTO proxy_request_logs (
+                request_id, provider_id, app_type, model, request_model,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                total_cost_usd, latency_ms, status_code, created_at, data_source
+            ) VALUES ('proxy-200', 'p1', 'claude', 'claude-sonnet-4-5', 'claude-sonnet-4-5',
+                      100, 50, 0, 0, '0.001', '0.001', '0', '0', '0.002', 10, 200, 1750000005, 'proxy')",
+            [],
+        )?;
+        assert_eq!(
+            effective_usage_log_filter_for_scope(
+                &conn,
+                "l",
+                Some("claude"),
+                Some((1_740_000_000, 1_740_001_000))
+            ),
+            "1 = 1"
+        );
+        assert_ne!(
+            effective_usage_log_filter_for_scope(
+                &conn,
+                "l",
+                Some("claude"),
+                Some((1_749_999_000, 1_750_001_000))
+            ),
+            "1 = 1"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn backfill_uses_snapshot_pricing_and_caches_unpriced_models() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let mut conn = lock_conn!(db.conn);
+            let tx = conn.transaction()?;
+            for i in 0..50 {
+                tx.execute(
+                    "INSERT INTO proxy_request_logs (
+                        request_id, provider_id, app_type, model, request_model,
+                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                        total_cost_usd, latency_ms, status_code, created_at, data_source
+                    ) VALUES (?1, 'p1', 'codex', 'custom-unpriced-model', 'custom-unpriced-model',
+                              100, 50, 0, 0, '0', '0', '0', '0', '0', 10, 200, 1750000000, 'proxy')",
+                    [format!("unpriced-{i}")],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                    total_cost_usd, latency_ms, status_code, created_at, data_source
+                ) VALUES ('priced-1', 'p1', 'codex', 'gpt-5.4-20260101', 'gpt-5.4',
+                          1000, 500, 0, 0, '0', '0', '0', '0', '0', 10, 200, 1750000000, 'proxy')",
+                [],
+            )?;
+            tx.commit()?;
+        }
+
+        let updated = db.backfill_missing_usage_costs()?;
+        assert_eq!(updated, 1);
+        let stored_cost: String = lock_conn!(db.conn).query_row(
+            "SELECT total_cost_usd FROM proxy_request_logs WHERE request_id = 'priced-1'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_ne!(stored_cost, "0");
+        Ok(())
+    }
+
+    #[test]
+    fn check_provider_limits_matches_today_and_month_rollups() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let now = Local::now().timestamp();
+        let today = Local::now().date_naive();
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let month_first_str = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)
+            .expect("month start")
+            .format("%Y-%m-%d")
+            .to_string();
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO providers (id, app_type, name, settings_config, meta)
+                 VALUES ('p1', 'claude', 'Provider 1', '{}', '{\"limitDailyUsd\":\"5.0\",\"limitMonthlyUsd\":\"10.0\"}')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                    total_cost_usd, latency_ms, status_code, created_at, data_source
+                ) VALUES ('r-today', 'p1', 'claude', 'claude-sonnet-4-5', 'claude-sonnet-4-5',
+                          100, 50, 0, 0, '1.0', '2.0', '0', '0', '3.0', 10, 200, ?1, 'proxy')",
+                [now],
+            )?;
+            conn.execute(
+                "INSERT INTO usage_daily_rollups (
+                    date, app_type, provider_id, model, request_model, pricing_model,
+                    request_count, success_count, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens, input_token_semantics,
+                    total_cost_usd, avg_latency_ms
+                ) VALUES (?1, 'claude', 'p1', 'claude-sonnet-4-5', 'claude-sonnet-4-5', 'claude-sonnet-4-5',
+                          1, 1, 100, 50, 0, 0, 1, '8.0', 10.0)",
+                [&month_first_str],
+            )?;
+            conn.execute(
+                "INSERT INTO usage_daily_rollups (
+                    date, app_type, provider_id, model, request_model, pricing_model,
+                    request_count, success_count, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens, input_token_semantics,
+                    total_cost_usd, avg_latency_ms
+                ) VALUES ('2020-01-01', 'claude', 'p1', 'claude-sonnet-4-5', 'claude-sonnet-4-5', 'claude-sonnet-4-5',
+                          1, 1, 100, 50, 0, 0, 1, '50.0', 10.0)",
+                [],
+            )?;
+        }
+
+        let status = db.check_provider_limits("p1", "claude")?;
+        if today_str == month_first_str {
+            assert!((status.daily_usage.parse::<f64>().unwrap() - 11.0).abs() < 1e-6);
+            assert!(status.daily_exceeded);
+        } else {
+            assert!((status.daily_usage.parse::<f64>().unwrap() - 3.0).abs() < 1e-6);
+            assert!(!status.daily_exceeded);
+        }
+        assert!((status.monthly_usage.parse::<f64>().unwrap() - 11.0).abs() < 1e-6);
+        assert!(status.monthly_exceeded);
         Ok(())
     }
 }

@@ -2578,7 +2578,7 @@ fn handle_tui_action(
             let preload_range = app
                 .usage_pricing_load_range_for_current_route()
                 .unwrap_or(data::UsageRangePreset::SevenDays);
-            data_cache.queue_usage_pricing_load(
+            data_cache.ensure_usage_pricing_loaded(
                 app,
                 usage_pricing_req_tx,
                 &current_app_type,

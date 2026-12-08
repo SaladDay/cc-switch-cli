@@ -1495,6 +1495,9 @@ fn init_runs_startup_usage_rollup() {
             ],
         )
         .expect("seed old zero-cost usage log");
+        drop(conn);
+        db.delete_setting("usage_maintenance_last_run_at")
+            .expect("clear maintenance timestamp");
     }
 
     let db = Database::init().expect("reinit db");
@@ -4767,5 +4770,58 @@ fn init_and_backup_work_under_symlinked_home_parent() {
     assert_eq!(
         std::fs::metadata(&home).unwrap().permissions().mode() & 0o777,
         0o750
+    );
+}
+
+#[test]
+fn ensure_model_pricing_seeded_if_needed_skips_redundant_reseed() {
+    let db = Database::memory().expect("in-memory db");
+    assert!(
+        db.ensure_model_pricing_seeded_if_needed()
+            .expect("first conditional seed"),
+        "first check without stored fingerprint should run seeding and record fingerprint"
+    );
+    assert!(
+        !db.ensure_model_pricing_seeded_if_needed()
+            .expect("second conditional seed"),
+        "second check with matching fingerprint and rows should skip re-seeding"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn init_skips_usage_maintenance_within_interval() {
+    let _lock = crate::test_support::lock_test_home_and_settings();
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let _guard = ConfigDirEnvGuard::set(temp.path());
+
+    {
+        let db = Database::init().expect("init db");
+        let old_ts = chrono::Utc::now().timestamp() - 40 * 86_400;
+        let conn = db.conn.lock().expect("lock db");
+        conn.execute(
+            "INSERT INTO proxy_request_logs (
+                request_id, provider_id, app_type, model, request_model,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                total_cost_usd, latency_ms, status_code, created_at, data_source
+            ) VALUES ('skip-check', 'anthropic', 'claude', 'claude-sonnet-4', 'claude-sonnet-4',
+                      100, 50, 0, 0, '0.25', 100, 200, ?1, 'proxy')",
+            [old_ts],
+        )
+        .expect("seed old usage log");
+    }
+
+    let db = Database::init().expect("reinit within interval");
+    let conn = db.conn.lock().expect("lock db");
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM proxy_request_logs WHERE request_id = 'skip-check'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count row");
+    assert_eq!(
+        remaining, 1,
+        "immediate re-init within maintenance interval must skip startup full-table scan"
     );
 }

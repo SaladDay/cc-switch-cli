@@ -431,15 +431,36 @@ pub(crate) fn run_session_usage_sync_cycle(
         errors: vec![],
     };
 
-    match db.backfill_missing_usage_costs() {
-        Ok(updated) if updated > 0 => {
-            log::info!("Usage cost backfill completed ({context}): updated={updated}");
-        }
-        Ok(_) => log::debug!("No missing usage costs to backfill ({context})"),
-        Err(error) => {
-            let message = format!("Usage cost backfill failed: {error}");
-            log::warn!("{message} ({context})");
-            result.errors.push(message);
+    let pricing_epoch = crate::services::usage_stats::current_pricing_epoch();
+    let db_key = db.runtime_key();
+    static BACKFILL_EPOCHS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    > = std::sync::OnceLock::new();
+    let epoch_map = BACKFILL_EPOCHS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::with_capacity(8)));
+    let should_backfill = {
+        let guard = epoch_map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(db_key).copied() != Some(pricing_epoch)
+    };
+    if should_backfill {
+        match db.backfill_missing_usage_costs() {
+            Ok(updated) => {
+                if updated > 0 {
+                    log::info!("Usage cost backfill completed ({context}): updated={updated}");
+                } else {
+                    log::debug!("No missing usage costs to backfill ({context})");
+                }
+                let mut guard = epoch_map.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= 16 {
+                    guard.clear();
+                }
+                guard.insert(db_key.to_string(), pricing_epoch);
+            }
+            Err(error) => {
+                let message = format!("Usage cost backfill failed: {error}");
+                log::warn!("{message} ({context})");
+                result.errors.push(message);
+            }
         }
     }
 
