@@ -6,13 +6,13 @@ use crate::app_config::{McpApps, McpServer};
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use indexmap::IndexMap;
-use rusqlite::params;
+use rusqlite::{params, Connection};
 
 impl Database {
-    /// 获取所有 MCP 服务器
-    pub fn get_all_mcp_servers(&self) -> Result<IndexMap<String, McpServer>, AppError> {
-        let conn = lock_conn!(self.conn);
-        let mut stmt = conn.prepare(
+    pub(crate) fn get_all_mcp_servers_on_conn(
+        conn: &Connection,
+    ) -> Result<IndexMap<String, McpServer>, AppError> {
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, server_config, description, homepage, docs, tags, enabled_claude, enabled_codex, enabled_gemini, enabled_opencode, enabled_hermes
              FROM mcp_servers
              ORDER BY name ASC, id ASC"
@@ -66,9 +66,10 @@ impl Database {
         Ok(servers)
     }
 
-    /// 保存 MCP 服务器
-    pub fn save_mcp_server(&self, server: &McpServer) -> Result<(), AppError> {
-        let conn = lock_conn!(self.conn);
+    pub(crate) fn save_mcp_server_on_conn(
+        conn: &Connection,
+        server: &McpServer,
+    ) -> Result<(), AppError> {
         conn.execute(
             "INSERT INTO mcp_servers (
                 id, name, server_config, description, homepage, docs, tags,
@@ -108,11 +109,27 @@ impl Database {
         Ok(())
     }
 
-    /// 删除 MCP 服务器
-    pub fn delete_mcp_server(&self, id: &str) -> Result<(), AppError> {
-        let conn = lock_conn!(self.conn);
+    pub(crate) fn delete_mcp_server_on_conn(conn: &Connection, id: &str) -> Result<(), AppError> {
         conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])
             .map_err(|e| AppError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    /// 获取所有 MCP 服务器
+    pub fn get_all_mcp_servers(&self) -> Result<IndexMap<String, McpServer>, AppError> {
+        let conn = lock_conn!(self.conn);
+        Self::get_all_mcp_servers_on_conn(&conn)
+    }
+
+    /// 保存 MCP 服务器
+    pub fn save_mcp_server(&self, server: &McpServer) -> Result<(), AppError> {
+        let conn = lock_conn!(self.conn);
+        Self::save_mcp_server_on_conn(&conn, server)
+    }
+
+    /// 删除 MCP 服务器
+    pub fn delete_mcp_server(&self, id: &str) -> Result<(), AppError> {
+        let conn = lock_conn!(self.conn);
+        Self::delete_mcp_server_on_conn(&conn, id)
     }
 }

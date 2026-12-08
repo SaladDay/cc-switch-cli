@@ -55,22 +55,35 @@ pub enum FailoverMoveDirection {
 }
 
 pub fn execute(cmd: FailoverCommand, app: Option<AppType>) -> Result<(), AppError> {
+    execute_with_state(cmd, app, None)
+}
+
+pub fn execute_with_state(
+    cmd: FailoverCommand,
+    app: Option<AppType>,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     let app_type = app.unwrap_or(AppType::Claude);
     match cmd {
-        FailoverCommand::Show => show_failover(app_type),
-        FailoverCommand::Enable => set_auto_failover(app_type, true),
-        FailoverCommand::Disable => set_auto_failover(app_type, false),
-        FailoverCommand::List => list_queue(app_type),
-        FailoverCommand::Available => list_available(app_type),
-        FailoverCommand::Add { id } => add_provider(app_type, &id),
-        FailoverCommand::Remove { id } => remove_provider(app_type, &id),
-        FailoverCommand::Move { id, direction } => move_provider(app_type, &id, direction),
-        FailoverCommand::Clear { yes } => clear_queue(app_type, yes),
+        FailoverCommand::Show => show_failover(app_type, initial_state),
+        FailoverCommand::Enable => set_auto_failover(app_type, true, initial_state),
+        FailoverCommand::Disable => set_auto_failover(app_type, false, initial_state),
+        FailoverCommand::List => list_queue(app_type, initial_state),
+        FailoverCommand::Available => list_available(app_type, initial_state),
+        FailoverCommand::Add { id } => add_provider(app_type, &id, initial_state),
+        FailoverCommand::Remove { id } => remove_provider(app_type, &id, initial_state),
+        FailoverCommand::Move { id, direction } => {
+            move_provider(app_type, &id, direction, initial_state)
+        }
+        FailoverCommand::Clear { yes } => clear_queue(app_type, yes, initial_state),
     }
 }
 
-fn get_state() -> Result<AppState, AppError> {
-    AppState::try_new()
+fn resolve_state(initial_state: Option<AppState>) -> Result<AppState, AppError> {
+    match initial_state {
+        Some(state) => Ok(state),
+        None => AppState::try_new(),
+    }
 }
 
 fn create_runtime() -> Result<tokio::runtime::Runtime, AppError> {
@@ -91,9 +104,9 @@ fn ensure_failover_supported(app_type: &AppType) -> Result<(), AppError> {
     }
 }
 
-fn show_failover(app_type: AppType) -> Result<(), AppError> {
+fn show_failover(app_type: AppType, initial_state: Option<AppState>) -> Result<(), AppError> {
     ensure_failover_supported(&app_type)?;
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let runtime = create_runtime()?;
     let config = runtime.block_on(state.db.get_proxy_config_for_app(app_type.as_str()))?;
     let status = runtime.block_on(state.proxy_service.get_status());
@@ -129,9 +142,13 @@ fn show_failover(app_type: AppType) -> Result<(), AppError> {
     Ok(())
 }
 
-fn set_auto_failover(app_type: AppType, enabled: bool) -> Result<(), AppError> {
+fn set_auto_failover(
+    app_type: AppType,
+    enabled: bool,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     ensure_failover_supported(&app_type)?;
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let runtime = create_runtime()?;
     if enabled {
         let gate = runtime.block_on(inspect_auto_failover_gate(&state, &app_type))?;
@@ -198,17 +215,17 @@ fn confirm_enable_proxy_for_failover(app_type: &str) -> Result<bool, AppError> {
     })
 }
 
-fn list_queue(app_type: AppType) -> Result<(), AppError> {
+fn list_queue(app_type: AppType, initial_state: Option<AppState>) -> Result<(), AppError> {
     ensure_failover_supported(&app_type)?;
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let queue = state.db.get_failover_queue(app_type.as_str())?;
     print_queue(&queue);
     Ok(())
 }
 
-fn list_available(app_type: AppType) -> Result<(), AppError> {
+fn list_available(app_type: AppType, initial_state: Option<AppState>) -> Result<(), AppError> {
     ensure_failover_supported(&app_type)?;
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let providers = state
         .db
         .get_available_providers_for_failover(app_type.as_str())?;
@@ -233,9 +250,13 @@ fn list_available(app_type: AppType) -> Result<(), AppError> {
     Ok(())
 }
 
-fn add_provider(app_type: AppType, id: &str) -> Result<(), AppError> {
+fn add_provider(
+    app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     ensure_failover_supported(&app_type)?;
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     ensure_provider_exists(&state, &app_type, id)?;
 
     if state.db.is_in_failover_queue(app_type.as_str(), id)? {
@@ -249,9 +270,13 @@ fn add_provider(app_type: AppType, id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn remove_provider(app_type: AppType, id: &str) -> Result<(), AppError> {
+fn remove_provider(
+    app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     ensure_failover_supported(&app_type)?;
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     ensure_provider_exists(&state, &app_type, id)?;
 
     if !state.db.is_in_failover_queue(app_type.as_str(), id)? {
@@ -269,9 +294,13 @@ fn remove_provider(app_type: AppType, id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn clear_queue(app_type: AppType, yes: bool) -> Result<(), AppError> {
+fn clear_queue(
+    app_type: AppType,
+    yes: bool,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     ensure_failover_supported(&app_type)?;
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let queue = state.db.get_failover_queue(app_type.as_str())?;
 
     if queue.is_empty() {
@@ -299,9 +328,10 @@ fn move_provider(
     app_type: AppType,
     id: &str,
     direction: FailoverMoveDirection,
+    initial_state: Option<AppState>,
 ) -> Result<(), AppError> {
     ensure_failover_supported(&app_type)?;
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     ensure_provider_exists(&state, &app_type, id)?;
     let outcome = move_provider_in_state(&state, app_type, id, direction)?;
     match outcome {

@@ -182,11 +182,30 @@ impl ProxyService {
         self.run_in_blocking_runtime(|service| async move { Ok(service.is_running().await) })
     }
 
+    pub fn is_app_takeover_active_sync(&self, app_type: &AppType) -> Result<bool, String> {
+        let app_key = app_type.as_str();
+        let app_proxy = self
+            .db
+            .get_proxy_config_for_app_or_default_sync(app_key)
+            .map_err(|error| format!("load proxy config for {app_key} failed: {error}"))?;
+        if app_proxy.enabled {
+            return Ok(true);
+        }
+
+        if self
+            .db
+            .get_live_backup_sync(app_key)
+            .map_err(|error| format!("load live backup for {app_key} failed: {error}"))?
+            .is_some()
+        {
+            return Ok(true);
+        }
+
+        Ok(self.detect_takeover_in_live_config_for_app(app_type))
+    }
+
     pub fn is_app_takeover_active_blocking(&self, app_type: &AppType) -> Result<bool, String> {
-        let app_type = app_type.clone();
-        self.run_in_blocking_runtime(move |service| async move {
-            service.is_app_takeover_active(&app_type).await
-        })
+        self.is_app_takeover_active_sync(app_type)
     }
 
     pub fn should_skip_startup_recovery_for_active_managed_session_blocking(
@@ -210,6 +229,24 @@ impl ProxyService {
     pub(crate) fn recover_takeovers_on_startup_if_not_running_blocking(
         &self,
     ) -> Result<bool, String> {
+        let has_in_memory_server = self
+            .runtime
+            .server
+            .try_read()
+            .is_ok_and(|server| server.is_some());
+        if !has_in_memory_server
+            && self.load_persisted_runtime_sessions().is_empty()
+            && !self
+                .db
+                .has_any_proxy_takeover_or_failover_state_sync()
+                .unwrap_or(true)
+            && ![AppType::Claude, AppType::Codex, AppType::Gemini]
+                .iter()
+                .any(|app| self.detect_takeover_in_live_config_for_app(app))
+        {
+            return Ok(true);
+        }
+
         self.run_in_blocking_runtime(|service| async move {
             if service.is_running().await {
                 Ok(false)
@@ -9815,5 +9852,35 @@ base_url = "https://api.example/v1"
             .unwrap();
         let after: Value = read_json_file(&get_claude_settings_path()).unwrap();
         assert_eq!(after, live);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn takeover_active_sync_matches_async_and_recovery_fast_path_succeeds() {
+        let home = TempDir::new().unwrap();
+        let _env = TestHomeEnvGuard::set(home.path());
+        let db = Arc::new(Database::memory().unwrap());
+        let service = ProxyService::new(db.clone());
+
+        assert!(!service
+            .is_app_takeover_active_sync(&AppType::Claude)
+            .unwrap());
+        assert!(service
+            .recover_takeovers_on_startup_if_not_running_blocking()
+            .unwrap());
+
+        db.save_live_backup("claude", "{}").await.unwrap();
+        assert!(service
+            .is_app_takeover_active_sync(&AppType::Claude)
+            .unwrap());
+        assert_eq!(
+            service
+                .is_app_takeover_active_sync(&AppType::Claude)
+                .unwrap(),
+            service
+                .is_app_takeover_active(&AppType::Claude)
+                .await
+                .unwrap()
+        );
     }
 }

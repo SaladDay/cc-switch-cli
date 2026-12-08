@@ -63,7 +63,7 @@ impl McpService {
             (server_id, apps_to_remove)
         };
 
-        state.save()?;
+        state.db.save_mcp_server(&server)?;
 
         // 如果是更新：对“由启用变为禁用”的应用，清理对应 live 配置
         for app in apps_to_remove {
@@ -89,7 +89,7 @@ impl McpService {
         };
 
         if let Some(server) = server {
-            state.save()?;
+            state.db.delete_mcp_server(id)?;
 
             // 从所有应用的 live 配置中移除
             Self::remove_server_from_all_apps(state, id, &server)?;
@@ -122,7 +122,7 @@ impl McpService {
         };
 
         if let Some(server) = server {
-            state.save()?;
+            state.db.save_mcp_server(&server)?;
 
             // 同步到对应应用
             if enabled {
@@ -161,7 +161,7 @@ impl McpService {
             (server, changes)
         };
 
-        state.save()?;
+        state.db.save_mcp_server(&server)?;
 
         for (app, enabled) in changes {
             if enabled {
@@ -282,19 +282,18 @@ impl McpService {
     }
 
     fn project_servers_to_app(
-        state: &AppState,
+        _state: &AppState,
         servers: &HashMap<String, McpServer>,
         app: &AppType,
     ) -> Result<(), AppError> {
-        for server in servers.values() {
-            if server.apps.is_enabled_for(app) {
-                Self::sync_server_to_app(state, server, app)?;
-            } else {
-                Self::remove_server_from_app(state, &server.id, app)?;
-            }
+        match app {
+            AppType::Claude => mcp::sync_servers_to_claude(servers),
+            AppType::Codex => mcp::sync_servers_to_codex(servers),
+            AppType::Gemini => mcp::sync_servers_to_gemini(servers),
+            AppType::OpenCode => mcp::sync_servers_to_opencode(servers),
+            AppType::Hermes => mcp::sync_servers_to_hermes(servers),
+            AppType::OpenClaw | AppType::Pi => Ok(()),
         }
-
-        Ok(())
     }
 
     // ========================================================================

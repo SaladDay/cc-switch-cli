@@ -65,28 +65,49 @@ pub enum StartCommand {
 }
 
 pub fn execute(cmd: StartCommand) -> Result<(), AppError> {
+    execute_with_state(cmd, None)
+}
+
+pub fn execute_with_state(
+    cmd: StartCommand,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     match cmd {
         StartCommand::Claude {
             selector,
             dry_run,
             native_args,
-        } => start_claude(&selector, dry_run, &native_args),
+        } => start_claude(&selector, dry_run, &native_args, initial_state),
         StartCommand::Codex {
             selector,
             dry_run,
             shared_sessions,
             native_args,
-        } => start_codex(&selector, dry_run, shared_sessions, &native_args),
+        } => start_codex(
+            &selector,
+            dry_run,
+            shared_sessions,
+            &native_args,
+            initial_state,
+        ),
     }
 }
 
-fn get_state() -> Result<AppState, AppError> {
-    AppState::try_new()
+fn resolve_state(initial_state: Option<AppState>) -> Result<AppState, AppError> {
+    match initial_state {
+        Some(state) => Ok(state),
+        None => AppState::try_new(),
+    }
 }
 
-fn start_claude(selector: &str, dry_run: bool, native_args: &[OsString]) -> Result<(), AppError> {
+fn start_claude(
+    selector: &str,
+    dry_run: bool,
+    native_args: &[OsString],
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     reject_reserved_native_args(native_args, "Claude", CLAUDE_RESERVED_NATIVE_ARGS)?;
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let providers = ProviderService::list(&state, AppType::Claude)?;
     let provider = resolve_provider_selector(&providers, selector, "Claude")?;
 
@@ -114,12 +135,14 @@ fn start_codex(
     dry_run: bool,
     shared_sessions: bool,
     native_args: &[OsString],
+    initial_state: Option<AppState>,
 ) -> Result<(), AppError> {
+    let mut initial_state = initial_state;
     start_with(
         selector,
         "Codex",
         || {
-            let state = get_state()?;
+            let state = resolve_state(initial_state.take())?;
             ProviderService::list(&state, AppType::Codex)
         },
         |provider| {

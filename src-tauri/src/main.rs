@@ -61,27 +61,37 @@ fn run(cli: Cli) -> Result<(), AppError> {
             cli.app,
             startup_state,
         ),
-        Some(Commands::Mcp(cmd)) => cc_switch_lib::cli::commands::mcp::execute(cmd, cli.app),
+        Some(Commands::Mcp(cmd)) => {
+            cc_switch_lib::cli::commands::mcp::execute_with_state(cmd, cli.app, startup_state)
+        }
         Some(Commands::Prompts(cmd)) => {
-            cc_switch_lib::cli::commands::prompts::execute(cmd, cli.app)
+            cc_switch_lib::cli::commands::prompts::execute_with_state(cmd, cli.app, startup_state)
         }
         Some(Commands::Skills(cmd)) => cc_switch_lib::cli::commands::skills::execute(cmd, cli.app),
-        Some(Commands::Config(cmd)) => cc_switch_lib::cli::commands::config::execute(cmd, cli.app),
-        Some(Commands::Proxy(cmd)) => cc_switch_lib::cli::commands::proxy::execute(cmd, cli.app),
-        Some(Commands::Settings(cmd)) => cc_switch_lib::cli::commands::settings::execute(cmd),
+        Some(Commands::Config(cmd)) => {
+            cc_switch_lib::cli::commands::config::execute_with_state(cmd, cli.app, startup_state)
+        }
+        Some(Commands::Proxy(cmd)) => {
+            cc_switch_lib::cli::commands::proxy::execute_with_state(cmd, cli.app, startup_state)
+        }
+        Some(Commands::Settings(cmd)) => {
+            cc_switch_lib::cli::commands::settings::execute_with_state(cmd, startup_state)
+        }
         Some(Commands::Failover(cmd)) => {
-            cc_switch_lib::cli::commands::failover::execute(cmd, cli.app)
+            cc_switch_lib::cli::commands::failover::execute_with_state(cmd, cli.app, startup_state)
         }
         Some(Commands::Sessions(cmd)) => {
             cc_switch_lib::cli::commands::sessions::execute(cmd, cli.app)
         }
         Some(Commands::Hermes(cmd)) => cc_switch_lib::cli::commands::hermes::execute(cmd),
-        Some(Commands::Start(cmd)) => cc_switch_lib::cli::commands::start::execute(cmd),
+        Some(Commands::Start(cmd)) => {
+            cc_switch_lib::cli::commands::start::execute_with_state(cmd, startup_state)
+        }
         #[cfg(unix)]
         Some(Commands::Daemon(cmd)) => cc_switch_lib::cli::commands::daemon::execute(cmd),
         Some(Commands::Env(cmd)) => cc_switch_lib::cli::commands::env::execute(cmd, cli.app),
         Some(Commands::Deeplink(cmd)) => {
-            cc_switch_lib::cli::commands::deeplink::execute(cmd, cli.app)
+            cc_switch_lib::cli::commands::deeplink::execute_with_state(cmd, cli.app, startup_state)
         }
         Some(Commands::Update(cmd)) => cc_switch_lib::cli::commands::update::execute(cmd),
         Some(Commands::Completions(cmd)) => cc_switch_lib::cli::commands::completions::execute(cmd),
@@ -101,9 +111,21 @@ fn command_requires_startup_state(command: &Option<Commands>) -> bool {
         | Some(Commands::Update(_))
         | Some(Commands::Internal(_))
         | Some(Commands::Sessions(_))
+        | Some(Commands::Hermes(_))
+        | Some(Commands::Env(
+            cc_switch_lib::cli::commands::env::EnvCommand::List
+            | cc_switch_lib::cli::commands::env::EnvCommand::Tools,
+        ))
+        | Some(Commands::Mcp(cc_switch_lib::cli::commands::mcp::McpCommand::Validate { .. }))
+        | Some(Commands::Prompts(
+            cc_switch_lib::cli::commands::prompts::PromptsCommand::Live
+            | cc_switch_lib::cli::commands::prompts::PromptsCommand::System { .. }
+            | cc_switch_lib::cli::commands::prompts::PromptsCommand::Templates { .. },
+        ))
         | Some(Commands::Settings(
             cc_switch_lib::cli::commands::settings::SettingsCommand::CodexAuthPreservation(_),
         )) => false,
+        Some(Commands::Config(cmd)) if !cmd.requires_startup_state() => false,
         #[cfg(unix)]
         Some(Commands::Daemon(_)) => false,
         _ => true,
@@ -236,6 +258,17 @@ mod tests {
         let codex_auth_preservation =
             Cli::parse_from(["cc-switch", "settings", "codex-auth-preservation", "show"]);
         let provider = Cli::parse_from(["cc-switch", "provider", "list"]);
+        let hermes = Cli::parse_from(["cc-switch", "hermes", "memory", "show"]);
+        let env_list = Cli::parse_from(["cc-switch", "env", "list"]);
+        let env_tools = Cli::parse_from(["cc-switch", "env", "tools"]);
+        let env_check = Cli::parse_from(["cc-switch", "env", "check"]);
+        let mcp_validate = Cli::parse_from(["cc-switch", "mcp", "validate", "echo"]);
+        let mcp_list = Cli::parse_from(["cc-switch", "mcp", "list"]);
+        let prompts_live = Cli::parse_from(["cc-switch", "prompts", "live"]);
+        let config_path = Cli::parse_from(["cc-switch", "config", "path"]);
+        let openclaw_health = Cli::parse_from(["cc-switch", "config", "openclaw", "health"]);
+        let openclaw_dir_set =
+            Cli::parse_from(["cc-switch", "config", "openclaw", "dir", "set", "/tmp"]);
 
         assert!(!command_requires_startup_state(&update.command));
         assert!(!command_requires_startup_state(
@@ -254,6 +287,16 @@ mod tests {
         assert!(!command_requires_startup_state(
             &codex_auth_preservation.command
         ));
+        assert!(!command_requires_startup_state(&hermes.command));
+        assert!(!command_requires_startup_state(&env_list.command));
+        assert!(!command_requires_startup_state(&env_tools.command));
+        assert!(!command_requires_startup_state(&mcp_validate.command));
+        assert!(!command_requires_startup_state(&prompts_live.command));
+        assert!(!command_requires_startup_state(&config_path.command));
+        assert!(!command_requires_startup_state(&openclaw_health.command));
+        assert!(command_requires_startup_state(&openclaw_dir_set.command));
+        assert!(command_requires_startup_state(&mcp_list.command));
+        assert!(command_requires_startup_state(&env_check.command));
         assert!(command_requires_startup_state(&provider.command));
     }
 

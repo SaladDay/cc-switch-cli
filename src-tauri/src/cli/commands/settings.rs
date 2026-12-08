@@ -219,6 +219,13 @@ impl std::fmt::Debug for OutboundProxyCommand {
 }
 
 pub fn execute(cmd: SettingsCommand) -> Result<(), AppError> {
+    execute_with_state(cmd, None)
+}
+
+pub fn execute_with_state(
+    cmd: SettingsCommand,
+    initial_state: Option<crate::AppState>,
+) -> Result<(), AppError> {
     match cmd {
         SettingsCommand::Show { json } => show_settings(json),
         SettingsCommand::Language { language } => language_cmd(language),
@@ -226,25 +233,38 @@ pub fn execute(cmd: SettingsCommand) -> Result<(), AppError> {
         SettingsCommand::ClaudeOnboarding(cmd) => claude_onboarding_cmd(cmd),
         SettingsCommand::ClaudePlugin(cmd) => claude_plugin_cmd(cmd),
         SettingsCommand::CodexAuthPreservation(cmd) => codex_auth_preservation_cmd(cmd),
-        SettingsCommand::CodexHistory(cmd) => codex_history_cmd(cmd),
-        SettingsCommand::OutboundProxy(cmd) => outbound_proxy_cmd(cmd),
+        SettingsCommand::CodexHistory(cmd) => codex_history_cmd(cmd, initial_state),
+        SettingsCommand::OutboundProxy(cmd) => outbound_proxy_cmd(cmd, initial_state),
     }
 }
 
-fn outbound_proxy_cmd(cmd: OutboundProxyCommand) -> Result<(), AppError> {
+fn resolve_state(initial_state: Option<crate::AppState>) -> Result<crate::AppState, AppError> {
+    match initial_state {
+        Some(state) => Ok(state),
+        None => crate::AppState::try_new(),
+    }
+}
+
+fn outbound_proxy_cmd(
+    cmd: OutboundProxyCommand,
+    initial_state: Option<crate::AppState>,
+) -> Result<(), AppError> {
     match cmd {
-        OutboundProxyCommand::Show { json } => show_outbound_proxy(json),
+        OutboundProxyCommand::Show { json } => show_outbound_proxy(json, initial_state),
         OutboundProxyCommand::Set {
             url,
             username,
             password,
-        } => set_outbound_proxy(url, username, password),
-        OutboundProxyCommand::Clear => clear_outbound_proxy(),
+        } => set_outbound_proxy(url, username, password, initial_state),
+        OutboundProxyCommand::Clear => clear_outbound_proxy(initial_state),
     }
 }
 
-fn show_outbound_proxy(json_output: bool) -> Result<(), AppError> {
-    let state = crate::AppState::try_new()?;
+fn show_outbound_proxy(
+    json_output: bool,
+    initial_state: Option<crate::AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let saved = crate::services::global_proxy::load(&state.db)?;
     let environment_variables = crate::services::global_proxy::configured_environment_variables();
     let effective_source = if saved.is_some() {
@@ -294,8 +314,9 @@ fn set_outbound_proxy(
     url: String,
     username: Option<String>,
     password: Option<String>,
+    initial_state: Option<crate::AppState>,
 ) -> Result<(), AppError> {
-    let state = crate::AppState::try_new()?;
+    let state = resolve_state(initial_state)?;
     let config = outbound_proxy_config(url, username, password)?;
     if config.to_full_url()?.is_empty() {
         return clear_outbound_proxy_with_state(&state);
@@ -317,8 +338,8 @@ fn set_outbound_proxy(
     Ok(())
 }
 
-fn clear_outbound_proxy() -> Result<(), AppError> {
-    let state = crate::AppState::try_new()?;
+fn clear_outbound_proxy(initial_state: Option<crate::AppState>) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     clear_outbound_proxy_with_state(&state)
 }
 
@@ -641,16 +662,19 @@ fn set_codex_auth_preservation(enabled: bool) -> Result<(), AppError> {
     Ok(())
 }
 
-fn codex_history_cmd(cmd: CodexHistoryCommand) -> Result<(), AppError> {
+fn codex_history_cmd(
+    cmd: CodexHistoryCommand,
+    initial_state: Option<crate::AppState>,
+) -> Result<(), AppError> {
     match cmd {
         CodexHistoryCommand::Show { json } => show_codex_history(json),
         CodexHistoryCommand::Enable { migrate_existing } => {
-            set_codex_history_enabled(true, migrate_existing, false)
+            set_codex_history_enabled(true, migrate_existing, false, initial_state)
         }
         CodexHistoryCommand::Disable { restore } => {
-            set_codex_history_enabled(false, false, restore)
+            set_codex_history_enabled(false, false, restore, initial_state)
         }
-        CodexHistoryCommand::MigrateExisting => migrate_codex_history_existing(),
+        CodexHistoryCommand::MigrateExisting => migrate_codex_history_existing(initial_state),
         CodexHistoryCommand::Restore => restore_codex_history(),
     }
 }
@@ -700,8 +724,9 @@ fn set_codex_history_enabled(
     enabled: bool,
     migrate_existing: bool,
     restore: bool,
+    initial_state: Option<crate::AppState>,
 ) -> Result<(), AppError> {
-    let state = crate::store::AppState::try_new()?;
+    let state = resolve_state(initial_state)?;
     let outcome = crate::services::codex_history::set_unified_session_history_enabled(
         &state,
         enabled,
@@ -738,7 +763,7 @@ fn set_codex_history_enabled(
     Ok(())
 }
 
-fn migrate_codex_history_existing() -> Result<(), AppError> {
+fn migrate_codex_history_existing(initial_state: Option<crate::AppState>) -> Result<(), AppError> {
     let mut settings = crate::settings::get_settings();
     if !settings.unify_codex_session_history {
         return Err(AppError::InvalidInput(
@@ -748,7 +773,7 @@ fn migrate_codex_history_existing() -> Result<(), AppError> {
     settings.unify_codex_migrate_existing = Some(true);
     crate::settings::update_settings(settings)?;
 
-    let state = crate::store::AppState::try_new()?;
+    let state = resolve_state(initial_state)?;
     crate::services::provider::reapply_current_codex_official_live(&state)?;
     let outcome =
         crate::codex_history_migration::maybe_migrate_codex_official_history_to_unified_bucket()?;

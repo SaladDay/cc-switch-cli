@@ -1079,8 +1079,7 @@ impl Database {
         Ok(count > 0)
     }
 
-    /// 获取 Live 配置备份
-    pub async fn get_live_backup(&self, app_type: &str) -> Result<Option<LiveBackup>, AppError> {
+    pub fn get_live_backup_sync(&self, app_type: &str) -> Result<Option<LiveBackup>, AppError> {
         let conn = lock_conn!(self.conn);
 
         let result = conn.query_row(
@@ -1100,6 +1099,24 @@ impl Database {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(AppError::Database(e.to_string())),
         }
+    }
+
+    pub fn has_any_proxy_takeover_or_failover_state_sync(&self) -> Result<bool, AppError> {
+        let conn = lock_conn!(self.conn);
+        conn.query_row(
+            "SELECT
+                EXISTS(SELECT 1 FROM proxy_config WHERE app_type IN ('claude', 'codex', 'gemini') AND (enabled != 0 OR auto_failover_enabled != 0))
+                OR EXISTS(SELECT 1 FROM proxy_live_backup WHERE app_type IN ('claude', 'codex', 'gemini'))
+                OR EXISTS(SELECT 1 FROM proxy_failover_live_snapshots WHERE app_type IN ('claude', 'codex', 'gemini'))",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// 获取 Live 配置备份
+    pub async fn get_live_backup(&self, app_type: &str) -> Result<Option<LiveBackup>, AppError> {
+        self.get_live_backup_sync(app_type)
     }
 
     /// 删除 Live 配置备份
