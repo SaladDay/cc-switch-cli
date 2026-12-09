@@ -41,6 +41,16 @@
   </tr>
   <tr>
     <td width="180">
+      <a href="https://nekoapi.ai/">
+        <img src="assets/partners/logos/nekocode.jpg" alt="NekoCode" width="150">
+      </a>
+    </td>
+    <td>
+      <b>NekoCode</b> 为开发者提供稳定、高效、可靠的 Claude、Codex 等 AI 模型 API 中转服务，价格透明，接入便捷，支持灵活的按量计费。CCSCLI 用户专享 9 折福利：通过<a href="https://nekoapi.ai/">此链接</a>注册，并在充值时输入优惠码 <code>CCSCLI</code>，即可享受充值 9 折优惠。
+    </td>
+  </tr>
+  <tr>
+    <td width="180">
       <a href="https://proxy-seller.com/">
         <img src="assets/partners/logos/proxy-seller.png" alt="Proxy-Seller" width="150">
       </a>

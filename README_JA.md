@@ -44,6 +44,16 @@
   </tr>
   <tr>
     <td width="180">
+      <a href="https://nekoapi.ai/">
+        <img src="assets/partners/logos/nekocode.jpg" alt="NekoCode" width="150">
+      </a>
+    </td>
+    <td>
+      <b>NekoCode</b> は、Claude、Codex などの AI モデルを利用できる、安定性と効率性に優れた API 中継サービスです。料金は明確で、使った分だけ支払う従量課金制です。CCSCLI ユーザーは、<a href="https://nekoapi.ai/">こちらのリンク</a>から登録し、チャージ時にクーポンコード <code>CCSCLI</code> を入力すると、チャージ料金が 10% オフになります。
+    </td>
+  </tr>
+  <tr>
+    <td width="180">
       <a href="https://proxy-seller.com/">
         <img src="assets/partners/logos/proxy-seller.png" alt="Proxy-Seller" width="150">
       </a>

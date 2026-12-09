@@ -45,6 +45,16 @@ This project is a **CLI fork** of [CC-Switch](https://github.com/farion1231/cc-s
   </tr>
   <tr>
     <td width="180">
+      <a href="https://nekoapi.ai/">
+        <img src="assets/partners/logos/nekocode.jpg" alt="NekoCode" width="150">
+      </a>
+    </td>
+    <td>
+      <b>NekoCode</b> provides developers with a stable, efficient, and reliable API relay service for Claude, Codex, and other AI models. With transparent pricing and flexible pay-as-you-go billing, it offers a simple and cost-effective way to access AI models. CCSCLI users can enjoy an exclusive 10% discount: register via <a href="https://nekoapi.ai/">this link</a> and enter promo code <code>CCSCLI</code> during recharge to receive 10% off your top-up.
+    </td>
+  </tr>
+  <tr>
+    <td width="180">
       <a href="https://proxy-seller.com/">
         <img src="assets/partners/logos/proxy-seller.png" alt="Proxy-Seller" width="150">
       </a>
