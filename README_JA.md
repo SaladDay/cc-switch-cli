@@ -32,16 +32,7 @@
 ## ❤️ スポンサー
 
 <table>
-  <tr>
-    <td width="180">
-      <a href="https://88api.net/sign-up?aff=TeNl">
-        <img src="assets/partners/logos/88api-banner-en.jpg" alt="88API" width="150">
-      </a>
-    </td>
-    <td>
-      本プロジェクトをご支援いただいているトークン集約プラットフォーム 88API に感謝します！88API は、香港の企業が運営する、開発者、クリエイター、AI アプリのユーザーを主な対象としたワンストップのマルチモデル API プラットフォームです。統一されたインターフェースからテキスト、画像、音声、動画のモデルを利用でき、AI コーディング、機械翻訳、コンテンツ制作、ナレーション、画像生成、動画生成などの幅広いワークフローに対応しています。CC-Switch CLI から直接プロバイダーとして追加し、切り替えることができます。国際的な主要決済方法、請求書発行に対応し、企業向けの安定したサービスを提供しています。<a href="https://88api.net/sign-up?aff=TeNl">こちらのリンク</a>から登録すると、限定のボーナスクレジットを受け取れます！
-    </td>
-  </tr>
+  <tr><td colspan="2">スポンサー募集中</td></tr>
   <tr>
 <td width="180"><a href="https://go.apimart.ai/gh-cc-switch-cli"><img src="assets/partners/logos/apimart.png" alt="APIMart" width="150"></a></td>
 <td>本プロジェクトをご支援いただいている APIMart に感謝します！APIMart は AI 画像・動画生成に特化した低価格 API プラットフォームです。GPT-Image-2 は 1 枚 $0.006 から、1 ドルで 160 枚以上を生成できます。画像と動画を共通の非同期 API で扱い、タスクを送信して ID を取得し、ポーリングまたはコールバックで結果を受け取れます。数万枚の一括生成でもタイムアウトせず、コードを変更せずにモデルを切り替えられます。月額料金なしの従量課金です。<a href="https://go.apimart.ai/gh-cc-switch-cli">こちらから登録</a>してご利用ください。</td>
