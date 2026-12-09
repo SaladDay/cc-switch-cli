@@ -77,6 +77,10 @@
     </td>
   </tr>
   <tr>
+    <td width="180"><a href="https://www.swiftproxy.net/?ref=ccswitchcli"><img src="assets/partners/logos/swiftproxy.png" alt="Swiftproxy" width="150"></a></td>
+    <td>Swiftproxy は世界 220 以上の拠点で 9,000 万以上のクリーンな住宅用 IP を提供しています。動的・静的な住宅用プロキシを、AI ワークフローや地域をまたぐウェブアクセス、特定地域からの接続が必要なタスクに利用できます。HTTP(S) と SOCKS5 に対応し、接続地域も指定できます。<a href="https://www.swiftproxy.net/?ref=ccswitchcli">Swiftproxy</a> で無料で試せます。クーポンコード <code>PROXY90</code> で 10% 割引になります。</td>
+  </tr>
+  <tr>
     <td width="180">
       <a href="https://www.packyapi.com/register?aff=cc-switch-cli">
         <img src="assets/partners/logos/packycode.png" alt="PackyCode" width="150">

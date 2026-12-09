@@ -69,6 +69,10 @@
   </tr>
 
   <tr>
+    <td width="180"><a href="https://www.swiftproxy.net/?ref=ccswitchcli"><img src="assets/partners/logos/swiftproxy.png" alt="Swiftproxy" width="150"></a></td>
+    <td>Swiftproxy 在全球 220 多个地点提供超过 9000 万个纯净住宅 IP，支持动态和静态住宅代理，适用于 AI 工作流、跨地区网络访问和需要指定地理位置的任务。支持 HTTP(S)、SOCKS5 和灵活的地理位置选择。可前往 <a href="https://www.swiftproxy.net/?ref=ccswitchcli">Swiftproxy</a> 免费试用，使用优惠码 <code>PROXY90</code> 可享九折。</td>
+  </tr>
+  <tr>
     <td width="180">
       <a href="https://www.packyapi.com/register?aff=cc-switch-cli">
         <img src="assets/partners/logos/packycode.png" alt="PackyCode" width="150">

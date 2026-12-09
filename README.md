@@ -74,6 +74,10 @@ This project is a **CLI fork** of [CC-Switch](https://github.com/farion1231/cc-s
 
 
   <tr>
+    <td width="180"><a href="https://www.swiftproxy.net/?ref=ccswitchcli"><img src="assets/partners/logos/swiftproxy.png" alt="Swiftproxy" width="150"></a></td>
+    <td>Swiftproxy offers 90M+ clean residential IPs across 220+ locations worldwide, with rotating and static residential proxies for AI-powered workflows, cross-region web access, and location-specific tasks. Supports HTTP(S), SOCKS5, and flexible geo-targeting. Free testing available, with 10% off using code <code>PROXY90</code>. Visit <a href="https://www.swiftproxy.net/?ref=ccswitchcli">Swiftproxy</a> now!</td>
+  </tr>
+  <tr>
     <td width="180">
       <a href="https://www.packyapi.com/register?aff=cc-switch-cli">
         <img src="assets/partners/logos/packycode.png" alt="PackyCode" width="150">
