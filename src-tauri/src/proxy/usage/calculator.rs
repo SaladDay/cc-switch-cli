@@ -59,7 +59,7 @@ impl CostCalculator {
 
     /// 按 app_type 选择输入 token 语义后计算成本。
     ///
-    /// Codex/OpenAI Responses 与 Gemini 的输入 token 字段包含 cache read/write 部分；
+    /// Codex/OpenAI Responses、Gemini 与 Antigravity 代理行（`INPUT_TOKEN_SEMANTICS_TOTAL`）的输入 token 字段包含 cache read/write 部分；
     /// Claude/Anthropic 的 input_tokens 已经是 fresh input。
     pub fn calculate_for_app(
         app_type: &str,
@@ -67,7 +67,7 @@ impl CostCalculator {
         pricing: &ModelPricing,
         cost_multiplier: Decimal,
     ) -> CostBreakdown {
-        let input_includes_cache_read = matches!(app_type, "codex" | "gemini");
+        let input_includes_cache_read = matches!(app_type, "codex" | "gemini" | "agy");
         Self::calculate_with_cache_semantics(
             usage,
             pricing,
@@ -313,6 +313,9 @@ mod tests {
 
         // Codex/OpenAI 语义：input_tokens 包含 cache read/write，两桶都需扣除。
         assert_eq!(cost.input_cost, Decimal::from_str("0.0021").unwrap());
+        let agy_proxy_cost = CostCalculator::calculate_for_app("agy", &usage, &pricing, multiplier);
+        assert_eq!(agy_proxy_cost.input_cost, cost.input_cost);
+        assert_eq!(agy_proxy_cost.total_cost, cost.total_cost);
         assert_eq!(cost.output_cost, Decimal::from_str("0.0075").unwrap());
         assert_eq!(cost.cache_read_cost, Decimal::from_str("0.00006").unwrap());
         assert_eq!(

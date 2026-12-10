@@ -3,15 +3,18 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// 设置里为 Antigravity 指定的覆盖根目录（自动归一 `antigravity-cli` / `antigravity` / `config` 子目录）。
+pub(crate) fn override_root_dir() -> Option<PathBuf> {
+    crate::settings::get_agy_override_dir().map(|dir| agy_root_from_override(&dir))
+}
+
 /// Antigravity 根目录（支持设置覆盖，自动归一 `antigravity-cli` / `antigravity` / `config` 子目录）。
 pub(crate) fn agy_root_dir() -> PathBuf {
-    if let Some(custom) = crate::settings::get_agy_override_dir() {
-        return agy_root_from_override(&custom);
-    }
-
-    crate::config::home_dir()
-        .expect("无法获取用户主目录")
-        .join(".gemini")
+    override_root_dir().unwrap_or_else(|| {
+        crate::config::home_dir()
+            .expect("无法获取用户主目录")
+            .join(".gemini")
+    })
 }
 
 fn agy_root_from_override(dir: &Path) -> PathBuf {
@@ -120,6 +123,37 @@ pub fn read_gateway_config() -> Result<Value, AppError> {
     Ok(value)
 }
 
+/// Key 模式各供应商私有 `--gemini_dir` 的上级目录。
+pub fn key_profiles_root() -> PathBuf {
+    crate::config::get_app_config_dir().join("agy")
+}
+
+/// 生成会话页的恢复命令；自定义 root 或私有 profile 会附加 `--gemini_dir`。
+pub fn resume_command(gemini_dir: Option<&Path>, conversation: &str) -> String {
+    match gemini_dir {
+        Some(dir) => format!(
+            "agy --gemini_dir={} --conversation={conversation}",
+            shell_word(&dir.to_string_lossy())
+        ),
+        None => format!("agy --conversation={conversation}"),
+    }
+}
+
+fn shell_word(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '~' | '\\')
+        });
+    if plain {
+        return value.to_string();
+    }
+    if cfg!(windows) {
+        format!("\"{}\"", value.replace('"', "\\\""))
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +193,23 @@ mod tests {
         assert_eq!(
             resolve_config_dir_in(&cli_dir, &desk_dir, &custom_dir),
             cli_dir
+        );
+    }
+
+    #[test]
+    fn resume_command_formats_default_and_quoted_gemini_dir() {
+        assert_eq!(
+            resume_command(None, "conv-123"),
+            "agy --conversation=conv-123"
+        );
+        assert_eq!(
+            resume_command(Some(Path::new("/tmp/gemini")), "conv-123"),
+            "agy --gemini_dir=/tmp/gemini --conversation=conv-123"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            resume_command(Some(Path::new("/tmp/my agy's dir")), "conv-123"),
+            "agy --gemini_dir='/tmp/my agy'\\''s dir' --conversation=conv-123"
         );
     }
 }

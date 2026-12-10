@@ -4103,6 +4103,8 @@ fn usage_provider_name_sql(log_alias: &str, provider_alias: &str) -> String {
          WHEN '_codex_session' THEN 'Codex (Session)' \
          WHEN '_gemini_session' THEN 'Gemini (Session)' \
          WHEN '_opencode_session' THEN 'OpenCode (Session)' \
+         WHEN '_pi_session' THEN 'Pi (Session)' \
+         WHEN '_agy_session' THEN 'Antigravity (Session)' \
          ELSE {log_alias}.provider_id END)"
     )
 }

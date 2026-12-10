@@ -394,6 +394,11 @@ pub(crate) fn sync_all_session_usage_unlocked(
         "Pi",
         crate::services::session_usage_pi::sync_pi_usage(db),
     );
+    merge_sync_step(
+        &mut result,
+        "Antigravity",
+        crate::services::session_usage_agy::sync_agy_usage(db),
+    );
     if result.imported > 0 {
         crate::usage_events::notify_log_recorded();
     }
@@ -1429,7 +1434,7 @@ pub(crate) fn delete_session_logs_covered_by_proxy_log(
 
     conn.execute(
         "DELETE FROM proxy_request_logs
-         WHERE COALESCE(data_source, 'proxy') IN ('session_log', 'codex_session', 'gemini_session', 'opencode_session')
+         WHERE COALESCE(data_source, 'proxy') IN ('session_log', 'codex_session', 'gemini_session', 'opencode_session', 'agy_session')
            AND app_type = ?1
            AND status_code >= 200
            AND status_code < 300

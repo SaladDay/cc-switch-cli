@@ -2,6 +2,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use std::io::Write;
 
+mod agy_temp_launch;
 mod claude_temp_launch;
 #[cfg(unix)]
 mod codex_shared_launch;
@@ -1005,6 +1006,52 @@ mod tests {
         assert!(help.contains("Native Codex CLI arguments to pass through after `--`"));
         assert!(help.contains("cc-switch start codex demo --dry-run"));
         assert!(help.contains("cc-switch start codex demo -- --model gpt-5.4"));
+    }
+
+    #[test]
+    fn parses_start_agy_with_alias_dry_run_and_native_args() {
+        let cli = Cli::parse_from(["cc-switch", "start", "agy", "demo"]);
+        match cli.command {
+            Some(Commands::Start(super::commands::start::StartCommand::Agy {
+                selector,
+                dry_run,
+                native_args,
+            })) => {
+                assert_eq!(selector, "demo");
+                assert!(!dry_run);
+                assert!(native_args.is_empty());
+            }
+            _ => panic!("expected start agy command"),
+        }
+
+        let alias_cli = Cli::parse_from([
+            "cc-switch",
+            "start",
+            "antigravity",
+            "demo",
+            "--dry-run",
+            "--",
+            "--model",
+            "gemini-3.8-flash",
+        ]);
+        match alias_cli.command {
+            Some(Commands::Start(super::commands::start::StartCommand::Agy {
+                selector,
+                dry_run,
+                native_args,
+            })) => {
+                assert_eq!(selector, "demo");
+                assert!(dry_run);
+                assert_eq!(
+                    native_args,
+                    vec![
+                        OsString::from("--model"),
+                        OsString::from("gemini-3.8-flash"),
+                    ]
+                );
+            }
+            _ => panic!("expected start antigravity dry-run command"),
+        }
     }
 
     #[test]

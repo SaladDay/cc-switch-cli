@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::providers::{claude, codex, gemini, hermes, openclaw, opencode};
+use super::providers::{agy, claude, codex, gemini, hermes, openclaw, opencode};
 use super::{truncate_string_utf8, SessionMessage};
 use crate::config::{
     create_managed_config_dir_all, get_app_config_dir, resolve_config_dir, write_json_file,
@@ -1446,7 +1446,7 @@ fn index_provider(
     }
     let path = Path::new(source_path);
     match provider_id {
-        "codex" | "claude" | "openclaw" | "hermes" => {
+        "codex" | "claude" | "openclaw" | "hermes" | "agy" => {
             index_jsonl(provider_id, path, is_cancelled, push)
         }
         "gemini" => index_gemini(path, is_cancelled, push),
@@ -2119,6 +2119,12 @@ fn probe_oversized_json_message(
             matches!(envelope.record_type.as_deref(), Some("user" | "gemini"))
                 && (envelope.content.is_some() || envelope.tool_calls.is_some())
         }
+        "agy" => {
+            matches!(
+                envelope.record_type.as_deref(),
+                Some("USER_INPUT" | "PLANNER_RESPONSE")
+            ) && envelope.content.is_some()
+        }
         _ => false,
     };
     Ok(valid)
@@ -2147,6 +2153,7 @@ fn parse_jsonl_message(provider_id: &str, line: &str) -> Option<SessionMessage> 
         "claude" => claude::parse_transcript_line(line),
         "openclaw" => openclaw::parse_transcript_line(line),
         "hermes" => hermes::parse_transcript_line(line),
+        "agy" => agy::parse_transcript_line(line),
         _ => None,
     }
 }
@@ -2154,7 +2161,7 @@ fn parse_jsonl_message(provider_id: &str, line: &str) -> Option<SessionMessage> 
 fn validate_source(provider_id: &str, source_path: &str) -> Result<(), String> {
     if !matches!(
         provider_id,
-        "codex" | "claude" | "opencode" | "openclaw" | "gemini" | "hermes"
+        "codex" | "claude" | "opencode" | "openclaw" | "gemini" | "hermes" | "agy"
     ) {
         return Err(format!("Unsupported provider: {provider_id}"));
     }
@@ -4128,5 +4135,28 @@ mod tests {
         assert_eq!(first.messages[0].content, "hermes-0");
         assert_eq!(first.messages[99].content, "hermes-99");
         assert_eq!(last.messages[4].content, "hermes-204");
+    }
+
+    #[test]
+    fn open_transcript_indexes_agy_transcript_full_jsonl() {
+        let temp = tempdir().expect("tempdir");
+        let source = temp.path().join("transcript_full.jsonl");
+        let rows = [
+            serde_json::json!({"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>hello agy</USER_REQUEST>", "created_at": "2026-04-01T10:00:00Z"}),
+            serde_json::json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "hi from agy", "created_at": "2026-04-01T10:00:01Z"}),
+        ];
+        let body: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        fs::write(&source, body).expect("write");
+
+        let store = TranscriptIndexStore::open_at(&temp.path().join("config")).expect("store");
+        let reader = store
+            .open_or_build("agy", &source.to_string_lossy(), &|| false)
+            .expect("index agy");
+        let page = reader.load_page(0, &|| false).expect("page");
+        assert_eq!(reader.total_rows(), 2);
+        assert_eq!(page.messages[0].role, "user");
+        assert_eq!(page.messages[0].content, "hello agy");
+        assert_eq!(page.messages[1].role, "assistant");
+        assert_eq!(page.messages[1].content, "hi from agy");
     }
 }

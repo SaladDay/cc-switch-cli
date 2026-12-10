@@ -16,7 +16,7 @@
 /// style provider not added here) shows up loudly as a too-low cache hit
 /// rate, which is easier to catch than the silent over-deduction that
 /// would happen with the opposite default.
-const CACHE_INCLUSIVE_APP_TYPES: &[&str] = &["codex", "gemini"];
+const CACHE_INCLUSIVE_APP_TYPES: &[&str] = &["codex", "gemini", "agy"];
 
 pub(crate) const INPUT_TOKEN_SEMANTICS_LEGACY: i64 = 0;
 pub(crate) const INPUT_TOKEN_SEMANTICS_TOTAL: i64 = 1;
@@ -214,5 +214,31 @@ mod tests {
         assert_eq!(fresh_input_tokens("codex", 50, 30, 20, 2), 50);
         assert_eq!(fresh_input_tokens("claude", 50, 30, 20, 1), 50);
         assert_eq!(fresh_input_tokens("codex", 10, 9, 9, 1), 10);
+        assert_eq!(
+            fresh_input_tokens("agy", 100, 30, 20, INPUT_TOKEN_SEMANTICS_TOTAL),
+            50
+        );
+        assert_eq!(
+            fresh_input_tokens("agy", 50, 30, 20, INPUT_TOKEN_SEMANTICS_FRESH),
+            50
+        );
+    }
+
+    #[test]
+    fn fresh_input_handles_agy_total_vs_fresh_semantics() {
+        let conn = setup_conn();
+        conn.execute(
+            "INSERT INTO proxy_request_logs (
+                request_id, app_type, input_tokens, cache_read_tokens,
+                cache_creation_tokens, input_token_semantics
+             ) VALUES ('agy-proxy', 'agy', 1000, 300, 200, ?1),
+                      ('agy-session', 'agy', 500, 300, 200, ?2)",
+            [INPUT_TOKEN_SEMANTICS_TOTAL, INPUT_TOKEN_SEMANTICS_FRESH],
+        )
+        .unwrap();
+        let expr = fresh_input_sql("l");
+        let sql = format!("SELECT COALESCE(SUM({expr}), 0) FROM proxy_request_logs l");
+        let total: i64 = conn.query_row(&sql, [], |row| row.get(0)).unwrap();
+        assert_eq!(total, 500 + 500);
     }
 }
