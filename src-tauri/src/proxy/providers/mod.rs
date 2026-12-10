@@ -1,4 +1,5 @@
 mod adapter;
+pub mod agy;
 mod auth;
 mod claude;
 mod codex;
@@ -30,6 +31,7 @@ use crate::provider::Provider;
 use serde::{Deserialize, Serialize};
 
 pub use adapter::ProviderAdapter;
+pub use agy::AgyAdapter;
 pub use auth::{AuthInfo, AuthStrategy};
 #[allow(unused_imports)]
 pub use claude::{
@@ -202,10 +204,11 @@ pub fn get_adapter(app_type: &AppType) -> Option<Box<dyn ProviderAdapter>> {
         AppType::Claude => Box::new(ClaudeAdapter::new()),
         AppType::Codex => Box::new(CodexAdapter::new()),
         AppType::Gemini => Box::new(GeminiAdapter::new()),
+        AppType::Agy => Box::new(AgyAdapter::new()),
         AppType::OpenCode => Box::new(CodexAdapter::new()),
         AppType::Hermes => Box::new(CodexAdapter::new()),
         AppType::OpenClaw => Box::new(CodexAdapter::new()),
-        AppType::Pi | AppType::Agy => return None,
+        AppType::Pi => return None,
     })
 }
 

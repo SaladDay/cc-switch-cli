@@ -55,6 +55,10 @@ impl ProviderRouter {
                 let Some(provider) = all_providers.get(&provider_id).cloned() else {
                     continue;
                 };
+                if app_type == "agy" && super::providers::agy::is_proxy_eligible(&provider).is_err()
+                {
+                    continue;
+                }
 
                 let breaker = self
                     .get_or_create_circuit_breaker(&format!("{app_type}:{}", provider.id))

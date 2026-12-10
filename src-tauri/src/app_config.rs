@@ -364,7 +364,10 @@ impl AppType {
     }
 
     pub fn supports_failover(&self) -> bool {
-        matches!(self, AppType::Claude | AppType::Codex | AppType::Gemini)
+        matches!(
+            self,
+            AppType::Claude | AppType::Codex | AppType::Gemini | AppType::Agy
+        )
     }
 
     pub fn all() -> impl Iterator<Item = AppType> {

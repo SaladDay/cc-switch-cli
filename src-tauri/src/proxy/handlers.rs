@@ -216,6 +216,297 @@ pub async fn handle_gemini(
     handle_passthrough_request(state, headers, body, AppType::Gemini, endpoint).await
 }
 
+pub async fn handle_agy(
+    State(state): State<ProxyServerState>,
+    uri: Uri,
+    method: axum::http::Method,
+    mut headers: HeaderMap,
+    body_bytes: Bytes,
+) -> Response {
+    use crate::live::project::agy as agy_project;
+    use crate::proxy::providers::agy as agy_provider;
+
+    let body_bytes = match decode_codex_request_body(&mut headers, body_bytes) {
+        Ok(bytes) => bytes,
+        Err(err) => return err.into_response(),
+    };
+    let mut body: Value = if body_bytes.is_empty() {
+        Value::Null
+    } else {
+        match Json::<Value>::from_bytes(&body_bytes) {
+            Ok(Json(body)) => body,
+            Err(err) => return err.into_response(),
+        }
+    };
+
+    let mut path = uri
+        .path()
+        .strip_prefix(agy_project::PROXY_PREFIX)
+        .unwrap_or(uri.path())
+        .to_string();
+    let genai = path.starts_with("/v1beta/");
+    let expected_protocol = if genai {
+        agy_project::WIRE_GENAI
+    } else {
+        agy_project::WIRE_OPENAI
+    };
+
+    let client_model = agy_provider::request_model_id(&path, &body);
+    if let Some((rewritten, level)) = agy_provider::rewrite_effort_variant(&path, &mut body) {
+        log::debug!("[agy] effort variant {level}: {path} -> {rewritten}");
+        path = rewritten;
+    }
+    let outbound_model = agy_provider::request_model_id(&path, &body);
+    let endpoint = endpoint_with_query(&uri, &path);
+
+    if !body.is_null() {
+        state
+            .record_estimated_input_tokens(estimate_tokens_from_value(&body))
+            .await;
+    }
+    let mut context = match HandlerContext::load(&state, AppType::Agy, &headers, &body).await {
+        Ok(context) => context,
+        Err(error) => {
+            state.record_request_error(&error).await;
+            return proxy_error_response(error);
+        }
+    };
+    if let Some(model) = client_model {
+        context.request_model = model;
+    } else if let Some(model) = outbound_model.clone() {
+        context.request_model = model;
+    }
+
+    let providers: Vec<Provider> = context
+        .providers()
+        .iter()
+        .filter(|provider| {
+            agy_provider::is_proxy_eligible(provider).is_ok()
+                && agy_project::row_wire_protocol(&provider.settings_config) == expected_protocol
+        })
+        .cloned()
+        .collect();
+    if providers.is_empty() {
+        let error = ProxyError::ConfigError(format!(
+            "No eligible Antigravity '{expected_protocol}' provider configured for proxy routing"
+        ));
+        state.record_request_error(&error).await;
+        return proxy_error_response(error);
+    }
+
+    let forwarder = match RequestForwarder::new(context.provider_router.clone()) {
+        Ok(forwarder) => forwarder
+            .with_optimizer_config(context.optimizer_config.clone())
+            .with_copilot_optimizer_config(context.copilot_optimizer_config.clone())
+            .with_session(context.session_id.clone(), context.session_client_provided),
+        Err(error) => {
+            context.state.record_request_error(&error).await;
+            return proxy_error_response(error);
+        }
+    };
+    forwarder.prewarm_provider_clients(&context.app_type, &providers);
+
+    if genai && method == axum::http::Method::GET && path == "/v1beta/models" {
+        if let Some(list) = agy_project::genai_model_list(&providers[0].settings_config) {
+            return Json(list).into_response();
+        }
+    }
+
+    if method == axum::http::Method::GET {
+        let options = ForwardOptions {
+            max_retries: context.app_proxy.max_retries,
+            request_timeout: context.non_streaming_timeout(),
+            bypass_circuit_breaker: !context.app_proxy.auto_failover_enabled,
+        };
+        let forward_result = match forwarder
+            .forward_get_response(&context.app_type, &endpoint, &headers, providers, options)
+            .await
+        {
+            Ok(response) => response,
+            Err(failure) => {
+                context.state.record_request_error(&failure.error).await;
+                return proxy_error_response(failure.error);
+            }
+        };
+        let response = forward_result.response;
+        let success_sync = response.status.is_success().then(|| SuccessSyncInfo {
+            app_type: context.app_type.clone(),
+            provider: forward_result.provider.clone(),
+            current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+            route_revision: Some(context.route_revision),
+        });
+        let status = response.status;
+        let response_result =
+            build_buffered_passthrough_response(status, &response.headers, response.body);
+        return ResponseHandler::finish_buffered(
+            &context.state,
+            response_result,
+            status,
+            success_sync,
+            None,
+        )
+        .await;
+    }
+
+    let usage_request_id = genai
+        .then(|| agy_provider::session_usage_id(&path, &body))
+        .flatten();
+    let skip_success_logging = !genai;
+    let is_stream = request_is_streaming(&context.app_type, &endpoint, &body);
+    let options = if is_stream {
+        ForwardOptions {
+            max_retries: context.app_proxy.max_retries,
+            request_timeout: context.streaming_first_byte_timeout(),
+            bypass_circuit_breaker: !context.app_proxy.auto_failover_enabled,
+        }
+    } else {
+        ForwardOptions {
+            max_retries: context.app_proxy.max_retries,
+            request_timeout: context.non_streaming_timeout(),
+            bypass_circuit_breaker: !context.app_proxy.auto_failover_enabled,
+        }
+    };
+
+    if is_stream {
+        let first_byte_timeout = context.streaming_first_byte_timeout();
+        let request_started_at = Instant::now();
+        let forward_result = match forwarder
+            .forward_response_detailed(
+                &context.app_type,
+                &endpoint,
+                body,
+                &headers,
+                providers,
+                options,
+                RectifierConfig::default(),
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(failure) => {
+                let super::forwarder::ForwardFailure { provider, error } = failure;
+                if let Some(provider) = provider.or_else(|| context.primary_provider().cloned()) {
+                    let request_log = RequestLogContext::from_handler(
+                        &context,
+                        provider,
+                        true,
+                        UsageLogPolicy::Passthrough,
+                    )
+                    .with_agy_usage(
+                        outbound_model.clone(),
+                        usage_request_id.clone(),
+                        skip_success_logging,
+                    );
+                    log_error_request(&context.state, &request_log, &error).await;
+                }
+                context.state.record_request_error(&error).await;
+                return proxy_error_response(error);
+            }
+        };
+
+        let response = forward_result.response;
+        let status = response.status();
+        let success_sync = status.is_success().then(|| SuccessSyncInfo {
+            app_type: context.app_type.clone(),
+            provider: forward_result.provider.clone(),
+            current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+            route_revision: Some(context.route_revision),
+        });
+        let response_result = match response {
+            super::forwarder::StreamingResponse::Live(response) => {
+                build_passthrough_response(
+                    response,
+                    remaining_timeout(first_byte_timeout, request_started_at),
+                    context.streaming_idle_timeout(),
+                )
+                .await
+            }
+            super::forwarder::StreamingResponse::Buffered(response) => {
+                build_buffered_passthrough_response(status, &response.headers, response.body)
+            }
+        };
+        let request_log = Some(
+            RequestLogContext::from_handler(
+                &context,
+                forward_result.provider.clone(),
+                true,
+                UsageLogPolicy::Passthrough,
+            )
+            .with_agy_usage(outbound_model, usage_request_id, skip_success_logging),
+        );
+        return ResponseHandler::finish_streaming(
+            &context.state,
+            response_result,
+            status,
+            success_sync,
+            request_log,
+        )
+        .await;
+    }
+
+    let forward_result = match forwarder
+        .forward_buffered_response_detailed(
+            &context.app_type,
+            &endpoint,
+            body,
+            &headers,
+            providers,
+            options,
+            RectifierConfig::default(),
+        )
+        .await
+    {
+        Ok(response) => response,
+        Err(failure) => {
+            let super::forwarder::ForwardFailure { provider, error } = failure;
+            if let Some(provider) = provider.or_else(|| context.primary_provider().cloned()) {
+                let request_log = RequestLogContext::from_handler(
+                    &context,
+                    provider,
+                    false,
+                    UsageLogPolicy::Passthrough,
+                )
+                .with_agy_usage(
+                    outbound_model.clone(),
+                    usage_request_id.clone(),
+                    skip_success_logging,
+                );
+                log_error_request(&context.state, &request_log, &error).await;
+            }
+            context.state.record_request_error(&error).await;
+            return proxy_error_response(error);
+        }
+    };
+
+    let response = forward_result.response;
+    let success_sync = response.status.is_success().then(|| SuccessSyncInfo {
+        app_type: context.app_type.clone(),
+        provider: forward_result.provider.clone(),
+        current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+        route_revision: Some(context.route_revision),
+    });
+    let status = response.status;
+    let request_log = Some(
+        RequestLogContext::from_handler(
+            &context,
+            forward_result.provider.clone(),
+            false,
+            UsageLogPolicy::Passthrough,
+        )
+        .with_agy_usage(outbound_model, usage_request_id, skip_success_logging),
+    );
+    let response_result =
+        build_buffered_passthrough_response(response.status, &response.headers, response.body);
+    ResponseHandler::finish_buffered(
+        &context.state,
+        response_result,
+        status,
+        success_sync,
+        request_log,
+    )
+    .await
+}
+
 async fn handle_claude_request(
     state: ProxyServerState,
     headers: HeaderMap,
@@ -1329,7 +1620,7 @@ fn request_is_streaming(app_type: &AppType, endpoint: &str, body: &Value) -> boo
         return true;
     }
 
-    matches!(app_type, AppType::Gemini)
+    matches!(app_type, AppType::Gemini | AppType::Agy)
         && (endpoint.contains("alt=sse") || endpoint.contains(":streamGenerateContent"))
 }
 

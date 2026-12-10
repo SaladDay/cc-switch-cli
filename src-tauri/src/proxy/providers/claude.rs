@@ -641,6 +641,9 @@ impl ProviderAdapter for ClaudeAdapter {
                 .header("originator", CODEX_OAUTH_ORIGINATOR)
                 .header("version", CODEX_OAUTH_CLIENT_VERSION),
             AuthStrategy::Google => request.header("x-goog-api-key", &auth.api_key),
+            AuthStrategy::GoogleWithBearer => request
+                .header("Authorization", format!("Bearer {}", auth.api_key))
+                .header("x-goog-api-key", &auth.api_key),
             AuthStrategy::GoogleOAuth => {
                 let token = auth.access_token.as_ref().unwrap_or(&auth.api_key);
                 request

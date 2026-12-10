@@ -499,6 +499,55 @@ impl RequestForwarder {
         options: ForwardOptions,
         rectifier_config: RectifierConfig,
     ) -> Result<ForwardedResponse<BufferedResponse>, ForwardFailure> {
+        self.forward_buffered_response_inner(
+            app_type,
+            reqwest::Method::POST,
+            endpoint,
+            body,
+            headers,
+            providers,
+            options,
+            rectifier_config,
+        )
+        .await
+    }
+
+    pub async fn forward_get_response(
+        &self,
+        app_type: &AppType,
+        endpoint: &str,
+        headers: &HeaderMap,
+        providers: Vec<Provider>,
+        options: ForwardOptions,
+    ) -> Result<ForwardedResponse<BufferedResponse>, ForwardFailure> {
+        self.forward_buffered_response_inner(
+            app_type,
+            reqwest::Method::GET,
+            endpoint,
+            Value::Null,
+            headers,
+            providers,
+            options,
+            RectifierConfig::default(),
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwarding requires HTTP method, request, provider, and retry options"
+    )]
+    async fn forward_buffered_response_inner(
+        &self,
+        app_type: &AppType,
+        method: reqwest::Method,
+        endpoint: &str,
+        body: Value,
+        headers: &HeaderMap,
+        providers: Vec<Provider>,
+        options: ForwardOptions,
+        rectifier_config: RectifierConfig,
+    ) -> Result<ForwardedResponse<BufferedResponse>, ForwardFailure> {
         if providers.is_empty() {
             return Err(ForwardFailure::new(None, ProxyError::NoAvailableProvider));
         }
@@ -540,6 +589,7 @@ impl RequestForwarder {
             match self
                 .send_buffered_request(
                     app_type,
+                    method.clone(),
                     &provider,
                     endpoint,
                     &body,
@@ -916,11 +966,12 @@ impl RequestForwarder {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "request execution needs provider, endpoint, headers, and retry options"
+        reason = "request execution needs HTTP method, provider, endpoint, headers, and retry options"
     )]
     async fn send_buffered_request(
         &self,
         app_type: &AppType,
+        method: reqwest::Method,
         provider: &Provider,
         endpoint: &str,
         body: &Value,
@@ -939,12 +990,13 @@ impl RequestForwarder {
 
         'request_loop: loop {
             let base_request = self
-                .prepare_request_with_client(
+                .prepare_request_with_client_method(
                     app_type,
                     provider,
                     &client,
+                    method.clone(),
                     endpoint,
-                    &request_body,
+                    (method != reqwest::Method::GET).then_some(&request_body),
                     headers,
                     options,
                 )

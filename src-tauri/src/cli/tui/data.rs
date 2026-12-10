@@ -358,6 +358,7 @@ pub struct ProxySnapshot {
     pub claude_takeover: bool,
     pub codex_takeover: bool,
     pub gemini_takeover: bool,
+    pub agy_takeover: bool,
     #[allow(dead_code)]
     pub default_cost_multiplier: Option<String>,
     pub configured_listen_address: String,
@@ -406,11 +407,11 @@ impl ProxySnapshot {
             AppType::Claude => Some(self.claude_takeover),
             AppType::Codex => Some(self.codex_takeover),
             AppType::Gemini => Some(self.gemini_takeover),
+            AppType::Agy => Some(self.agy_takeover),
             AppType::OpenCode => None,
             AppType::Hermes => None,
             AppType::OpenClaw => None,
             AppType::Pi => None,
-            AppType::Agy => None,
         }
     }
 
@@ -4193,6 +4194,10 @@ fn build_proxy_snapshot_from_db_and_status(
         .db
         .get_proxy_config_for_app_or_default_sync("gemini")?
         .enabled;
+    let agy_takeover = state
+        .db
+        .get_proxy_config_for_app_or_default_sync("agy")?
+        .enabled;
 
     let current_app_target = proxy_target_snapshot_for_app(&runtime_status, &current_app);
     let provider_health = Arc::new(
@@ -4246,6 +4251,7 @@ fn build_proxy_snapshot_from_db_and_status(
         claude_takeover,
         codex_takeover,
         gemini_takeover,
+        agy_takeover,
         default_cost_multiplier,
         configured_listen_address: config.listen_address.clone(),
         configured_listen_port,
@@ -6590,12 +6596,14 @@ base_url = "https://current.example.com/v1"
             claude_takeover: true,
             codex_takeover: false,
             gemini_takeover: true,
+            agy_takeover: true,
             ..ProxySnapshot::default()
         };
 
         assert_eq!(snapshot.takeover_enabled_for(&AppType::Claude), Some(true));
         assert_eq!(snapshot.takeover_enabled_for(&AppType::Codex), Some(false));
         assert_eq!(snapshot.takeover_enabled_for(&AppType::Gemini), Some(true));
+        assert_eq!(snapshot.takeover_enabled_for(&AppType::Agy), Some(true));
         assert_eq!(snapshot.takeover_enabled_for(&AppType::OpenCode), None);
     }
 

@@ -8,7 +8,7 @@ use std::{
 
 use axum::{
     extract::DefaultBodyLimit,
-    routing::{get, post},
+    routing::{any, get, post},
     Router,
 };
 use tokio::{
@@ -437,6 +437,8 @@ impl ProxyServer {
             )
             .route("/v1beta/*path", post(handlers::handle_gemini))
             .route("/gemini/v1beta/*path", post(handlers::handle_gemini))
+            .route("/agy/v1beta/*path", any(handlers::handle_agy))
+            .route("/agy/v1/*path", any(handlers::handle_agy))
             .layer(DefaultBodyLimit::max(200 * 1024 * 1024))
             .layer(cors)
             .layer(axum::middleware::from_fn_with_state(
