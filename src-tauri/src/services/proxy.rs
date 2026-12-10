@@ -240,9 +240,14 @@ impl ProxyService {
                 .db
                 .has_any_proxy_takeover_or_failover_state_sync()
                 .unwrap_or(true)
-            && ![AppType::Claude, AppType::Codex, AppType::Gemini]
-                .iter()
-                .any(|app| self.detect_takeover_in_live_config_for_app(app))
+            && ![
+                AppType::Claude,
+                AppType::Codex,
+                AppType::Gemini,
+                AppType::Agy,
+            ]
+            .iter()
+            .any(|app| self.detect_takeover_in_live_config_for_app(app))
         {
             return Ok(true);
         }
@@ -781,7 +786,12 @@ impl ProxyService {
 
     pub async fn recover_takeovers_on_startup(&self) -> Result<(), String> {
         let _guard = crate::services::state_coordination::acquire_restore_mutation_guard().await?;
-        for app_type in [AppType::Claude, AppType::Codex, AppType::Gemini] {
+        for app_type in [
+            AppType::Claude,
+            AppType::Codex,
+            AppType::Gemini,
+            AppType::Agy,
+        ] {
             if self.has_managed_worker_for_app(&app_type).await {
                 self.reconcile_takeover_for_live_managed_worker(&app_type)
                     .await?;
@@ -1696,6 +1706,11 @@ impl ProxyService {
         provider: &Provider,
         previous: Option<&Provider>,
     ) -> Result<(), String> {
+        if matches!(app_type, AppType::Agy) {
+            return self
+                .sync_agy_live_from_provider_while_proxy_active(provider)
+                .await;
+        }
         let mut live = self
             .failover_live_snapshot_for_provider(app_type, provider)
             .await?;
@@ -1986,6 +2001,12 @@ impl ProxyService {
                 .await
                 .map_err(|error| format!("load gemini proxy config failed: {error}"))?
                 .enabled,
+            agy: self
+                .db
+                .get_proxy_config_for_app("agy")
+                .await
+                .map_err(|error| format!("load agy proxy config failed: {error}"))?
+                .enabled,
         })
     }
 
@@ -2046,6 +2067,10 @@ impl ProxyService {
                 .read_gemini_live()
                 .ok()
                 .is_some_and(|live| Self::is_gemini_live_taken_over(&live)),
+            AppType::Agy => self
+                .read_agy_live()
+                .ok()
+                .is_some_and(|live| Self::is_agy_live_taken_over(&live)),
             _ => false,
         }
     }
@@ -2138,11 +2163,23 @@ impl ProxyService {
             .is_some_and(|value| value == PROXY_TOKEN_PLACEHOLDER)
     }
 
+    fn is_agy_live_taken_over(config: &Value) -> bool {
+        config
+            .pointer("/gateway/apiKey")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value == PROXY_TOKEN_PLACEHOLDER)
+            || config
+                .pointer("/env/GEMINI_API_KEY")
+                .and_then(Value::as_str)
+                .is_some_and(|value| value == PROXY_TOKEN_PLACEHOLDER)
+    }
+
     fn live_has_proxy_placeholder_for_app(app_type: &AppType, config: &Value) -> bool {
         match app_type {
             AppType::Claude => Self::is_claude_live_taken_over(config),
             AppType::Codex => Self::is_codex_live_taken_over(config),
             AppType::Gemini => Self::is_gemini_live_taken_over(config),
+            AppType::Agy => Self::is_agy_live_taken_over(config),
             _ => false,
         }
     }
@@ -2624,6 +2661,28 @@ impl ProxyService {
         self.write_gemini_live(&live)
     }
 
+    pub async fn sync_agy_live_from_provider_while_proxy_active(
+        &self,
+        provider: &Provider,
+    ) -> Result<(), String> {
+        crate::proxy::providers::agy::is_proxy_eligible(provider)?;
+        let existing = self.read_agy_live().unwrap_or_else(|_| json!({}));
+        let mut live = existing.clone();
+        let (proxy_url, proxy_codex_base_url) =
+            self.build_proxy_urls_for_app(&AppType::Agy).await?;
+        self.rewrite_live_for_proxy(
+            &AppType::Agy,
+            &mut live,
+            &proxy_url,
+            &proxy_codex_base_url,
+            Some(provider),
+        )?;
+        if live == existing {
+            return Ok(());
+        }
+        self.write_agy_live(&live)
+    }
+
     pub async fn sync_codex_live_from_provider_while_proxy_active(
         &self,
         provider: &Provider,
@@ -2691,17 +2750,64 @@ impl ProxyService {
         }
 
         if let Some(provider_id) = fallback_provider_id {
-            if self
-                .db
-                .get_provider_by_id(provider_id, app_key)
-                .map_err(|error| {
-                    format!("load provider {provider_id} for {app_key} failed: {error}")
-                })?
-                .is_some()
-            {
+            let Some(provider) =
+                self.db
+                    .get_provider_by_id(provider_id, app_key)
+                    .map_err(|error| {
+                        format!("load provider {provider_id} for {app_key} failed: {error}")
+                    })?
+            else {
+                return Err(
+                    "cannot enable proxy because no active provider is selected".to_string()
+                );
+            };
+            if matches!(app_type, AppType::Agy) {
+                crate::proxy::providers::agy::is_proxy_eligible(&provider)?;
+            }
+            return Ok(());
+        }
+
+        if matches!(app_type, AppType::Agy) {
+            if app_proxy.auto_failover_enabled {
+                let queue = self.db.get_failover_providers(app_key).map_err(|error| {
+                    format!("load failover providers for {app_key} failed: {error}")
+                })?;
+                if !queue
+                    .iter()
+                    .any(|p| crate::proxy::providers::agy::is_proxy_eligible(p).is_ok())
+                {
+                    return Err(
+                        "cannot enable Antigravity proxy: no eligible non-official provider in failover queue"
+                            .to_string(),
+                    );
+                }
                 return Ok(());
             }
-            return Err("cannot enable proxy because no active provider is selected".to_string());
+            if let Some(provider) = self.current_provider_for_app(app_type)? {
+                crate::proxy::providers::agy::is_proxy_eligible(&provider)?;
+                return Ok(());
+            }
+            let live = self.read_agy_live().map_err(|_| {
+                "cannot enable proxy because no active provider is selected".to_string()
+            })?;
+            let has_key = live
+                .pointer("/gateway/apiKey")
+                .and_then(Value::as_str)
+                .is_some_and(|key| !key.trim().is_empty());
+            if !has_key {
+                return Err("Antigravity official login cannot use local proxy routing".to_string());
+            }
+            if live
+                .get("caCertPath")
+                .and_then(Value::as_str)
+                .is_some_and(|cert| !cert.trim().is_empty())
+            {
+                return Err(
+                    "Antigravity live config uses custom caCertPath, which cannot be proxied"
+                        .to_string(),
+                );
+            }
+            return Ok(());
         }
 
         if self.read_live_config_for_app(app_type).is_ok() {
@@ -2752,7 +2858,12 @@ impl ProxyService {
     }
 
     async fn restore_active_takeovers_on_shutdown_unlocked(&self) -> Result<(), String> {
-        for app_type in [AppType::Claude, AppType::Codex, AppType::Gemini] {
+        for app_type in [
+            AppType::Claude,
+            AppType::Codex,
+            AppType::Gemini,
+            AppType::Agy,
+        ] {
             self.disable_takeover_for_app_unlocked(&app_type, false)
                 .await?;
         }
@@ -3098,7 +3209,7 @@ impl ProxyService {
         app_type: &AppType,
         provider: &Provider,
     ) -> Result<Value, String> {
-        if matches!(app_type, AppType::Claude | AppType::Gemini) {
+        if matches!(app_type, AppType::Claude | AppType::Gemini | AppType::Agy) {
             return Ok(provider.settings_config.clone());
         }
         let common_config_snippet =
@@ -3172,6 +3283,12 @@ impl ProxyService {
             AppType::Gemini => live_config
                 .get("env")
                 .and_then(|env| env.get("GEMINI_API_KEY"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|token| !token.is_empty() && *token != PROXY_TOKEN_PLACEHOLDER)
+                .map(|token| LiveTokenSync::Gemini(token.to_string())),
+            AppType::Agy => live_config
+                .pointer("/gateway/apiKey")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|token| !token.is_empty() && *token != PROXY_TOKEN_PLACEHOLDER)
@@ -3318,7 +3435,7 @@ impl ProxyService {
         fallback_provider_id: Option<&str>,
     ) -> Result<(Value, bool, Option<Provider>), String> {
         if let Ok(live) = self.read_live_config_for_app(app_type) {
-            let provider = if matches!(app_type, AppType::Claude | AppType::Codex) {
+            let provider = if matches!(app_type, AppType::Claude | AppType::Codex | AppType::Agy) {
                 self.current_provider_for_app(app_type).ok().flatten()
             } else {
                 None
@@ -3487,6 +3604,21 @@ impl ProxyService {
                     .map_err(|err| err.to_string())?;
                 *live = json!({"env": env, "config": config});
             }
+            AppType::Agy => {
+                use crate::live::project::agy::{direct_patch, AgyProjection};
+                if let Some(obj) = live.as_object_mut() {
+                    obj.remove("env");
+                }
+                let source = provider_for_write
+                    .map(|provider| &provider.settings_config)
+                    .unwrap_or(live);
+                let route = AgyProjection::of(source, false);
+                let target =
+                    AgyProjection::proxy_contract(&route, proxy_url, PROXY_TOKEN_PLACEHOLDER);
+                direct_patch(None, &target)
+                    .apply_to(&crate::agy_config::gateway_config_path(), live)
+                    .map_err(|err| err.to_string())?;
+            }
             _ => {
                 return Err(format!(
                     "proxy takeover not supported for {}",
@@ -3503,6 +3635,7 @@ impl ProxyService {
             AppType::Claude => self.read_claude_live(),
             AppType::Codex => self.read_codex_live(),
             AppType::Gemini => self.read_gemini_live(),
+            AppType::Agy => self.read_agy_live(),
             _ => Err(format!(
                 "proxy takeover not supported for {}",
                 app_type.as_str()
@@ -3515,6 +3648,7 @@ impl ProxyService {
             AppType::Claude => self.write_claude_live(config),
             AppType::Codex => self.write_codex_live(config),
             AppType::Gemini => self.write_gemini_live(config),
+            AppType::Agy => self.write_agy_live(config),
             _ => Err(format!(
                 "proxy takeover not supported for {}",
                 app_type.as_str()
@@ -3523,7 +3657,7 @@ impl ProxyService {
     }
 
     fn clear_stale_takeover_from_live_config(&self, app_type: &AppType) -> Result<(), String> {
-        if matches!(app_type, AppType::Claude | AppType::Gemini) {
+        if matches!(app_type, AppType::Claude | AppType::Gemini | AppType::Agy) {
             return crate::services::provider::ProviderService::clear_key_fields(
                 &self.db, app_type,
             )
@@ -3815,7 +3949,7 @@ impl ProxyService {
         app_type: &AppType,
         provider: &Provider,
     ) -> Result<Value, String> {
-        if matches!(app_type, AppType::Claude | AppType::Gemini) {
+        if matches!(app_type, AppType::Claude | AppType::Gemini | AppType::Agy) {
             return Ok(provider.settings_config.clone());
         }
         let common_config_snippet =
@@ -4376,11 +4510,54 @@ impl ProxyService {
         .map_err(|error| format!("write Gemini config failed: {error}"))
     }
 
+    fn read_agy_live(&self) -> Result<Value, String> {
+        let path = crate::agy_config::gateway_config_path();
+        if !path.exists() {
+            return Err("Antigravity config.json does not exist".to_string());
+        }
+        read_json_file(&path).map_err(|err| format!("read Antigravity config.json failed: {err}"))
+    }
+
+    fn write_agy_live(&self, config: &Value) -> Result<(), String> {
+        let path = crate::agy_config::gateway_config_path();
+        if Self::is_agy_live_taken_over(config) {
+            return write_json_file(&path, config)
+                .map_err(|error| format!("write Antigravity config.json failed: {error}"));
+        }
+        let looks_like_provider_settings = config.get("env").is_some()
+            || (config.pointer("/gateway/wireProtocol").is_some()
+                && config.pointer("/gateway/enabled").is_none());
+        if looks_like_provider_settings {
+            let current = self.current_provider_for_app(&AppType::Agy)?;
+            if current.is_none() {
+                return crate::services::provider::ProviderService::clear_key_fields(
+                    &self.db,
+                    &AppType::Agy,
+                )
+                .map_err(|error| format!("clear Antigravity config failed: {error}"));
+            }
+            let official = current
+                .as_ref()
+                .is_some_and(crate::services::provider::agy::is_official_agy);
+            return crate::services::provider::ProviderService::write_key_fields(
+                &self.db,
+                &AppType::Agy,
+                config,
+                None,
+                official,
+            )
+            .map_err(|error| format!("write Antigravity config failed: {error}"));
+        }
+        write_json_file(&path, config)
+            .map_err(|error| format!("write Antigravity config.json failed: {error}"))
+    }
+
     fn takeover_app_from_str(app_type: &str) -> Result<AppType, String> {
         match app_type {
             "claude" => Ok(AppType::Claude),
             "codex" => Ok(AppType::Codex),
             "gemini" => Ok(AppType::Gemini),
+            "agy" => Ok(AppType::Agy),
             _ => Err(format!("proxy takeover not supported for app: {app_type}")),
         }
     }

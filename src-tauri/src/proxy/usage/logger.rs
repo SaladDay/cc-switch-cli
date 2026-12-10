@@ -24,7 +24,7 @@ pub enum UsageLogPolicy {
 }
 
 fn input_token_semantics_for_app(app_type: &AppType) -> i64 {
-    if matches!(app_type.as_str(), "codex" | "gemini") {
+    if matches!(app_type.as_str(), "codex" | "gemini" | "agy") {
         INPUT_TOKEN_SEMANTICS_TOTAL
     } else {
         INPUT_TOKEN_SEMANTICS_FRESH
@@ -44,6 +44,9 @@ pub struct RequestLogContext {
     pub app_type: AppType,
     pub provider: Provider,
     pub request_model: String,
+    pub outbound_model: Option<String>,
+    pub usage_request_id: Option<String>,
+    pub skip_success_logging: bool,
     pub session_id: String,
     pub started_at: std::time::Instant,
     pub is_streaming: bool,
@@ -61,11 +64,33 @@ impl RequestLogContext {
             app_type: context.app_type.clone(),
             provider,
             request_model: context.request_model.clone(),
+            outbound_model: None,
+            usage_request_id: None,
+            skip_success_logging: false,
             session_id: context.session_id.clone(),
             started_at: context.start_time,
             is_streaming,
             policy,
         }
+    }
+
+    pub fn with_agy_usage(
+        mut self,
+        outbound_model: Option<String>,
+        usage_request_id: Option<String>,
+        skip_success_logging: bool,
+    ) -> Self {
+        self.outbound_model = outbound_model;
+        self.usage_request_id = usage_request_id;
+        self.skip_success_logging = skip_success_logging;
+        self
+    }
+
+    fn default_logged_model(&self) -> &str {
+        self.outbound_model
+            .as_deref()
+            .filter(|model| !model.is_empty())
+            .unwrap_or(&self.request_model)
     }
 
     fn latency_ms(&self) -> u64 {
@@ -84,7 +109,7 @@ pub async fn log_buffered_response(
     }
 
     if let Some(parsed) = parse_response_usage(&context.app_type, body) {
-        let model = non_empty_model(&parsed, &context.request_model);
+        let model = non_empty_model(&parsed, context.default_logged_model());
         insert_request_log(
             state,
             context,
@@ -102,7 +127,7 @@ pub async fn log_buffered_response(
         return;
     }
 
-    let model = fallback_model_from_response_bytes(body, &context.request_model);
+    let model = fallback_model_from_response_bytes(body, context.default_logged_model());
     insert_request_log(
         state,
         context,
@@ -126,7 +151,7 @@ pub async fn log_stream_response(
     }
 
     if let Some(parsed) = collector.parsed_usage_for_app(&context.app_type) {
-        let model = non_empty_model(&parsed, &context.request_model);
+        let model = non_empty_model(&parsed, context.default_logged_model());
         insert_request_log(
             state,
             context,
@@ -144,7 +169,7 @@ pub async fn log_stream_response(
         return;
     }
 
-    let model = collector.fallback_model(&context.request_model);
+    let model = collector.fallback_model(context.default_logged_model());
     insert_request_log(
         state,
         context,
@@ -169,7 +194,7 @@ pub async fn log_error_request(
     insert_request_log(
         state,
         context,
-        &context.request_model,
+        context.default_logged_model(),
         TokenUsage::default(),
         None,
         error.status_code().as_u16(),
@@ -191,6 +216,9 @@ async fn insert_request_log(
     status_code: u16,
     error_message: Option<String>,
 ) {
+    if context.skip_success_logging && status_code < 400 {
+        return;
+    }
     let pricing_config =
         resolve_pricing_config(state.db.as_ref(), &context.app_type, &context.provider).await;
     let pricing_model = pricing_model(
@@ -204,7 +232,10 @@ async fn insert_request_log(
         lookup_model_pricing(state.db.as_ref(), pricing_model).as_ref(),
         pricing_config.cost_multiplier,
     );
-    let request_id = usage.dedup_request_id();
+    let request_id = context
+        .usage_request_id
+        .clone()
+        .unwrap_or_else(|| usage.dedup_request_id());
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
@@ -367,6 +398,10 @@ mod tests {
         );
         assert_eq!(
             input_token_semantics_for_app(&AppType::Gemini),
+            INPUT_TOKEN_SEMANTICS_TOTAL
+        );
+        assert_eq!(
+            input_token_semantics_for_app(&AppType::Agy),
             INPUT_TOKEN_SEMANTICS_TOTAL
         );
         assert_eq!(

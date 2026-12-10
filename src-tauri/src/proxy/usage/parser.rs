@@ -109,6 +109,8 @@ pub fn parse_stream_usage(app_type: &AppType, events: &[Value]) -> Option<Parsed
     let usage = match app_type {
         AppType::Codex => TokenUsage::from_codex_stream_events_auto(events),
         AppType::Gemini => TokenUsage::from_gemini_stream_chunks(events),
+        AppType::Agy => TokenUsage::from_gemini_stream_chunks(events)
+            .or_else(|| TokenUsage::from_codex_stream_events_auto(events)),
         _ => TokenUsage::from_claude_stream_events(events),
     }?;
 
@@ -245,6 +247,8 @@ fn parse_response_value(app_type: &AppType, body: &Value) -> Option<ParsedUsage>
     let usage = match app_type {
         AppType::Codex => TokenUsage::from_codex_response_auto(body),
         AppType::Gemini => TokenUsage::from_gemini_response(body),
+        AppType::Agy => TokenUsage::from_gemini_response(body)
+            .or_else(|| TokenUsage::from_codex_response_auto(body)),
         _ => TokenUsage::from_claude_response(body),
     }?;
 

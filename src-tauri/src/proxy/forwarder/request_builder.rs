@@ -133,6 +133,34 @@ impl RequestForwarder {
         headers: &HeaderMap,
         options: ForwardOptions,
     ) -> Result<reqwest::RequestBuilder, ProxyError> {
+        self.prepare_request_with_client_method(
+            app_type,
+            provider,
+            client,
+            reqwest::Method::POST,
+            endpoint,
+            Some(body),
+            headers,
+            options,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "request construction needs the HTTP method, prewarmed client, and provider fields"
+    )]
+    pub(super) async fn prepare_request_with_client_method(
+        &self,
+        app_type: &AppType,
+        provider: &Provider,
+        client: &reqwest::Client,
+        method: reqwest::Method,
+        endpoint: &str,
+        body: Option<&Value>,
+        headers: &HeaderMap,
+        options: ForwardOptions,
+    ) -> Result<reqwest::RequestBuilder, ProxyError> {
         let adapter = get_adapter(app_type).ok_or_else(|| {
             ProxyError::ConfigError(format!(
                 "{} does not support proxy routing",
@@ -140,12 +168,56 @@ impl RequestForwarder {
             ))
         })?;
         let is_claude_request = matches!(app_type, AppType::Claude);
+        let is_agy_request = matches!(app_type, AppType::Agy);
         let mut upstream_endpoint = self.router.upstream_endpoint(app_type, provider, endpoint);
         let mut base_url = adapter.extract_base_url(provider)?;
         let is_full_url = provider_uses_full_url(provider);
+
+        let provider_uses_custom_proxy = !http_client::is_proxy_enabled()
+            && provider
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.proxy_config.as_ref())
+                .is_some_and(|config| config.enabled);
+        let loopback_direct = (!provider_uses_custom_proxy
+            && http_client::is_loopback_url(&base_url))
+        .then(http_client::direct_client);
+        let effective_client = loopback_direct.as_ref().unwrap_or(client);
+
+        let Some(body) = body else {
+            return build_request(
+                effective_client,
+                method,
+                &*adapter,
+                provider,
+                &base_url,
+                &upstream_endpoint,
+                None,
+                headers,
+                options,
+                is_claude_request,
+                is_agy_request,
+                false,
+                self.session_client_provided
+                    .then_some(self.session_id.as_str()),
+                false,
+                None,
+                false,
+                false,
+                false,
+                false,
+                None,
+            )
+            .await;
+        };
+
         let is_copilot = is_claude_request
             && (provider.is_github_copilot() || base_url.contains("githubcopilot.com"));
-        let (mut mapped_body, _, _) = apply_model_mapping(body.clone(), provider);
+        let (mut mapped_body, _, _) = if is_agy_request {
+            (body.clone(), None, None)
+        } else {
+            apply_model_mapping(body.clone(), provider)
+        };
         let codex_responses_to_chat = should_convert_codex_responses_to_chat(provider, endpoint)
             && matches!(app_type, AppType::Codex);
         let codex_responses_to_anthropic =
@@ -171,7 +243,7 @@ impl RequestForwarder {
                 );
             self.apply_copilot_live_model_resolution(provider, &mut mapped_body)
                 .await;
-        } else if !codex_responses_to_anthropic {
+        } else if !codex_responses_to_anthropic && !is_agy_request {
             mapped_body = strip_one_m_suffix_for_upstream_from_body(mapped_body);
         }
 
@@ -376,14 +448,20 @@ impl RequestForwarder {
             }
             mapped_body
         };
-        let mut filtered_body = prepare_upstream_request_body(request_body);
+        let mut filtered_body = if is_agy_request {
+            request_body
+        } else {
+            prepare_upstream_request_body(request_body)
+        };
         if !is_copilot {
             if let Some(overrides) = provider
                 .meta
                 .as_ref()
                 .and_then(|meta| meta.local_proxy_request_overrides.as_ref())
             {
-                if apply_local_proxy_body_overrides(&mut filtered_body, overrides) {
+                if apply_local_proxy_body_overrides(&mut filtered_body, overrides)
+                    && !is_agy_request
+                {
                     filtered_body = prepare_upstream_request_body(filtered_body);
                 }
             }
@@ -392,27 +470,19 @@ impl RequestForwarder {
             || codex_responses_to_chat
             || codex_responses_to_anthropic
             || is_streaming_request(&upstream_endpoint, &filtered_body, headers);
-        let provider_uses_custom_proxy = !http_client::is_proxy_enabled()
-            && provider
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.proxy_config.as_ref())
-                .is_some_and(|config| config.enabled);
-        let loopback_direct = (!provider_uses_custom_proxy
-            && http_client::is_loopback_url(&base_url))
-        .then(http_client::direct_client);
-        let effective_client = loopback_direct.as_ref().unwrap_or(client);
 
         build_request(
             effective_client,
+            method,
             &*adapter,
             provider,
             &base_url,
             &upstream_endpoint,
-            &filtered_body,
+            Some(&filtered_body),
             headers,
             options,
             is_claude_request,
+            is_agy_request,
             is_copilot,
             self.session_client_provided
                 .then_some(self.session_id.as_str()),
@@ -558,14 +628,16 @@ fn copilot_optimizer_session_id(body: &Value, headers: &HeaderMap) -> String {
 )]
 async fn build_request(
     client: &reqwest::Client,
+    method: reqwest::Method,
     adapter: &dyn ProviderAdapter,
     provider: &Provider,
     base_url: &str,
     endpoint: &str,
-    request_body: &Value,
+    request_body: Option<&Value>,
     headers: &HeaderMap,
     _options: ForwardOptions,
     is_claude_request: bool,
+    is_agy_request: bool,
     is_copilot: bool,
     client_session_id: Option<&str>,
     force_identity_encoding: bool,
@@ -594,7 +666,7 @@ async fn build_request(
     } else {
         adapter.build_url(base_url, endpoint)
     };
-    let mut request = client.post(url);
+    let mut request = client.request(method, url);
     let mut codex_oauth_workspace = None;
 
     for (key, value) in headers {
@@ -770,6 +842,12 @@ async fn build_request(
                 .as_ref()
                 .and_then(|meta| meta.local_proxy_request_overrides.as_ref()),
         );
+        if is_agy_request {
+            apply_agy_row_headers(
+                &mut replacements,
+                crate::proxy::providers::agy::upstream_headers(provider),
+            );
+        }
     }
     // Match upstream: the bound workspace wins over incoming and local headers.
     if let Some(workspace) = codex_oauth_workspace {
@@ -782,7 +860,10 @@ async fn build_request(
     request = request.headers(replacements);
 
     reject_proxy_placeholder_for_managed_account_upstream(&request)?;
-    Ok(request.json(request_body))
+    Ok(match request_body {
+        Some(body) if !body.is_null() => request.json(body),
+        _ => request,
+    })
 }
 
 fn add_copilot_auth_headers(
@@ -1108,6 +1189,29 @@ fn apply_local_proxy_header_overrides(
         let Ok(value) = raw_value.parse::<reqwest::header::HeaderValue>() else {
             log::warn!(
                 "[LocalProxyOverrides] Ignoring invalid header override value for {}",
+                name.as_str()
+            );
+            continue;
+        };
+        headers.insert(name, value);
+    }
+}
+
+fn apply_agy_row_headers(headers: &mut reqwest::header::HeaderMap, row: Vec<(String, String)>) {
+    for (raw_name, raw_value) in row {
+        let Ok(name) =
+            reqwest::header::HeaderName::from_bytes(raw_name.to_ascii_lowercase().as_bytes())
+        else {
+            log::warn!("[Agy] Ignoring invalid custom header name: {raw_name}");
+            continue;
+        };
+        if name.as_str() != "x-goog-api-key" && is_protected_local_proxy_override_header(&name) {
+            log::debug!("[Agy] Ignoring protected custom header: {}", name.as_str());
+            continue;
+        }
+        let Ok(value) = reqwest::header::HeaderValue::from_str(&raw_value) else {
+            log::warn!(
+                "[Agy] Ignoring invalid custom header value for {}",
                 name.as_str()
             );
             continue;
