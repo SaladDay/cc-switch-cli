@@ -230,3 +230,56 @@ fn codex_third_party_key_projects_to_experimental_bearer_token() {
         other => panic!("expected Route::Custom for third-party provider, got {other:?}"),
     }
 }
+
+#[test]
+fn verify_cc_switch_project_skill_matches_contract() {
+    let skill_root = repo_root().join(".agents/skills/verify-cc-switch");
+    let skill_md = fs::read_to_string(skill_root.join("SKILL.md")).expect("read SKILL.md");
+    assert!(skill_md.starts_with("---\nname: verify-cc-switch\n"));
+    for heading in [
+        "## Launch",
+        "## Doctor",
+        "## Drive",
+        "## Evidence",
+        "## Cleanup",
+        "## Helpers",
+    ] {
+        assert!(
+            skill_md.contains(heading),
+            "SKILL.md missing required heading: {heading}"
+        );
+    }
+
+    let features_dir = skill_root.join("features");
+    assert!(features_dir.join("README.md").is_file());
+    for file_name in [
+        "agy-providers.md",
+        "agy-mcp-skills-prompts.md",
+        "agy-proxy-failover.md",
+        "agy-sessions-usage.md",
+        "agy-isolated-start.md",
+    ] {
+        let body = fs::read_to_string(features_dir.join(file_name))
+            .unwrap_or_else(|e| panic!("read {file_name}: {e}"));
+        for heading in [
+            "## Sub-features",
+            "## How to get to it (user POV)",
+            "## Driving it with verify_cc_switch.py",
+            "## Gotchas",
+        ] {
+            assert!(
+                body.contains(heading),
+                "{file_name} missing required heading: {heading}"
+            );
+        }
+    }
+
+    let runner = fs::read_to_string(skill_root.join("scripts/verify_cc_switch.py"))
+        .expect("read verify_cc_switch.py");
+    for subcommand in ["\"doctor\"", "\"cleanup\"", "\"e2e-agy\""] {
+        assert!(
+            runner.contains(subcommand),
+            "verify_cc_switch.py missing subcommand {subcommand}"
+        );
+    }
+}
