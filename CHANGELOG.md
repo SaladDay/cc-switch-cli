@@ -7,6 +7,24 @@ All notable changes to CC Switch CLI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.13.0] - 2026-12-10
+
+### Added
+
+- **Antigravity (`agy`) Full CLI & TUI Support**: Add first-class Antigravity management (`--app agy` / `--app antigravity`), including provider CRUD, live config projection, TUI/CLI UI parity, configurable Antigravity config directory overrides, and isolated temporary launches (`cc-switch start agy`). Includes [#623](https://github.com/SaladDay/cc-switch-cli/pull/623) and [#626](https://github.com/SaladDay/cc-switch-cli/pull/626), addressing [#596](https://github.com/SaladDay/cc-switch-cli/issues/596) and [#278](https://github.com/SaladDay/cc-switch-cli/issues/278).
+- **Antigravity MCP, Skills, Prompts & Deeplinks**: Support Antigravity (`enabled_agy`) across MCP servers, Skills, Prompts, backup/migration, and `ccswitch://` deeplink imports. Includes [#624](https://github.com/SaladDay/cc-switch-cli/pull/624).
+- **Antigravity Proxy, Effort Rewrite, Failover & Takeover**: Add Antigravity proxy routes, `@effort-*` / `-max` model effort rewriting, auto-failover, hot-switching, and live proxy takeover/restore. Includes [#625](https://github.com/SaladDay/cc-switch-cli/pull/625).
+- **Antigravity Sessions & Usage Tracking**: Add Antigravity conversation session discovery, transcript parsing, and session usage importing with cross-source deduplication. Includes [#626](https://github.com/SaladDay/cc-switch-cli/pull/626).
+- **Project-Local E2E Verification Skill**: Add `.agents/skills/verify-cc-switch/` with automated release-binary E2E verification suites and `repo_invariants` contract checks. Includes [#629](https://github.com/SaladDay/cc-switch-cli/pull/629).
+
+### Fixed
+
+- **Antigravity Audit Hardening**: Fix proxy hot-switch, header authentication, failover persistence, non-GET forwarding, failed-log request IDs, cross-source fresh-input usage deduplication, cost backfill, transcript step-order deduplication and WAL fingerprinting, MCP SSE pre-mutation validation, deeplink merging, non-interactive/interactive provider editing, `CommonSnippet` rejection, `AgyConfigDir` parity, and Linux build warning cleanliness. Includes [#628](https://github.com/SaladDay/cc-switch-cli/pull/628).
+
+### Changed
+
+- **Sponsors**: Update README sponsor listings (add Swiftproxy and NekoCode, remove 88API and APIMart). Includes [#622](https://github.com/SaladDay/cc-switch-cli/pull/622).
+
 ## [5.12.1] - 2026-12-08
 
 ### Changed
