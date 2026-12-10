@@ -40,6 +40,9 @@ impl McpService {
 
     /// 添加或更新 MCP 服务器
     pub fn upsert_server(state: &AppState, server: McpServer) -> Result<(), AppError> {
+        if server.apps.agy {
+            crate::mcp::validate_agy_mcp_entry(&server.server)?;
+        }
         let (server_id, apps_to_remove) = {
             let mut cfg = state.config.write()?;
 
@@ -112,6 +115,9 @@ impl McpService {
 
             if let Some(servers) = &mut cfg.mcp.servers {
                 if let Some(server) = servers.get_mut(server_id) {
+                    if enabled && matches!(app, AppType::Agy) {
+                        crate::mcp::validate_agy_mcp_entry(&server.server)?;
+                    }
                     server.apps.set_enabled_for(&app, enabled);
                     Some(server.clone())
                 } else {
@@ -147,6 +153,9 @@ impl McpService {
             let Some(server) = servers.get_mut(server_id) else {
                 return Ok(false);
             };
+            if apps.agy {
+                crate::mcp::validate_agy_mcp_entry(&server.server)?;
+            }
 
             let before = server.apps.clone();
             server.apps = apps;

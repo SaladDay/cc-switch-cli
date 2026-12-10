@@ -396,6 +396,8 @@ pub(crate) fn effective_usage_log_filter_for_scope(
 pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
     let data_source = data_source_expr(log_alias);
     let proxy_data_source = data_source_expr("proxy_dedup");
+    let fresh_proxy = crate::services::sql_helpers::fresh_input_sql("proxy_dedup");
+    let fresh_session = crate::services::sql_helpers::fresh_input_sql(log_alias);
     let model_match = session_proxy_model_match_sql(
         "proxy_dedup.model",
         "proxy_dedup.request_model",
@@ -414,7 +416,12 @@ pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
                   AND proxy_dedup.app_type = {log_alias}.app_type
                   AND proxy_dedup.status_code >= 200
                   AND proxy_dedup.status_code < 300
-                  AND proxy_dedup.input_tokens = {log_alias}.input_tokens
+                  AND (
+                      CASE
+                          WHEN {data_source} = 'agy_session' THEN {fresh_proxy} = {fresh_session}
+                          ELSE proxy_dedup.input_tokens = {log_alias}.input_tokens
+                      END
+                  )
                   AND proxy_dedup.output_tokens = {log_alias}.output_tokens
                   AND proxy_dedup.cache_read_tokens = {log_alias}.cache_read_tokens
                   AND (
@@ -422,6 +429,10 @@ pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
                       OR (
                           {log_alias}.cache_creation_tokens = 0
                           AND {data_source} IN ('codex_session', 'gemini_session', 'opencode_session')
+                      )
+                      OR (
+                          proxy_dedup.cache_creation_tokens = 0
+                          AND {data_source} = 'agy_session'
                       )
                   )
                   AND proxy_dedup.created_at BETWEEN
@@ -488,6 +499,12 @@ pub(crate) fn has_matching_proxy_usage_log(
         "?1",
         None,
     );
+    let input_predicate = if key.app_type == "agy" {
+        let fresh_proxy = crate::services::sql_helpers::fresh_input_sql("l");
+        format!("{fresh_proxy} = ?3")
+    } else {
+        "l.input_tokens = ?3".to_string()
+    };
     let sql = format!(
         "SELECT EXISTS (
             SELECT 1
@@ -496,10 +513,10 @@ pub(crate) fn has_matching_proxy_usage_log(
               AND l.app_type = ?1
               AND l.status_code >= 200
               AND l.status_code < 300
-              AND l.input_tokens = ?3
+              AND {input_predicate}
               AND l.output_tokens = ?4
               AND l.cache_read_tokens = ?5
-              AND (l.cache_creation_tokens = ?6 OR ?9 = 1)
+              AND (l.cache_creation_tokens = ?6 OR ?9 = 1 OR (l.cache_creation_tokens = 0 AND ?1 = 'agy'))
               AND l.created_at BETWEEN ?7 - ?8 AND ?7 + ?8
               AND {model_match}
         )"
@@ -1882,7 +1899,7 @@ impl Database {
         // 1. 旧 Codex/Gemini 行只包含 cache read；新 total 行还包含 cache write
         // 2. Claude/Anthropic 的 input_tokens 已经是 fresh input，不能再次扣减
         // 3. 各项成本是基础成本（不含倍率），倍率只作用于最终总价
-        let cache_inclusive_app = matches!(log.app_type.as_str(), "codex" | "gemini");
+        let cache_inclusive_app = matches!(log.app_type.as_str(), "codex" | "gemini" | "agy");
         let billable_input_tokens =
             if !cache_inclusive_app || log.input_token_semantics == INPUT_TOKEN_SEMANTICS_FRESH {
                 log.input_tokens as u64
@@ -2649,15 +2666,16 @@ fn model_pricing_candidates(model_id: &str) -> Vec<PricingCandidate> {
 }
 
 pub(crate) fn clean_model_id_for_pricing(model_id: &str) -> String {
-    let normalized = model_id
+    let base = model_id
         .rsplit_once('/')
         .map_or(model_id, |(_, r)| r)
         .split(':')
         .next()
         .unwrap_or(model_id)
-        .trim()
-        .replace('@', "-")
-        .to_ascii_lowercase();
+        .trim();
+    let without_effort =
+        crate::live::project::agy::split_effort_marker(base).map_or(base, |(stem, _)| stem);
+    let normalized = without_effort.replace('@', "-").to_ascii_lowercase();
 
     const ONE_M_CONTEXT_MARKER: &str = "[1m]";
 
@@ -2791,7 +2809,7 @@ fn strip_model_date_suffix(model_id: &str) -> Option<String> {
 }
 
 fn strip_reasoning_effort_suffix(model_id: &str) -> Option<String> {
-    for suffix in ["-minimal", "-low", "-medium", "-high", "-xhigh"] {
+    for suffix in ["-minimal", "-low", "-medium", "-high", "-xhigh", "-max"] {
         if let Some(stripped) = model_id.strip_suffix(suffix) {
             if !stripped.is_empty() {
                 return Some(stripped.to_string());
@@ -2925,6 +2943,7 @@ mod tests {
                 output_tokens INTEGER NOT NULL,
                 cache_read_tokens INTEGER NOT NULL,
                 cache_creation_tokens INTEGER NOT NULL,
+                input_token_semantics INTEGER NOT NULL DEFAULT 0,
                 status_code INTEGER NOT NULL,
                 created_at INTEGER NOT NULL,
                 data_source TEXT
@@ -5224,6 +5243,63 @@ mod tests {
         }
         assert!((status.monthly_usage.parse::<f64>().unwrap() - 11.0).abs() < 1e-6);
         assert!(status.monthly_exceeded);
+        Ok(())
+    }
+
+    #[test]
+    fn agy_pricing_normalization_cost_backfill_and_cross_source_dedup_filter(
+    ) -> Result<(), AppError> {
+        assert_eq!(
+            clean_model_id_for_pricing("claude-opus-4-6@effort-max"),
+            "claude-opus-4-6"
+        );
+        assert!(model_pricing_candidates("claude-opus-4-6-max")
+            .iter()
+            .any(|c| c.model_id == "claude-opus-4-6"));
+
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_token_semantics, input_cost_usd, output_cost_usd,
+                    cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
+                    latency_ms, status_code, created_at, data_source
+                ) VALUES ('agy-proxy-1', 'p-agy', 'agy', 'claude-sonnet-4-5', 'claude-sonnet-4-5',
+                          120, 50, 20, 0, 1, '0', '0', '0', '0', '0', 10, 200, 1750000010, 'proxy')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_token_semantics, input_cost_usd, output_cost_usd,
+                    cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
+                    latency_ms, status_code, created_at, data_source
+                ) VALUES ('agy-sess-1', 'local', 'agy', 'claude-sonnet-4-5', 'claude-sonnet-4-5',
+                          100, 50, 20, 5, 2, '0', '0', '0', '0', '0', 10, 200, 1750000010, 'agy_session')",
+                [],
+            )?;
+        }
+
+        let updated = db.backfill_missing_usage_costs()?;
+        assert!(
+            updated >= 1,
+            "agy request logs should participate in cost backfill"
+        );
+        let conn = lock_conn!(db.conn);
+        let filter = effective_usage_log_filter("l");
+        let visible_count: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM proxy_request_logs l WHERE {filter}"),
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            visible_count, 1,
+            "agy_session duplicate must be hidden by SQL filter"
+        );
         Ok(())
     }
 }

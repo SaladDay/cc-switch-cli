@@ -233,6 +233,7 @@ pub mod texts {
         tui_form_json_title => "JSON";
         tui_settings_openclaw_config_dir_default_value => "Default (~/.openclaw)";
         tui_settings_pi_config_dir_default_value => "Default (~/.pi/agent)";
+        tui_settings_agy_config_dir_default_value => "Default (~/.gemini)";
         tui_skills_source_marketplace => "skills.sh";
         tui_config_s3_title => "S3 Compatible";
         tui_s3_region => "Region";
@@ -519,6 +520,7 @@ pub mod texts {
         tui_label_app_gemini => ("应用: Gemini", "App: Gemini");
         tui_label_app_opencode => ("应用: OpenCode", "App: OpenCode");
         tui_label_app_hermes => ("应用: Hermes", "App: Hermes");
+        tui_label_app_agy => ("应用: Antigravity", "App: Antigravity");
         tui_form_templates_title => ("模板", "Templates");
         tui_provider_template_picker_title => ("供应商模板", "Provider templates");
         tui_provider_template_section_builtin => ("内置", "Built-in");
@@ -744,6 +746,8 @@ pub mod texts {
         tui_settings_openclaw_config_dir_prompt => ("输入 OpenClaw 配置目录；留空恢复默认 ~/.openclaw", "Enter the OpenClaw config directory; leave empty to use ~/.openclaw");
         tui_settings_pi_config_dir_label => ("Pi 配置目录", "Pi Config Directory");
         tui_settings_pi_config_dir_prompt => ("输入 Pi agent 配置目录；留空恢复默认 ~/.pi/agent", "Enter the Pi agent config directory; leave empty to use ~/.pi/agent");
+        tui_settings_agy_config_dir_label => ("Antigravity 配置目录", "Antigravity Config Directory");
+        tui_settings_agy_config_dir_prompt => ("输入 Antigravity 根目录（或 antigravity/config 子目录）；留空恢复默认 ~/.gemini", "Enter the Antigravity root directory (or config/antigravity subdir); leave empty to use ~/.gemini");
         tui_settings_preferred_editor_label => ("外部编辑器", "External Editor");
         tui_settings_preferred_editor_prompt => ("输入编辑器命令（如 nvim 或 code --wait）；留空清除当前选择", "Enter an editor command (for example nvim or code --wait); leave empty to clear the selection");
         tui_settings_preferred_editor_not_set => ("未设置", "Not set");
@@ -757,6 +761,7 @@ pub mod texts {
         tui_toast_proxy_settings_stop_app_route_before_edit_port => ("当前应用正在使用代理。请先停止当前应用的代理路由，再修改监听端口。", "This app is using the proxy. Stop this app's proxy route before editing listen port.");
         tui_toast_openclaw_config_dir_saved => ("OpenClaw 配置目录已保存。", "OpenClaw config directory saved.");
         tui_toast_pi_config_dir_saved => ("Pi 配置目录已保存。", "Pi config directory saved.");
+        tui_toast_agy_config_dir_saved => ("Antigravity 配置目录已保存。", "Antigravity config directory saved.");
         tui_toast_preferred_editor_saved => ("外部编辑器设置已保存。", "External editor setting saved.");
         tui_toast_openclaw_config_dir_sync_skipped => ("目标 OpenClaw 目录尚未初始化；已保存设置，但暂未同步 live 配置。", "The target OpenClaw directory is not initialized yet; the setting was saved but live sync was skipped.");
         tui_toast_visible_apps_zero_selection_warning => ("至少保留一个可见应用。", "Keep at least one app visible.");

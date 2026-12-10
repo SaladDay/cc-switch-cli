@@ -246,6 +246,7 @@ impl McpAddFormState {
             McpAddField::AppGemini,
             McpAddField::AppOpenCode,
             McpAddField::AppHermes,
+            McpAddField::AppAgy,
         ]);
 
         fields
@@ -265,7 +266,8 @@ impl McpAddFormState {
             | McpAddField::AppCodex
             | McpAddField::AppGemini
             | McpAddField::AppOpenCode
-            | McpAddField::AppHermes => None,
+            | McpAddField::AppHermes
+            | McpAddField::AppAgy => None,
         }
     }
 
@@ -283,7 +285,8 @@ impl McpAddFormState {
             | McpAddField::AppCodex
             | McpAddField::AppGemini
             | McpAddField::AppOpenCode
-            | McpAddField::AppHermes => None,
+            | McpAddField::AppHermes
+            | McpAddField::AppAgy => None,
         }
     }
 

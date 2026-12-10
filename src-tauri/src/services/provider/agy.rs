@@ -205,6 +205,17 @@ pub(crate) fn provider_settings_from_live_gateway(live: &Value) -> Value {
     if let Some(protocol) = gw.get("wireProtocol").and_then(Value::as_str) {
         gateway.insert("wireProtocol".into(), json!(protocol));
     }
+    if let Some(headers) = gw.get("customHeaders").and_then(Value::as_object) {
+        let mut preserved = Map::new();
+        for (k, v) in headers {
+            if !k.eq_ignore_ascii_case(crate::live::project::agy::GOOG_API_KEY_HEADER) {
+                preserved.insert(k.clone(), v.clone());
+            }
+        }
+        if !preserved.is_empty() {
+            gateway.insert("customHeaders".into(), Value::Object(preserved));
+        }
+    }
     if let Some(ca_cert) = live
         .get("caCertPath")
         .and_then(Value::as_str)
@@ -218,17 +229,41 @@ pub(crate) fn provider_settings_from_live_gateway(live: &Value) -> Value {
             gateway.insert("defaultModel".into(), json!(default_id));
         }
         if let Some(list) = models.get("list").and_then(Value::as_array) {
-            let ids: Vec<Value> = list
-                .iter()
-                .filter_map(|item| {
-                    item.get("modelId")
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)
-                })
-                .map(|id| json!(id))
-                .collect();
+            let mut ids = Vec::new();
+            let mut model_options = Map::new();
+            for item in list {
+                let Some(id) = item
+                    .get("modelId")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                ids.push(json!(id));
+                if let Some(obj) = item.as_object() {
+                    let mut opts = Map::new();
+                    for key in [
+                        "displayName",
+                        "maxTokens",
+                        "maxOutputTokens",
+                        "supportsThinking",
+                        "supportsImages",
+                        "effortVariants",
+                    ] {
+                        if let Some(val) = obj.get(key) {
+                            opts.insert(key.to_string(), val.clone());
+                        }
+                    }
+                    if !opts.is_empty() {
+                        model_options.insert(id.to_string(), Value::Object(opts));
+                    }
+                }
+            }
             if !ids.is_empty() {
                 gateway.insert("models".into(), Value::Array(ids));
+            }
+            if !model_options.is_empty() {
+                gateway.insert("modelOptions".into(), Value::Object(model_options));
             }
         }
     }

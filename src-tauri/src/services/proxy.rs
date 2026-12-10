@@ -2590,6 +2590,10 @@ impl ProxyService {
         let live_taken_over = self.detect_takeover_in_live_config_for_app(&app_type_enum);
         let should_sync_live = has_backup || live_taken_over;
 
+        if matches!(app_type_enum, AppType::Agy) && should_sync_live {
+            crate::proxy::providers::agy::is_proxy_eligible(&provider)?;
+        }
+
         self.db
             .set_current_provider(app_type_enum.as_str(), provider_id)
             .map_err(|e| format!("更新当前供应商失败: {e}"))?;
@@ -2790,11 +2794,7 @@ impl ProxyService {
             let live = self.read_agy_live().map_err(|_| {
                 "cannot enable proxy because no active provider is selected".to_string()
             })?;
-            let has_key = live
-                .pointer("/gateway/apiKey")
-                .and_then(Value::as_str)
-                .is_some_and(|key| !key.trim().is_empty());
-            if !has_key {
+            if !Self::agy_live_has_gateway_auth(&live) {
                 return Err("Antigravity official login cannot use local proxy routing".to_string());
             }
             if live
@@ -3287,12 +3287,7 @@ impl ProxyService {
                 .map(str::trim)
                 .filter(|token| !token.is_empty() && *token != PROXY_TOKEN_PLACEHOLDER)
                 .map(|token| LiveTokenSync::Gemini(token.to_string())),
-            AppType::Agy => live_config
-                .pointer("/gateway/apiKey")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|token| !token.is_empty() && *token != PROXY_TOKEN_PLACEHOLDER)
-                .map(|token| LiveTokenSync::Gemini(token.to_string())),
+            AppType::Agy => Self::agy_live_token(live_config).map(LiveTokenSync::Gemini),
             _ => None,
         }) else {
             return Ok(());
@@ -3435,11 +3430,34 @@ impl ProxyService {
         fallback_provider_id: Option<&str>,
     ) -> Result<(Value, bool, Option<Provider>), String> {
         if let Ok(live) = self.read_live_config_for_app(app_type) {
-            let provider = if matches!(app_type, AppType::Claude | AppType::Codex | AppType::Agy) {
-                self.current_provider_for_app(app_type).ok().flatten()
-            } else {
-                None
-            };
+            let mut provider =
+                if matches!(app_type, AppType::Claude | AppType::Codex | AppType::Agy) {
+                    self.current_provider_for_app(app_type).ok().flatten()
+                } else {
+                    None
+                };
+            if matches!(app_type, AppType::Agy)
+                && provider
+                    .as_ref()
+                    .is_some_and(crate::services::provider::agy::is_official_agy)
+            {
+                let auto_failover_enabled = self
+                    .db
+                    .get_proxy_config_for_app(app_type.as_str())
+                    .await
+                    .map(|cfg| cfg.auto_failover_enabled)
+                    .unwrap_or(false);
+                if auto_failover_enabled {
+                    if let Ok(queue) = self.failover_queue_providers(app_type) {
+                        if let Some(eligible) = queue
+                            .into_iter()
+                            .find(|p| crate::proxy::providers::agy::is_proxy_eligible(p).is_ok())
+                        {
+                            provider = Some(eligible);
+                        }
+                    }
+                }
+            }
             return Ok((live, true, provider));
         }
 
@@ -3609,9 +3627,21 @@ impl ProxyService {
                 if let Some(obj) = live.as_object_mut() {
                     obj.remove("env");
                 }
-                let source = provider_for_write
-                    .map(|provider| &provider.settings_config)
-                    .unwrap_or(live);
+                let converted_from_live;
+                let source = match provider_for_write {
+                    Some(provider)
+                        if !crate::services::provider::agy::is_official_agy(provider) =>
+                    {
+                        &provider.settings_config
+                    }
+                    _ => {
+                        converted_from_live =
+                            crate::services::provider::agy::provider_settings_from_live_gateway(
+                                live,
+                            );
+                        &converted_from_live
+                    }
+                };
                 let route = AgyProjection::of(source, false);
                 let target =
                     AgyProjection::proxy_contract(&route, proxy_url, PROXY_TOKEN_PLACEHOLDER);
@@ -4518,6 +4548,36 @@ impl ProxyService {
         read_json_file(&path).map_err(|err| format!("read Antigravity config.json failed: {err}"))
     }
 
+    fn agy_live_token(live: &Value) -> Option<String> {
+        let gw = live.get("gateway")?.as_object()?;
+        gw.get("apiKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|token| !token.is_empty() && *token != PROXY_TOKEN_PLACEHOLDER)
+            .map(str::to_string)
+            .or_else(|| {
+                gw.get("customHeaders")
+                    .and_then(Value::as_object)
+                    .and_then(|headers| {
+                        headers.iter().find_map(|(k, v)| {
+                            k.eq_ignore_ascii_case(crate::live::project::agy::GOOG_API_KEY_HEADER)
+                                .then(|| {
+                                    v.as_str()
+                                        .map(str::trim)
+                                        .filter(|t| !t.is_empty() && *t != PROXY_TOKEN_PLACEHOLDER)
+                                })
+                                .flatten()
+                                .map(str::to_string)
+                        })
+                    })
+            })
+    }
+
+    fn agy_live_has_gateway_auth(live: &Value) -> bool {
+        live.pointer("/gateway/enabled").and_then(Value::as_bool) == Some(true)
+            && Self::agy_live_token(live).is_some()
+    }
+
     fn write_agy_live(&self, config: &Value) -> Result<(), String> {
         let path = crate::agy_config::gateway_config_path();
         if Self::is_agy_live_taken_over(config) {
@@ -4547,6 +4607,13 @@ impl ProxyService {
                 official,
             )
             .map_err(|error| format!("write Antigravity config failed: {error}"));
+        }
+        if config.as_object().is_some_and(|map| map.is_empty()) {
+            return crate::services::provider::ProviderService::clear_key_fields(
+                &self.db,
+                &AppType::Agy,
+            )
+            .map_err(|error| format!("clear Antigravity config failed: {error}"));
         }
         write_json_file(&path, config)
             .map_err(|error| format!("write Antigravity config.json failed: {error}"))
@@ -10065,5 +10132,63 @@ base_url = "https://api.example/v1"
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn agy_empty_live_write_and_snapshot_preserve_user_settings() {
+        let home = TempDir::new().unwrap();
+        let _env = TestHomeEnvGuard::set(home.path());
+        let config_path = crate::agy_config::gateway_config_path();
+        write_json_file(
+            &config_path,
+            &json!({
+                "gateway": {
+                    "enabled": true,
+                    "url": "https://old.example",
+                    "apiKey": "sk-old",
+                    "wireProtocol": "genai"
+                },
+                "userSettings": {
+                    "keep": true
+                }
+            }),
+        )
+        .unwrap();
+
+        let service = ProxyService::new(Arc::new(Database::memory().unwrap()));
+        service.write_agy_live(&json!({})).unwrap();
+        let after_clear: Value = read_json_file(&config_path).unwrap();
+        assert_eq!(after_clear["userSettings"], json!({"keep": true}));
+        assert!(after_clear.get("gateway").is_none());
+
+        let gateway_provider = Provider::with_id(
+            "agy-gw".into(),
+            "Agy GW".into(),
+            json!({
+                "env": {
+                    "GEMINI_API_KEY": "sk-new",
+                    "GOOGLE_GEMINI_BASE_URL": "https://new.example"
+                },
+                "gateway": {
+                    "wireProtocol": "openai",
+                    "models": ["gpt-5"],
+                    "customHeaders": {"X-Env": "staging"}
+                }
+            }),
+            None,
+        );
+        let snapshot = crate::services::ProviderService::build_effective_live_snapshot(
+            &AppType::Agy,
+            &gateway_provider,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(snapshot["userSettings"], json!({"keep": true}));
+        assert_eq!(snapshot["gateway"]["enabled"], json!(true));
+        assert_eq!(snapshot["gateway"]["url"], json!("https://new.example"));
+        assert_eq!(snapshot["gateway"]["apiKey"], json!("sk-new"));
+        assert_eq!(snapshot["gateway"]["wireProtocol"], json!("openai"));
     }
 }

@@ -533,7 +533,8 @@ impl ProviderAddFormState {
                         "wireProtocol".to_string(),
                         json!(self.agy_wire_protocol.as_str()),
                     );
-                    set_or_remove_trimmed(gateway_obj, "defaultModel", &self.gemini_model.value);
+                    let default_model = self.gemini_model.value.trim();
+                    set_or_remove_trimmed(gateway_obj, "defaultModel", default_model);
                     let mut parsed_models: Vec<String> = Vec::new();
                     for item in self
                         .agy_models
@@ -545,6 +546,13 @@ impl ProviderAddFormState {
                         if !parsed_models.iter().any(|existing| existing == item) {
                             parsed_models.push(item.to_string());
                         }
+                    }
+                    if !default_model.is_empty()
+                        && !parsed_models
+                            .iter()
+                            .any(|existing| existing == default_model)
+                    {
+                        parsed_models.push(default_model.to_string());
                     }
                     if parsed_models.is_empty() {
                         gateway_obj.remove("models");

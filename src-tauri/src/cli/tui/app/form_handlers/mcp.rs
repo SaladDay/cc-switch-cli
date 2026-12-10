@@ -201,6 +201,7 @@ impl App {
                     McpAddField::AppGemini => mcp.apps.gemini = !mcp.apps.gemini,
                     McpAddField::AppOpenCode => mcp.apps.opencode = !mcp.apps.opencode,
                     McpAddField::AppHermes => mcp.apps.hermes = !mcp.apps.hermes,
+                    McpAddField::AppAgy => mcp.apps.agy = !mcp.apps.agy,
                     _ => {
                         if selected == McpAddField::Id && mcp.locked_id().is_some() {
                             return Some(Action::None);

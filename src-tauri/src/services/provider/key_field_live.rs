@@ -191,8 +191,14 @@ impl super::ProviderService {
             }
             AppType::Agy => {
                 let projection = crate::live::project::agy::AgyProjection::of(settings, official);
+                let previous = previous.map(|p| {
+                    crate::live::project::agy::AgyProjection::of(
+                        &p.settings_config,
+                        crate::services::provider::agy::is_official_agy(p),
+                    )
+                });
                 PreparedLiveWrite::Agy {
-                    patch: crate::live::project::agy::direct_patch(None, &projection),
+                    patch: crate::live::project::agy::direct_patch(previous.as_ref(), &projection),
                 }
             }
             _ => {

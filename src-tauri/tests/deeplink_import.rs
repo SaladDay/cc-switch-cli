@@ -726,3 +726,53 @@ fn deeplink_import_agy_provider_and_mcp_succeed() {
     assert_eq!(live_json["mcpServers"]["agy-demo"]["command"], "npx");
     assert_eq!(live_json["mcpServers"]["agy-demo"]["disabled"], false);
 }
+
+#[test]
+fn deeplink_import_agy_inline_config_merges_fields_and_default_homepage() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let _home = ensure_test_home();
+
+    let inline_config = serde_json::json!({
+        "env": {
+            "GEMINI_API_KEY": "sk-inline-agy",
+            "GOOGLE_GEMINI_BASE_URL": "http://127.0.0.1:9999/agy"
+        },
+        "gateway": {
+            "wireProtocol": "genai",
+            "defaultModel": "gemini-3.8-flash"
+        }
+    })
+    .to_string();
+    let config_b64 = BASE64_URL_SAFE_NO_PAD.encode(inline_config.as_bytes());
+    let url = format!(
+        "ccswitch://v1/import?resource=provider&app=agy&name=Inline%20Agy&config={config_b64}&configFormat=json"
+    );
+    let request = parse_deeplink_url(&url).expect("parse agy inline config deeplink");
+
+    let mut config = MultiAppConfig::default();
+    config.ensure_app(&AppType::Agy);
+    let state = state_from_config(config);
+
+    let provider_id = import_provider_from_deeplink(&state, request).expect("import agy provider");
+    let guard = state.config.read().expect("read config");
+    let provider = guard
+        .get_manager(&AppType::Agy)
+        .expect("agy manager")
+        .providers
+        .get(&provider_id)
+        .expect("agy provider");
+    assert_eq!(provider.website_url.as_deref(), Some("https://127.0.0.1"));
+    assert_eq!(
+        provider.settings_config["env"]["GEMINI_API_KEY"],
+        "sk-inline-agy"
+    );
+    assert_eq!(
+        provider.settings_config["env"]["GOOGLE_GEMINI_BASE_URL"],
+        "http://127.0.0.1:9999/agy"
+    );
+    assert_eq!(
+        provider.settings_config["gateway"]["defaultModel"],
+        "gemini-3.8-flash"
+    );
+}

@@ -8247,4 +8247,19 @@ fn agy_form_gateway_official_and_sponsor_templates_roundtrip() {
         "claude-opus-4-6, gemini-3.8-flash"
     );
     assert_eq!(reopened.agy_ca_cert_path.value, "/etc/ssl/relay.pem");
+
+    let mut default_only = ProviderAddFormState::new(AppType::Agy);
+    default_only.name.set("Default Model Agy");
+    default_only.gemini_api_key.set("sk-default");
+    default_only.gemini_model.set("gemini-3.8-flash");
+    default_only.agy_models.set("");
+    let saved_default = default_only.to_provider_json_value();
+    assert_eq!(
+        saved_default["settingsConfig"]["gateway"]["models"],
+        json!(["gemini-3.8-flash"])
+    );
+    assert_eq!(
+        sponsor_form.agy_models.value,
+        crate::provider_preset_models::GEMINI_DEFAULT_MODEL
+    );
 }

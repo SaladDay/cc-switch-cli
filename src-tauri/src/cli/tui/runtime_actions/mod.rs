@@ -1124,6 +1124,7 @@ pub(crate) fn handle_action(
         }
         Action::SetOpenClawConfigDir { path } => settings::set_openclaw_config_dir(&mut ctx, path),
         Action::SetPiConfigDir { path } => settings::set_pi_config_dir(&mut ctx, path),
+        Action::SetAgyConfigDir { path } => settings::set_agy_config_dir(&mut ctx, path),
         Action::SetPreferredEditor { command } => settings::set_preferred_editor(&mut ctx, command),
         Action::SetManagedProxyForCurrentApp { app_type, enabled } => queue_managed_proxy_action(
             ctx.app,

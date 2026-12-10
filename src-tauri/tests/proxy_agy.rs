@@ -261,6 +261,9 @@ async fn agy_genai_effort_rewrite_custom_headers_models_discovery_and_usage_dedu
         "expected models/gemini-4-argon in {models_json}"
     );
     assert_eq!(models_hits.hits.load(Ordering::SeqCst), 0);
+    let status_after_models = service.get_status().await;
+    assert_eq!(status_after_models.total_requests, 1);
+    assert_eq!(status_after_models.success_requests, 1);
 
     // 2. POST with @effort-high rewrites path, thinkingLevel, strips thinkingBudget,
     // merges customHeaders, and records usage with dedup key agy:<cascade_id>:<step>.
@@ -705,4 +708,279 @@ fn write_test_json(path: &std::path::Path, value: &Value) {
         serde_json::to_string_pretty(value).expect("serialize test json"),
     )
     .expect("write test json");
+}
+
+#[tokio::test]
+#[serial]
+async fn agy_proxy_preserves_non_get_method_and_skips_dedup_id_on_failure() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let _home = ensure_test_home();
+
+    let seen_method = Arc::new(Mutex::new(None::<String>));
+    let seen_method_clone = seen_method.clone();
+    let upstream_router = Router::new()
+        .route(
+            "/v1beta/files/test-file",
+            axum::routing::delete(move |method: axum::http::Method| async move {
+                *seen_method_clone.lock().await = Some(method.to_string());
+                (StatusCode::OK, Json(json!({"deleted": true})))
+            }),
+        )
+        .route(
+            "/v1beta/models/*rest",
+            post(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "boom"})),
+                )
+            }),
+        );
+
+    let upstream_listener = bind_test_listener().await;
+    let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
+    let upstream_handle = tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_router).await;
+    });
+
+    let db = Arc::new(Database::init().expect("init database"));
+    let provider = Provider::with_id(
+        "agy-genai-err".to_string(),
+        "Agy Err".to_string(),
+        json!({
+            "env": {
+                "GEMINI_API_KEY": "sk-agy-err",
+                "GOOGLE_GEMINI_BASE_URL": format!("http://{upstream_addr}")
+            },
+            "gateway": {"wireProtocol": "genai"}
+        }),
+        None,
+    );
+    db.save_provider("agy", &provider).expect("save provider");
+    db.set_current_provider("agy", &provider.id)
+        .expect("set current provider");
+
+    let mut agy_proxy = db
+        .get_proxy_config_for_app("agy")
+        .await
+        .expect("get agy proxy config");
+    agy_proxy.auto_failover_enabled = false;
+    db.update_proxy_config_for_app(agy_proxy)
+        .await
+        .expect("update agy proxy config");
+
+    let service = ProxyService::new(db);
+    let mut runtime_config = service.get_config().await.expect("read proxy config");
+    runtime_config.listen_port = 0;
+    runtime_config.enable_logging = true;
+    let proxy = service
+        .start_with_runtime_config(runtime_config)
+        .await
+        .expect("start proxy service");
+
+    let client = reqwest::Client::new();
+    let del_resp = client
+        .delete(format!(
+            "http://{}:{}/agy/v1beta/files/test-file",
+            proxy.address, proxy.port
+        ))
+        .send()
+        .await
+        .expect("send DELETE passthrough");
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    assert_eq!(seen_method.lock().await.as_deref(), Some("DELETE"));
+
+    let fail_resp = client
+        .post(format!(
+            "http://{}:{}/agy/v1beta/models/gemini-4-argon:generateContent",
+            proxy.address, proxy.port
+        ))
+        .json(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "fail"}]}],
+            "labels": {
+                "cascade_id": "sess-fail",
+                "last_step_index": "9"
+            }
+        }))
+        .send()
+        .await
+        .expect("send failing POST");
+    assert_eq!(fail_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        read_proxy_request_log_row("agy:sess-fail:10"),
+        None,
+        "failed upstream request must not occupy deterministic agy:<cascade>:<step> request_id"
+    );
+
+    service.stop().await.expect("stop proxy service");
+    upstream_handle.abort();
+}
+
+#[tokio::test]
+#[serial]
+async fn agy_hot_switch_rejects_official_and_takeover_accepts_header_auth_or_failover_queue() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let _home = ensure_test_home();
+
+    let db = Arc::new(Database::init().expect("init database"));
+    let mut official = Provider::with_id(
+        "agy-official".to_string(),
+        "Official".to_string(),
+        json!({}),
+        None,
+    );
+    official.category = Some("official".to_string());
+
+    let openai_gw = Provider::with_id(
+        "agy-openai-gw".to_string(),
+        "OpenAI GW".to_string(),
+        json!({
+            "env": {"GEMINI_API_KEY": "sk-oa", "GOOGLE_GEMINI_BASE_URL": "https://oa.test"},
+            "gateway": {
+                "wireProtocol": "openai",
+                "models": ["gpt-5"],
+                "customHeaders": {"X-Env": "staging"}
+            }
+        }),
+        None,
+    );
+    db.save_provider("agy", &official).expect("save official");
+    db.save_provider("agy", &openai_gw).expect("save openai_gw");
+    db.set_current_provider("agy", &openai_gw.id)
+        .expect("set openai_gw current");
+
+    let service = ProxyService::new(db.clone());
+    db.set_app_proxy_preferred_port("agy", 15730)
+        .expect("set agy port");
+    service
+        .set_takeover_for_app("agy", true)
+        .await
+        .expect("enable takeover with openai_gw");
+
+    assert!(
+        service
+            .hot_switch_provider("agy", &official.id)
+            .await
+            .is_err(),
+        "hot_switch_provider must reject official Agy provider while takeover is active"
+    );
+    assert_eq!(
+        db.get_current_provider("agy")
+            .expect("read current")
+            .as_deref(),
+        Some("agy-openai-gw")
+    );
+    assert!(
+        db.get_live_backup("agy")
+            .await
+            .expect("read live backup")
+            .is_some(),
+        "rejected hot switch must preserve live backup"
+    );
+
+    service
+        .set_takeover_for_app("agy", false)
+        .await
+        .expect("disable takeover");
+
+    // Takeover with Official current + auto_failover queue -> substitutes openai_gw and preserves userSettings + backup.
+    let config_path = gateway_config_path();
+    let initial_header_live = json!({
+        "gateway": {
+            "enabled": true,
+            "url": "https://header-auth.test",
+            "wireProtocol": "openai",
+            "customHeaders": {"X-Goog-Api-Key": "header-only-secret"}
+        },
+        "models": {"list": [{"id": "claude-opus-4-6"}]},
+        "userSettings": {"fontSize": 13}
+    });
+    write_test_json(&config_path, &initial_header_live);
+    db.set_current_provider("agy", &official.id)
+        .expect("select official");
+    db.add_to_failover_queue("agy", &openai_gw.id)
+        .expect("queue openai_gw");
+    let mut cfg = db.get_proxy_config_for_app("agy").await.expect("proxy cfg");
+    cfg.enabled = true;
+    cfg.auto_failover_enabled = true;
+    db.update_proxy_config_for_app(cfg)
+        .await
+        .expect("enable auto_failover");
+
+    service
+        .set_takeover_for_app("agy", true)
+        .await
+        .expect("takeover should succeed via failover queue when official is current");
+
+    let live: Value = read_json_file(&config_path).expect("read taken-over config");
+    assert_eq!(
+        live.pointer("/gateway/wireProtocol"),
+        Some(&json!("openai"))
+    );
+    assert_eq!(
+        live.pointer("/models/list/0/modelId"),
+        Some(&json!("gpt-5"))
+    );
+    assert_eq!(live.get("userSettings"), Some(&json!({"fontSize": 13})));
+
+    service
+        .set_takeover_for_app("agy", false)
+        .await
+        .expect("restore takeover");
+    let restored: Value = read_json_file(&config_path).expect("read restored config");
+    assert_eq!(
+        restored.pointer("/gateway/customHeaders/X-Goog-Api-Key"),
+        Some(&json!("header-only-secret"))
+    );
+    assert_eq!(restored.get("userSettings"), Some(&json!({"fontSize": 13})));
+}
+
+#[tokio::test]
+#[serial]
+async fn agy_live_fallback_takeover_accepts_x_goog_api_key_header_and_preserves_models() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let _home = ensure_test_home();
+
+    let db = Arc::new(Database::init().expect("init db"));
+    let config_path = gateway_config_path();
+    let initial_header_live = json!({
+        "gateway": {
+            "enabled": true,
+            "url": "https://header-auth.test",
+            "wireProtocol": "openai",
+            "customHeaders": {"X-Goog-Api-Key": "header-only-secret"}
+        },
+        "models": {"list": [{"id": "claude-opus-4-6"}]},
+        "userSettings": {"fontSize": 13}
+    });
+    write_test_json(&config_path, &initial_header_live);
+
+    let service = ProxyService::new(db);
+    service
+        .set_takeover_for_app("agy", true)
+        .await
+        .expect("takeover should accept live X-Goog-Api-Key without apiKey");
+    let live_fallback: Value = read_json_file(&config_path).expect("read live-fallback config");
+    assert_eq!(
+        live_fallback.pointer("/gateway/wireProtocol"),
+        Some(&json!("openai"))
+    );
+    assert_eq!(
+        live_fallback.pointer("/models/list/0/modelId"),
+        Some(&json!("claude-opus-4-6"))
+    );
+    assert_eq!(
+        live_fallback.get("userSettings"),
+        Some(&json!({"fontSize": 13}))
+    );
+    service
+        .set_takeover_for_app("agy", false)
+        .await
+        .expect("restore live-fallback takeover");
+    let restored: Value = read_json_file(&config_path).expect("read restored config");
+    assert_eq!(restored, initial_header_live);
 }

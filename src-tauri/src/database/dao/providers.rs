@@ -43,6 +43,7 @@ fn mcp_server_eq(a: &McpServer, b: &McpServer) -> bool {
         && a.apps.gemini == b.apps.gemini
         && a.apps.opencode == b.apps.opencode
         && a.apps.hermes == b.apps.hermes
+        && a.apps.agy == b.apps.agy
         && a.description == b.description
         && a.homepage == b.homepage
         && a.docs == b.docs

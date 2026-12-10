@@ -2345,7 +2345,8 @@ fn cache_invalidation_for_action(action: &Action) -> CacheInvalidation {
         | Action::SetProxyAutoFailover { .. }
         | Action::EnableProxyAndAutoFailover { .. }
         | Action::SetOpenClawConfigDir { .. }
-        | Action::SetPiConfigDir { .. } => CacheInvalidation::DataReloaded,
+        | Action::SetPiConfigDir { .. }
+        | Action::SetAgyConfigDir { .. } => CacheInvalidation::DataReloaded,
     }
 }
 
