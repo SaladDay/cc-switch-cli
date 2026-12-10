@@ -67,6 +67,21 @@ pub enum GeminiAuthType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgyWireProtocol {
+    Genai,
+    Openai,
+}
+
+impl AgyWireProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Genai => crate::live::project::agy::WIRE_GENAI,
+            Self::Openai => crate::live::project::agy::WIRE_OPENAI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexWireApi {
     Chat,
     Responses,
@@ -291,6 +306,9 @@ pub enum ProviderAddField {
     GeminiApiKey,
     GeminiBaseUrl,
     GeminiModel,
+    AgyWireProtocol,
+    AgyModels,
+    AgyCaCertPath,
     OpenClawApiProtocol,
     OpenClawUserAgent,
     OpenClawModels,
@@ -623,6 +641,9 @@ pub struct ProviderAddFormState {
     pub gemini_api_key: TextInput,
     pub gemini_base_url: TextInput,
     pub gemini_model: TextInput,
+    pub agy_wire_protocol: AgyWireProtocol,
+    pub agy_models: TextInput,
+    pub agy_ca_cert_path: TextInput,
 
     pub openclaw_user_agent: bool,
     pub openclaw_models: Vec<Value>,

@@ -17,6 +17,13 @@ pub(super) fn apply(
                 patch: patch as &dyn crate::live::patch::LivePatch,
             }],
         ),
+        PreparedLiveWrite::Agy { patch } => (
+            "agy",
+            vec![operation::FileChange {
+                file: LiveFile::private(crate::agy_config::gateway_config_path()),
+                patch: patch as &dyn crate::live::patch::LivePatch,
+            }],
+        ),
         PreparedLiveWrite::Gemini { env, settings } => (
             "gemini",
             vec![
@@ -141,6 +148,12 @@ impl super::ProviderService {
                     settings: empty.settings_patch(),
                 }
             }
+            AppType::Agy => PreparedLiveWrite::Agy {
+                patch: crate::live::project::agy::direct_patch(
+                    None,
+                    &crate::live::project::agy::AgyProjection::default(),
+                ),
+            },
             _ => {
                 return Err(AppError::Config(
                     "Unsupported key-field JSON adapter".into(),
@@ -174,6 +187,12 @@ impl super::ProviderService {
                 PreparedLiveWrite::Gemini {
                     env: projection.env_patch(),
                     settings: projection.settings_patch(),
+                }
+            }
+            AppType::Agy => {
+                let projection = crate::live::project::agy::AgyProjection::of(settings, official);
+                PreparedLiveWrite::Agy {
+                    patch: crate::live::project::agy::direct_patch(None, &projection),
                 }
             }
             _ => {

@@ -30,6 +30,7 @@ impl McpApps {
             AppType::Hermes => self.hermes,
             AppType::OpenClaw => false,
             AppType::Pi => false,
+            AppType::Agy => false,
         }
     }
 
@@ -43,6 +44,7 @@ impl McpApps {
             AppType::Hermes => self.hermes = enabled,
             AppType::OpenClaw => {}
             AppType::Pi => {}
+            AppType::Agy => {}
         }
     }
 
@@ -100,6 +102,7 @@ impl SkillApps {
             AppType::Hermes => self.hermes,
             AppType::OpenClaw => false,
             AppType::Pi => self.pi,
+            AppType::Agy => false,
         }
     }
 
@@ -112,6 +115,7 @@ impl SkillApps {
             AppType::Hermes => self.hermes = enabled,
             AppType::OpenClaw => {}
             AppType::Pi => self.pi = enabled,
+            AppType::Agy => {}
         }
     }
 
@@ -254,6 +258,8 @@ pub struct McpRoot {
     pub openclaw: McpConfig,
     #[serde(skip)]
     pub pi: McpConfig,
+    #[serde(default, skip_serializing_if = "McpConfig::is_empty")]
+    pub agy: McpConfig,
 }
 
 impl Default for McpRoot {
@@ -269,6 +275,7 @@ impl Default for McpRoot {
             hermes: McpConfig::default(),
             openclaw: McpConfig::default(),
             pi: McpConfig::default(),
+            agy: McpConfig::default(),
         }
     }
 }
@@ -297,6 +304,8 @@ pub struct PromptRoot {
     pub openclaw: PromptConfig,
     #[serde(default)]
     pub pi: PromptConfig,
+    #[serde(default)]
+    pub agy: PromptConfig,
 }
 
 use crate::config::{copy_file, get_app_config_dir, get_app_config_path, write_json_file};
@@ -315,6 +324,8 @@ pub enum AppType {
     Hermes,
     OpenClaw,
     Pi,
+    #[cfg_attr(feature = "cli", value(alias = "antigravity"))]
+    Agy,
 }
 
 impl AppType {
@@ -327,6 +338,7 @@ impl AppType {
             AppType::Hermes => "hermes",
             AppType::OpenClaw => "openclaw",
             AppType::Pi => "pi",
+            AppType::Agy => "agy",
         }
     }
 
@@ -350,6 +362,7 @@ impl AppType {
             AppType::Hermes,
             AppType::OpenClaw,
             AppType::Pi,
+            AppType::Agy,
         ]
         .into_iter()
     }
@@ -374,13 +387,14 @@ impl FromStr for AppType {
             "hermes" => Ok(AppType::Hermes),
             "openclaw" => Ok(AppType::OpenClaw),
             "pi" => Ok(AppType::Pi),
+            "agy" | "antigravity" => Ok(AppType::Agy),
             other => Err(AppError::localized(
                 "unsupported_app",
                 format!(
-                    "不支持的应用标识: '{other}'。可选值: claude, codex, gemini, opencode, hermes, openclaw, pi。"
+                    "不支持的应用标识: '{other}'。可选值: claude, codex, gemini, opencode, hermes, openclaw, pi, agy。"
                 ),
                 format!(
-                    "Unsupported app id: '{other}'. Allowed: claude, codex, gemini, opencode, hermes, openclaw, pi."
+                    "Unsupported app id: '{other}'. Allowed: claude, codex, gemini, opencode, hermes, openclaw, pi, agy."
                 ),
             )),
         }
@@ -407,6 +421,9 @@ pub struct CommonConfigSnippets {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openclaw: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy: Option<String>,
 }
 
 impl CommonConfigSnippets {
@@ -419,7 +436,7 @@ impl CommonConfigSnippets {
             AppType::OpenCode => self.opencode.as_ref(),
             AppType::Hermes => self.hermes.as_ref(),
             AppType::OpenClaw => self.openclaw.as_ref(),
-            AppType::Pi => None,
+            AppType::Pi | AppType::Agy => None,
         }
     }
 
@@ -432,7 +449,7 @@ impl CommonConfigSnippets {
             AppType::OpenCode => self.opencode = snippet,
             AppType::Hermes => self.hermes = snippet,
             AppType::OpenClaw => self.openclaw = snippet,
-            AppType::Pi => {}
+            AppType::Pi | AppType::Agy => {}
         }
     }
 }
@@ -476,6 +493,7 @@ impl Default for MultiAppConfig {
         apps.insert("hermes".to_string(), ProviderManager::default());
         apps.insert("openclaw".to_string(), ProviderManager::default());
         apps.insert("pi".to_string(), ProviderManager::default());
+        apps.insert("agy".to_string(), ProviderManager::default());
 
         Self {
             version: 2,
@@ -590,6 +608,13 @@ impl MultiAppConfig {
             updated = true;
         }
 
+        if !config.apps.contains_key("agy") {
+            config
+                .apps
+                .insert("agy".to_string(), ProviderManager::default());
+            updated = true;
+        }
+
         // 执行 MCP 迁移（v3.6.x → v3.7.0）
         let migrated = config.migrate_mcp_to_unified()?;
         if migrated {
@@ -657,6 +682,7 @@ impl MultiAppConfig {
             AppType::Hermes => &self.mcp.hermes,
             AppType::OpenClaw => &self.mcp.openclaw,
             AppType::Pi => &self.mcp.pi,
+            AppType::Agy => &self.mcp.agy,
         }
     }
 
@@ -670,6 +696,7 @@ impl MultiAppConfig {
             AppType::Hermes => &mut self.mcp.hermes,
             AppType::OpenClaw => &mut self.mcp.openclaw,
             AppType::Pi => &mut self.mcp.pi,
+            AppType::Agy => &mut self.mcp.agy,
         }
     }
 
@@ -706,8 +733,7 @@ impl MultiAppConfig {
                 AppType::Gemini => &self.mcp.gemini.servers,
                 AppType::OpenCode => &self.mcp.opencode.servers,
                 AppType::Hermes => &self.mcp.hermes.servers,
-                AppType::OpenClaw => continue,
-                AppType::Pi => continue,
+                AppType::OpenClaw | AppType::Pi | AppType::Agy => continue,
             };
 
             for (id, entry) in old_servers {

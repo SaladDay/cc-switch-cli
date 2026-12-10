@@ -7365,3 +7365,88 @@ fn claude_editor_first_add_commits_pointer_and_compatibility_marker() {
     assert_eq!(live["language"], "chinese");
     assert_eq!(live["env"]["ANTHROPIC_AUTH_TOKEN"], "first-key");
 }
+
+#[test]
+#[serial]
+fn agy_provider_lifecycle_preserves_user_keys_and_official_login_clears_gateway() {
+    let temp_home = TempDir::new().expect("create temp home");
+    let _env = TestEnvGuard::isolated(temp_home.path());
+    std::fs::create_dir_all(crate::agy_config::agy_dir())
+        .expect("create ~/.gemini/antigravity-cli");
+
+    let gateway_path = crate::agy_config::gateway_config_path();
+    std::fs::create_dir_all(gateway_path.parent().expect("config parent")).expect("mkdir config");
+    std::fs::write(
+        &gateway_path,
+        serde_json::to_string_pretty(&json!({
+            "plugins": { "keep": true },
+            "sidecars": ["s1"],
+            "userSettings": { "theme": "dracula" }
+        }))
+        .unwrap(),
+    )
+    .expect("seed config.json");
+
+    let mut config = MultiAppConfig::default();
+    config.ensure_app(&AppType::Agy);
+    let state = state_from_config(config);
+
+    let mut official = Provider::with_id(
+        "agy-official".into(),
+        "Antigravity Official".into(),
+        json!({}),
+        None,
+    );
+    official.category = Some("official".into());
+    ProviderService::add(&state, AppType::Agy, official).expect("add official");
+
+    let mut gateway = Provider::with_id(
+        "agy-gateway".into(),
+        "Relay Gateway".into(),
+        json!({
+            "env": {
+                "GEMINI_API_KEY": "sk-agy-relay",
+                "GOOGLE_GEMINI_BASE_URL": "https://relay.example/v1"
+            },
+            "gateway": {
+                "wireProtocol": "openai",
+                "models": ["claude-opus-4-6"],
+                "defaultModel": "claude-opus-4-6",
+                "caCertPath": "/tmp/relay-ca.pem"
+            }
+        }),
+        None,
+    );
+    gateway.category = Some("custom".into());
+    ProviderService::add(&state, AppType::Agy, gateway.clone()).expect("add gateway");
+    ProviderService::switch(&state, AppType::Agy, "agy-gateway").expect("switch to gateway");
+
+    let live: Value = read_json_file(&gateway_path).expect("read config.json");
+    assert_eq!(live["gateway"]["enabled"], json!(true));
+    assert_eq!(live["gateway"]["url"], json!("https://relay.example"));
+    assert_eq!(live["gateway"]["wireProtocol"], json!("openai"));
+    assert_eq!(live["models"]["defaultModelId"], json!("claude-opus-4-6"));
+    assert_eq!(live["caCertPath"], json!("/tmp/relay-ca.pem"));
+    assert_eq!(live["plugins"], json!({ "keep": true }));
+    assert_eq!(live["sidecars"], json!(["s1"]));
+    assert_eq!(live["userSettings"], json!({ "theme": "dracula" }));
+
+    ProviderService::switch(&state, AppType::Agy, "agy-official").expect("switch to official");
+    let live_official: Value = read_json_file(&gateway_path).expect("read config.json");
+    assert!(live_official.get("gateway").is_none());
+    assert!(live_official.get("models").is_none());
+    assert!(live_official.get("caCertPath").is_none());
+    assert_eq!(live_official["plugins"], json!({ "keep": true }));
+    assert_eq!(live_official["sidecars"], json!(["s1"]));
+    assert_eq!(live_official["userSettings"], json!({ "theme": "dracula" }));
+
+    let mut updated = gateway;
+    updated.name = "Relay Gateway Updated".into();
+    ProviderService::update(&state, AppType::Agy, updated).expect("update gateway");
+    ProviderService::delete(&state, AppType::Agy, "agy-gateway").expect("delete non-current");
+    assert!(state
+        .db
+        .get_provider_by_id("agy-gateway", "agy")
+        .unwrap()
+        .is_none());
+}

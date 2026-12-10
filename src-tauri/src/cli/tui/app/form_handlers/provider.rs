@@ -85,6 +85,14 @@ impl App {
                         texts::tui_toast_provider_add_missing_fields().to_string()
                     },
                 ))
+            } else if matches!(provider.app_type, crate::app_config::AppType::Agy)
+                && provider.gemini_auth_type == GeminiAuthType::ApiKey
+                && provider.gemini_api_key.is_blank()
+            {
+                Some((
+                    ProviderValidationTarget::Main(ProviderAddField::GeminiApiKey),
+                    texts::tui_toast_provider_add_missing_fields().to_string(),
+                ))
             } else if matches!(provider.app_type, crate::app_config::AppType::Pi)
                 && !provider.mode.is_edit()
                 && !crate::pi_config::is_valid_request_url(&provider.current_provider_base_url())
@@ -93,6 +101,14 @@ impl App {
                     ProviderValidationTarget::Main(ProviderAddField::OpenCodeBaseUrl),
                     texts::base_url_empty_error().to_string(),
                 ))
+            } else if matches!(provider.app_type, crate::app_config::AppType::Agy)
+                && provider.gemini_auth_type == GeminiAuthType::ApiKey
+                && provider.gemini_api_key.is_blank()
+            {
+                Some((
+                    ProviderValidationTarget::Main(ProviderAddField::GeminiApiKey),
+                    texts::tui_toast_provider_add_missing_fields().to_string(),
+                ))
             } else if matches!(provider.app_type, crate::app_config::AppType::Pi)
                 && !provider.mode.is_edit()
                 && !crate::openclaw_config::OPENCLAW_API_PROTOCOLS
@@ -100,6 +116,14 @@ impl App {
             {
                 Some((
                     ProviderValidationTarget::Main(ProviderAddField::OpenClawApiProtocol),
+                    texts::tui_toast_provider_add_missing_fields().to_string(),
+                ))
+            } else if matches!(provider.app_type, crate::app_config::AppType::Agy)
+                && provider.gemini_auth_type == GeminiAuthType::ApiKey
+                && provider.gemini_api_key.is_blank()
+            {
+                Some((
+                    ProviderValidationTarget::Main(ProviderAddField::GeminiApiKey),
                     texts::tui_toast_provider_add_missing_fields().to_string(),
                 ))
             } else if matches!(provider.app_type, crate::app_config::AppType::Pi)
@@ -479,6 +503,19 @@ impl App {
                 provider.gemini_auth_type = match provider.gemini_auth_type {
                     GeminiAuthType::OAuth => GeminiAuthType::ApiKey,
                     GeminiAuthType::ApiKey => GeminiAuthType::OAuth,
+                };
+                Action::None
+            }
+            ProviderAddField::AgyWireProtocol => {
+                if !matches!(key.code, KeyCode::Enter) {
+                    return Action::None;
+                }
+                let Some(FormState::ProviderAdd(provider)) = self.form.as_mut() else {
+                    return Action::None;
+                };
+                provider.agy_wire_protocol = match provider.agy_wire_protocol {
+                    form::AgyWireProtocol::Genai => form::AgyWireProtocol::Openai,
+                    form::AgyWireProtocol::Openai => form::AgyWireProtocol::Genai,
                 };
                 Action::None
             }

@@ -29,10 +29,11 @@ pub enum LocalTool {
     Hermes,
     OpenClaw,
     Pi,
+    Agy,
 }
 
 impl LocalTool {
-    pub const ALL: [LocalTool; 7] = [
+    pub const ALL: [LocalTool; 8] = [
         LocalTool::Claude,
         LocalTool::Codex,
         LocalTool::Gemini,
@@ -40,6 +41,7 @@ impl LocalTool {
         LocalTool::Hermes,
         LocalTool::OpenClaw,
         LocalTool::Pi,
+        LocalTool::Agy,
     ];
 
     pub fn all() -> &'static [LocalTool] {
@@ -55,6 +57,7 @@ impl LocalTool {
             LocalTool::Hermes => "Hermes",
             LocalTool::OpenClaw => "OpenClaw",
             LocalTool::Pi => "Pi",
+            LocalTool::Agy => "Antigravity",
         }
     }
 
@@ -67,6 +70,7 @@ impl LocalTool {
             LocalTool::Hermes => "hermes",
             LocalTool::OpenClaw => "openclaw",
             LocalTool::Pi => "pi",
+            LocalTool::Agy => "agy",
         }
     }
 
@@ -79,6 +83,7 @@ impl LocalTool {
             LocalTool::Hermes => &["--version", "version"],
             LocalTool::OpenClaw => &["--version", "version"],
             LocalTool::Pi => &["--version"],
+            LocalTool::Agy => &["--version"],
         }
     }
 
@@ -106,6 +111,7 @@ impl LocalTool {
             AppType::Hermes => LocalTool::Hermes,
             AppType::OpenClaw => LocalTool::OpenClaw,
             AppType::Pi => LocalTool::Pi,
+            AppType::Agy => LocalTool::Agy,
         }
     }
 }
@@ -220,6 +226,9 @@ async fn check_local_environment_progressive_with<F, P, ProbeFuture>(
 }
 
 pub fn check_tool_installed(app_type: &AppType) -> bool {
+    if matches!(app_type, AppType::Agy) {
+        return is_tool_installed("agy") || crate::agy_config::is_agy_installed_on_disk();
+    }
     let tool = LocalTool::from_app_type(app_type);
     is_tool_installed(tool.binary_name())
 }
@@ -859,11 +868,21 @@ mod tests {
 
         assert_eq!(
             display_names,
-            vec!["Claude", "Codex", "Gemini", "OpenCode", "Hermes", "OpenClaw", "Pi"]
+            vec![
+                "Claude",
+                "Codex",
+                "Gemini",
+                "OpenCode",
+                "Hermes",
+                "OpenClaw",
+                "Pi",
+                "Antigravity"
+            ]
         );
         assert_eq!(LocalTool::Hermes.binary_name(), "hermes");
         assert_eq!(LocalTool::OpenClaw.binary_name(), "openclaw");
         assert_eq!(LocalTool::Pi.binary_name(), "pi");
+        assert_eq!(LocalTool::Agy.binary_name(), "agy");
         assert_eq!(LocalTool::Hermes.version_timeout(), Duration::from_secs(10));
         assert_eq!(LocalTool::Claude.version_timeout(), Duration::from_secs(5));
     }

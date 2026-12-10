@@ -149,9 +149,11 @@ impl ProviderType {
                 }
                 ProviderType::Gemini
             }
-            AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => {
-                ProviderType::Codex
-            }
+            AppType::OpenCode
+            | AppType::Hermes
+            | AppType::OpenClaw
+            | AppType::Pi
+            | AppType::Agy => ProviderType::Codex,
         }
     }
 
@@ -203,7 +205,7 @@ pub fn get_adapter(app_type: &AppType) -> Option<Box<dyn ProviderAdapter>> {
         AppType::OpenCode => Box::new(CodexAdapter::new()),
         AppType::Hermes => Box::new(CodexAdapter::new()),
         AppType::OpenClaw => Box::new(CodexAdapter::new()),
-        AppType::Pi => return None,
+        AppType::Pi | AppType::Agy => return None,
     })
 }
 

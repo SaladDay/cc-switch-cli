@@ -8189,3 +8189,62 @@ fn codex_official_managed_account_binding_round_trip() {
     assert!(native["meta"].get("providerType").is_none());
     assert_eq!(native["meta"]["codexOfficial"], true);
 }
+
+#[test]
+fn agy_form_gateway_official_and_sponsor_templates_roundtrip() {
+    let mut official_form = ProviderAddFormState::new(AppType::Agy);
+    official_form.apply_template(
+        template_index_by_label(AppType::Agy, "Antigravity Official"),
+        &[],
+    );
+    assert_eq!(official_form.gemini_auth_type, GeminiAuthType::OAuth);
+    let official_json = official_form.to_provider_json_value();
+    assert_eq!(official_json["category"], "official");
+    assert_eq!(official_json["settingsConfig"], json!({}));
+
+    let mut sponsor_form = ProviderAddFormState::new(AppType::Agy);
+    sponsor_form.apply_template(template_index_by_label(AppType::Agy, "88API"), &[]);
+    assert_eq!(sponsor_form.gemini_auth_type, GeminiAuthType::ApiKey);
+    assert_eq!(sponsor_form.gemini_base_url.value, "https://api.88api.net");
+
+    let mut custom = ProviderAddFormState::new(AppType::Agy);
+    custom.name.set("Relay Agy");
+    custom.id.set("relay-agy");
+    custom.agy_wire_protocol = super::AgyWireProtocol::Openai;
+    custom.gemini_api_key.set("sk-relay-agy");
+    custom.gemini_base_url.set("https://relay.example/v1");
+    custom.gemini_model.set("claude-opus-4-6");
+    custom.agy_models.set("claude-opus-4-6, gemini-3.8-flash");
+    custom.agy_ca_cert_path.set("/etc/ssl/relay.pem");
+
+    let saved = custom.to_provider_json_value();
+    assert!(saved.get("category").is_none());
+    assert_eq!(
+        saved["settingsConfig"],
+        json!({
+            "env": {
+                "GEMINI_API_KEY": "sk-relay-agy",
+                "GOOGLE_GEMINI_BASE_URL": "https://relay.example/v1",
+            },
+            "gateway": {
+                "wireProtocol": "openai",
+                "defaultModel": "claude-opus-4-6",
+                "models": ["claude-opus-4-6", "gemini-3.8-flash"],
+                "caCertPath": "/etc/ssl/relay.pem",
+            }
+        })
+    );
+
+    let provider: Provider = serde_json::from_value(saved).unwrap();
+    let reopened = ProviderAddFormState::from_provider(AppType::Agy, &provider);
+    assert_eq!(reopened.gemini_auth_type, GeminiAuthType::ApiKey);
+    assert_eq!(reopened.agy_wire_protocol, super::AgyWireProtocol::Openai);
+    assert_eq!(reopened.gemini_api_key.value, "sk-relay-agy");
+    assert_eq!(reopened.gemini_base_url.value, "https://relay.example/v1");
+    assert_eq!(reopened.gemini_model.value, "claude-opus-4-6");
+    assert_eq!(
+        reopened.agy_models.value,
+        "claude-opus-4-6, gemini-3.8-flash"
+    );
+    assert_eq!(reopened.agy_ca_cert_path.value, "/etc/ssl/relay.pem");
+}

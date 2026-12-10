@@ -217,7 +217,7 @@ impl McpService {
                 mcp::sync_single_server_to_hermes(cfg, &server.id, &server.server)?;
             }
             AppType::OpenClaw => {}
-            AppType::Pi => {}
+            AppType::Pi | AppType::Agy => {}
         }
         Ok(())
     }
@@ -243,7 +243,7 @@ impl McpService {
             AppType::OpenCode => mcp::remove_server_from_opencode(id)?,
             AppType::Hermes => mcp::remove_server_from_hermes(id)?,
             AppType::OpenClaw => {}
-            AppType::Pi => {}
+            AppType::Pi | AppType::Agy => {}
         }
         Ok(())
     }
@@ -292,7 +292,7 @@ impl McpService {
             AppType::Gemini => mcp::sync_servers_to_gemini(servers),
             AppType::OpenCode => mcp::sync_servers_to_opencode(servers),
             AppType::Hermes => mcp::sync_servers_to_hermes(servers),
-            AppType::OpenClaw | AppType::Pi => Ok(()),
+            AppType::OpenClaw | AppType::Pi | AppType::Agy => Ok(()),
         }
     }
 

@@ -498,9 +498,12 @@ fn prompt_and_apply_provider_api_format(
     match app_type {
         AppType::Claude => prompt_and_apply_claude_api_format(app_type, provider),
         AppType::Codex => prompt_and_apply_codex_api_format(app_type, provider),
-        AppType::Gemini | AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => {
-            Ok(())
-        }
+        AppType::Gemini
+        | AppType::OpenCode
+        | AppType::Hermes
+        | AppType::OpenClaw
+        | AppType::Pi
+        | AppType::Agy => Ok(()),
     }
 }
 
@@ -1463,6 +1466,38 @@ fn build_add_settings_config(
             }
             None => Ok(build_gemini_oauth_settings_config(current)),
         },
+        AppType::Agy => {
+            let api_format =
+                non_empty(args.api_format.clone()).unwrap_or_else(|| "genai".to_string());
+            if !matches!(api_format.as_str(), "genai" | "openai") {
+                return Err(add_invalid_api_format_error(&api_format, "genai|openai"));
+            }
+            match non_empty(args.api_key.clone()) {
+                Some(api_key) => {
+                    let mut env = serde_json::Map::new();
+                    env.insert("GEMINI_API_KEY".to_string(), serde_json::json!(api_key));
+                    if let Some(base_url) = non_empty(args.base_url.clone()).or_else(|| {
+                        gemini_current_env(current, &["GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL"])
+                    }) {
+                        env.insert(
+                            "GOOGLE_GEMINI_BASE_URL".to_string(),
+                            serde_json::json!(base_url),
+                        );
+                    }
+                    let mut gateway = serde_json::Map::new();
+                    gateway.insert("wireProtocol".to_string(), serde_json::json!(api_format));
+                    if let Some(model) = non_empty(args.model.clone()) {
+                        gateway.insert("defaultModel".to_string(), serde_json::json!(model));
+                        gateway.insert("models".to_string(), serde_json::json!([model]));
+                    }
+                    Ok(serde_json::json!({
+                        "env": env,
+                        "gateway": gateway,
+                    }))
+                }
+                None => Ok(serde_json::json!({})),
+            }
+        }
         AppType::Pi => {
             let base_url = non_empty(args.base_url.clone())
                 .ok_or_else(|| add_missing_field_error("--base-url"))?;
@@ -1579,8 +1614,12 @@ fn apply_add_provider_api_format(
             };
             apply_codex_api_format(provider, format);
         }
-        AppType::Gemini | AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => {
-        }
+        AppType::Gemini
+        | AppType::OpenCode
+        | AppType::Hermes
+        | AppType::OpenClaw
+        | AppType::Pi
+        | AppType::Agy => {}
     }
     Ok(())
 }

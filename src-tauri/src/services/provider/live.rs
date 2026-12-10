@@ -29,6 +29,9 @@ pub(super) enum LiveSnapshot {
     OpenCode {
         config: Option<Value>,
     },
+    Agy {
+        config: Option<Value>,
+    },
     Hermes {
         config_source: Option<String>,
     },
@@ -104,6 +107,14 @@ impl LiveSnapshot {
             }
             LiveSnapshot::OpenCode { config } => {
                 let path = crate::opencode_config::get_opencode_config_path();
+                if let Some(value) = config {
+                    write_json_file(&path, value)?;
+                } else if path.exists() {
+                    delete_file(&path)?;
+                }
+            }
+            LiveSnapshot::Agy { config } => {
+                let path = crate::agy_config::gateway_config_path();
                 if let Some(value) = config {
                     write_json_file(&path, value)?;
                 } else if path.exists() {
@@ -200,6 +211,15 @@ pub(super) fn capture_live_snapshot(app_type: &AppType) -> Result<LiveSnapshot, 
         AppType::OpenClaw => {
             let config_source = crate::openclaw_config::read_openclaw_config_source()?;
             Ok(LiveSnapshot::OpenClaw { config_source })
+        }
+        AppType::Agy => {
+            let path = crate::agy_config::gateway_config_path();
+            let config = if path.exists() {
+                Some(crate::config::read_json_file(&path)?)
+            } else {
+                None
+            };
+            Ok(LiveSnapshot::Agy { config })
         }
         AppType::Pi => Err(AppError::Config(
             "Pi providers use the Pi provider service".to_string(),

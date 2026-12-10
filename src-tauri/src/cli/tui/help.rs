@@ -871,6 +871,27 @@ fn provider_field_help(app_type: AppType, field: ProviderAddField) -> HelpConten
                 "Selects whether Gemini uses OAuth or API key auth. Related fields change with the selected auth mode.",
             ),
         ),
+        ProviderAddField::AgyWireProtocol => HelpContent::new(
+            "Wire Protocol",
+            help_lines(
+                "选择 Antigravity 网关协议：genai（Gemini 原生）或 openai（Chat Completions）。",
+                "Selects Antigravity gateway protocol: genai (Gemini native) or openai (Chat Completions).",
+            ),
+        ),
+        ProviderAddField::AgyModels => HelpContent::new(
+            "Models",
+            help_lines(
+                "网关限定发布的模型 ID 列表（逗号分隔）；留空则由网关 /models 自动发现。",
+                "Comma-separated model IDs exposed through the gateway; leave blank for gateway discovery.",
+            ),
+        ),
+        ProviderAddField::AgyCaCertPath => HelpContent::new(
+            "CA Cert Path",
+            help_lines(
+                "可选的自签名 TLS CA 证书路径（留空使用系统默认）。",
+                "Optional custom TLS CA certificate path (leave blank for system defaults).",
+            ),
+        ),
         ProviderAddField::GeminiModel
         | ProviderAddField::OpenCodeModelId
         | ProviderAddField::OpenCodeModelName => HelpContent::new(

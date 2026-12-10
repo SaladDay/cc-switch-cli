@@ -714,7 +714,7 @@ fn provider_comment_credentials<'a>(
                 .and_then(|value| value.get("OPENAI_API_KEY"))
                 .and_then(|value| value.as_str()),
         ),
-        AppType::Gemini => {
+        AppType::Gemini | AppType::Agy => {
             let env = settings.get("env");
             (
                 env.and_then(|value| value.get("GOOGLE_GEMINI_BASE_URL"))

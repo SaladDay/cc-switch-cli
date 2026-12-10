@@ -65,6 +65,7 @@ pub(crate) fn add_form_key_items(
                     ) => texts::tui_key_toggle(),
                     Some(
                         ProviderAddField::GeminiAuthType
+                        | ProviderAddField::AgyWireProtocol
                         | ProviderAddField::CodexPromptCacheRouting
                         | ProviderAddField::OpenClawApiProtocol
                         | ProviderAddField::HermesApiMode,

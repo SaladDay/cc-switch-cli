@@ -152,7 +152,9 @@ pub fn common_snippet_has_effective_config(
             .ok()
             .and_then(|value| value.as_object().cloned())
             .is_some_and(|obj| !obj.is_empty()),
-        AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => false,
+        AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi | AppType::Agy => {
+            false
+        }
     }
 }
 
@@ -215,6 +217,16 @@ pub fn provider_add_template_choices(app_type: &AppType) -> Vec<ProviderAddTempl
             ProviderAddTemplateChoice {
                 template: ProviderAddTemplate::GoogleOauth,
                 label: "Google OAuth",
+            },
+        ],
+        AppType::Agy => vec![
+            ProviderAddTemplateChoice {
+                template: ProviderAddTemplate::Custom,
+                label: "Custom",
+            },
+            ProviderAddTemplateChoice {
+                template: ProviderAddTemplate::GoogleOauth,
+                label: "Antigravity Official",
             },
         ],
         AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => {
@@ -539,7 +551,11 @@ fn build_provider_template_settings_config(
         })),
         ProviderAddTemplate::OpenaiOfficial => build_codex_official_settings_config(None),
         ProviderAddTemplate::Deepseek => Ok(build_codex_deepseek_settings_config()),
-        ProviderAddTemplate::GoogleOauth => Ok(json!({ "env": {} })),
+        ProviderAddTemplate::GoogleOauth => Ok(if matches!(app_type, AppType::Agy) {
+            json!({})
+        } else {
+            json!({ "env": {} })
+        }),
         ProviderAddTemplate::Claudeapi
         | ProviderAddTemplate::Packycode
         | ProviderAddTemplate::Runapi
@@ -596,6 +612,14 @@ fn build_sponsor_template_settings_config(
             "env": {
                 "GOOGLE_GEMINI_BASE_URL": preset.gemini_base_url,
                 "GEMINI_MODEL": GEMINI_DEFAULT_MODEL,
+            }
+        })),
+        AppType::Agy => Ok(json!({
+            "env": {
+                "GOOGLE_GEMINI_BASE_URL": preset.gemini_base_url,
+            },
+            "gateway": {
+                "wireProtocol": crate::live::project::agy::WIRE_GENAI,
             }
         })),
         AppType::OpenCode => {
@@ -758,10 +782,12 @@ pub fn apply_additive_template_field_overrides(
             }
             Ok(updated)
         }
-        AppType::Claude | AppType::Codex | AppType::Gemini => Err(AppError::InvalidInput(format!(
-            "{} does not use additive provider settings",
-            app_type.as_str()
-        ))),
+        AppType::Claude | AppType::Codex | AppType::Gemini | AppType::Agy => {
+            Err(AppError::InvalidInput(format!(
+                "{} does not use additive provider settings",
+                app_type.as_str()
+            )))
+        }
     }
 }
 
@@ -3960,6 +3986,7 @@ pub fn prompt_settings_config(
             }
         }
         AppType::Gemini => prompt_gemini_config(current).map(SettingsConfigPromptResult::new),
+        AppType::Agy => prompt_agy_config(current).map(SettingsConfigPromptResult::new),
         AppType::OpenCode => prompt_opencode_config(current).map(SettingsConfigPromptResult::new),
         AppType::Hermes => prompt_hermes_config(current).map(SettingsConfigPromptResult::new),
         AppType::OpenClaw => prompt_openclaw_config(current).map(SettingsConfigPromptResult::new),
@@ -4457,6 +4484,92 @@ fn prompt_gemini_config(current: Option<&Value>) -> Result<Value, AppError> {
     }
 }
 
+fn prompt_agy_config(current: Option<&Value>) -> Result<Value, AppError> {
+    let official_label = if crate::cli::i18n::is_chinese() {
+        "Antigravity 官方登录"
+    } else {
+        "Antigravity Official"
+    };
+    let gateway_label = texts::generic_api_key();
+    let is_currently_official = current.is_some_and(|v| {
+        v.pointer("/env/GEMINI_API_KEY")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+    });
+    let auth_options = vec![official_label.to_string(), gateway_label.to_string()];
+    let default_index = if is_currently_official { 0 } else { 1 };
+    let selected = Select::new(texts::auth_type_label(), auth_options)
+        .with_starting_cursor(default_index)
+        .prompt()
+        .map_err(|e| AppError::Message(texts::input_failed_error(&e.to_string())))?;
+
+    if selected == official_label {
+        return Ok(json!({}));
+    }
+
+    let current_key = current
+        .and_then(|v| v.pointer("/env/GEMINI_API_KEY"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let api_key = Text::new(texts::gemini_api_key_label())
+        .with_initial_value(current_key)
+        .with_help_message(texts::generic_api_key_help())
+        .prompt()
+        .map_err(|e| AppError::Message(texts::input_failed_error(&e.to_string())))?;
+
+    let current_url = current
+        .and_then(|v| v.pointer("/env/GOOGLE_GEMINI_BASE_URL"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::live::project::agy::GOOGLE_GEMINI_API_URL);
+    let base_url = Text::new(texts::gemini_base_url_label())
+        .with_initial_value(current_url)
+        .with_help_message(texts::gemini_base_url_help())
+        .prompt()
+        .map_err(|e| AppError::Message(texts::input_failed_error(&e.to_string())))?;
+
+    let current_protocol = current
+        .and_then(|v| v.pointer("/gateway/wireProtocol"))
+        .and_then(Value::as_str)
+        .unwrap_or(crate::live::project::agy::WIRE_GENAI);
+    let protocol_options = vec![
+        crate::live::project::agy::WIRE_GENAI,
+        crate::live::project::agy::WIRE_OPENAI,
+    ];
+    let protocol_idx = usize::from(current_protocol == crate::live::project::agy::WIRE_OPENAI);
+    let wire_protocol = Select::new("Wire protocol:", protocol_options)
+        .with_starting_cursor(protocol_idx)
+        .prompt()
+        .map_err(|e| AppError::Message(texts::input_failed_error(&e.to_string())))?;
+
+    let current_model = current
+        .and_then(|v| v.pointer("/gateway/defaultModel"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let default_model = Text::new(&format!("{}:", texts::model_label()))
+        .with_initial_value(current_model)
+        .prompt()
+        .map_err(|e| AppError::Message(texts::input_failed_error(&e.to_string())))?;
+
+    let mut env = serde_json::Map::new();
+    if !api_key.trim().is_empty() {
+        env.insert("GEMINI_API_KEY".into(), json!(api_key.trim()));
+    }
+    if !base_url.trim().is_empty() {
+        env.insert("GOOGLE_GEMINI_BASE_URL".into(), json!(base_url.trim()));
+    }
+    let mut gateway = serde_json::Map::new();
+    gateway.insert("wireProtocol".into(), json!(wire_protocol));
+    if !default_model.trim().is_empty() {
+        gateway.insert("defaultModel".into(), json!(default_model.trim()));
+    }
+
+    Ok(json!({
+        "env": env,
+        "gateway": gateway,
+    }))
+}
+
 /// 收集可选字段
 pub fn prompt_optional_fields(current: Option<&Provider>) -> Result<OptionalFields, AppError> {
     println!("\n{}", texts::optional_fields_config().bright_cyan().bold());
@@ -4725,6 +4838,44 @@ pub fn display_provider_summary(provider: &Provider, app_type: &AppType) {
                 .and_then(Value::as_array)
             {
                 println!("  {}: {}", texts::model_label(), models.len());
+            }
+        }
+        AppType::Agy => {
+            if let Some(api_key) = provider.configured_api_key(app_type) {
+                println!("  {}: {}", texts::api_key_display_label(), api_key);
+            } else {
+                println!(
+                    "  {}: Antigravity Official",
+                    texts::auth_type_label().trim_end_matches(&[':', '：'][..])
+                );
+            }
+            if let Some(base_url) = provider
+                .settings_config
+                .pointer("/env/GOOGLE_GEMINI_BASE_URL")
+                .and_then(Value::as_str)
+            {
+                println!("  {}: {}", texts::base_url_display_label(), base_url);
+            }
+            if let Some(wire) = provider
+                .settings_config
+                .pointer("/gateway/wireProtocol")
+                .and_then(Value::as_str)
+            {
+                println!("  Wire protocol: {wire}");
+            }
+            if let Some(model) = provider
+                .settings_config
+                .pointer("/gateway/defaultModel")
+                .and_then(Value::as_str)
+            {
+                println!("  {}: {}", texts::model_label(), model);
+            }
+            if let Some(models) = provider
+                .settings_config
+                .pointer("/gateway/models")
+                .and_then(Value::as_array)
+            {
+                println!("  Models: {}", models.len());
             }
         }
     }

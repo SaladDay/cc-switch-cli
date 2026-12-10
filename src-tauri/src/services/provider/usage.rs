@@ -515,6 +515,20 @@ impl ProviderService {
                 .and_then(Value::as_str)
                 .ok_or_else(|| AppError::InvalidInput("Pi provider API key is missing".to_string()))
                 .map(str::to_string),
+            AppType::Agy => provider
+                .settings_config
+                .pointer("/env/GEMINI_API_KEY")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    AppError::localized(
+                        "provider.agy.api_key.missing",
+                        "缺少 Antigravity API Key",
+                        "Antigravity API key is missing",
+                    )
+                }),
         }
     }
 
@@ -596,6 +610,14 @@ impl ProviderService {
                 .unwrap_or_default()
                 .to_string()),
             AppType::Pi => crate::pi_config::provider_base_url(&provider.settings_config),
+            AppType::Agy => Ok(provider
+                .settings_config
+                .pointer("/env/GOOGLE_GEMINI_BASE_URL")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(crate::live::project::agy::gateway_url)
+                .unwrap_or_else(|| crate::live::project::agy::GOOGLE_GEMINI_API_URL.to_string())),
         }
     }
 

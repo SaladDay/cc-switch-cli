@@ -156,7 +156,7 @@ impl Provider {
                     .or_else(|| env.get(field.alternate_env_key()))
             }
             AppType::Codex => return self.configured_codex_api_key(),
-            AppType::Gemini => self.settings_config.pointer("/env/GEMINI_API_KEY"),
+            AppType::Gemini | AppType::Agy => self.settings_config.pointer("/env/GEMINI_API_KEY"),
             AppType::OpenCode => self.settings_config.pointer("/options/apiKey"),
             AppType::Hermes => self
                 .settings_config
@@ -270,6 +270,7 @@ impl Provider {
             AppType::Claude => "claude",
             AppType::Codex => "codex",
             AppType::Gemini => "gemini",
+            AppType::Agy => "agy",
             AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => return None,
         };
 
@@ -316,6 +317,7 @@ impl Provider {
                     .is_none_or(|value| value.trim().is_empty());
                 api_key_missing && base_url_missing
             }
+            AppType::Agy => crate::services::provider::agy::is_official_agy(self),
             AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => false,
         };
 

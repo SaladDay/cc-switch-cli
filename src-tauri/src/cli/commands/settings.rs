@@ -530,6 +530,7 @@ fn set_visible_apps_list(apps: Vec<AppType>) -> Result<(), AppError> {
         claude: false,
         codex: false,
         gemini: false,
+        agy: false,
         opencode: false,
         hermes: false,
         openclaw: false,
@@ -914,6 +915,7 @@ mod tests {
             hermes: false,
             openclaw: false,
             pi: false,
+            agy: false,
         })
         .expect("save manual visible apps");
 
@@ -938,6 +940,7 @@ mod tests {
             hermes: false,
             openclaw: false,
             pi: false,
+            agy: false,
         })
         .expect_err("empty visible apps should be rejected");
 
