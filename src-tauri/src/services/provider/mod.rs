@@ -342,7 +342,10 @@ impl PreparedPostCommitAction {
                     | PreparedLiveWrite::Agy { .. }
             ),
             PreparedPostCommitEffect::ProxyLiveBackup { .. } => {
-                matches!(self.action.app_type, AppType::Claude | AppType::Gemini)
+                matches!(
+                    self.action.app_type,
+                    AppType::Claude | AppType::Gemini | AppType::Agy
+                )
             }
         }
     }
@@ -2275,11 +2278,14 @@ impl ProviderService {
         app_type: AppType,
         snippet: Option<String>,
     ) -> Result<(), AppError> {
-        if matches!(app_type, AppType::Claude) {
-            return Err(AppError::Message(crate::t!(
-                "Claude settings are edited in the provider configuration editor; common snippets are retained only for older clients.",
-                "请在供应商配置编辑器中修改 Claude 设置；通用片段仅保留供旧版本读取。"
-            ).to_string()));
+        if matches!(app_type, AppType::Claude | AppType::Agy) {
+            return Err(AppError::Message(
+                crate::t!(
+                    "Settings are edited directly in the provider configuration editor; common snippets are not used for this app.",
+                    "请在供应商配置编辑器中直接修改设置；该应用不使用通用配置片段。"
+                )
+                .to_string(),
+            ));
         }
         let normalized_snippet = snippet.and_then(|value| {
             let trimmed = value.trim();
@@ -2847,6 +2853,13 @@ impl ProviderService {
                 } else {
                     "custom"
                 }
+            } else if matches!(app_type, AppType::Agy)
+                && provider
+                    .settings_config
+                    .as_object()
+                    .is_some_and(|obj| obj.is_empty())
+            {
+                "official"
             } else {
                 "custom"
             }
@@ -3853,9 +3866,24 @@ impl ProviderService {
             AppType::Pi => Err(AppError::Config(
                 "Pi does not support proxy takeover backups".into(),
             )),
-            AppType::Agy => Err(AppError::Config(
-                "Antigravity proxy takeover backups are not enabled yet".into(),
-            )),
+            AppType::Agy => {
+                use crate::live::project::agy::{direct_patch, AgyProjection};
+                let config_path = crate::agy_config::gateway_config_path();
+                let mut live = if config_path.exists() {
+                    read_json_file(&config_path)?
+                } else {
+                    json!({})
+                };
+                if !live.is_object() {
+                    live = json!({});
+                }
+                let target =
+                    AgyProjection::of(&provider.settings_config, agy::is_official_agy(provider));
+                direct_patch(None, &target)
+                    .apply_to(&config_path, &mut live)
+                    .map_err(AppError::from)?;
+                Ok(live)
+            }
         }
     }
 

@@ -5123,3 +5123,43 @@ fn provider_service_sync_current_to_live_keeps_existing_prompt_file_without_acti
         "unmanaged prompt"
     );
 }
+
+#[test]
+fn agy_rejects_common_config_snippet_and_import_default_sets_official_category() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let home = ensure_test_home();
+
+    let agy_cfg_dir = home.join(".gemini").join("config");
+    std::fs::create_dir_all(&agy_cfg_dir).expect("create agy config dir");
+    std::fs::write(
+        agy_cfg_dir.join("config.json"),
+        serde_json::to_string_pretty(&json!({})).unwrap(),
+    )
+    .expect("write empty agy live config.json");
+
+    let mut config = MultiAppConfig::default();
+    config.ensure_app(&AppType::Agy);
+    let state = state_from_config(config);
+
+    let snippet_err =
+        ProviderService::set_common_config_snippet(&state, AppType::Agy, Some("{}".to_string()))
+            .expect_err("Agy must reject common config snippet");
+    assert!(
+        !snippet_err.to_string().is_empty(),
+        "expected non-empty rejection error"
+    );
+
+    assert!(
+        ProviderService::import_default_config(&state, AppType::Agy)
+            .expect("import default config for empty agy live"),
+        "import_default_config should succeed for existing empty config.json"
+    );
+    let imported = state
+        .db
+        .get_provider_by_id("default", AppType::Agy.as_str())
+        .expect("query imported agy default provider")
+        .expect("default provider should exist");
+    assert_eq!(imported.category.as_deref(), Some("official"));
+    assert_eq!(imported.settings_config, json!({}));
+}

@@ -1432,13 +1432,30 @@ pub(crate) fn delete_session_logs_covered_by_proxy_log(
         return Ok(0);
     }
 
+    let fresh_input = crate::services::sql_helpers::fresh_input_tokens(
+        app_type,
+        usage.input_tokens as u64,
+        usage.cache_read_tokens as u64,
+        usage.cache_creation_tokens as u64,
+        if matches!(app_type, "codex" | "gemini" | "agy") {
+            crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_TOTAL
+        } else {
+            crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_FRESH
+        },
+    ) as i64;
+
     conn.execute(
         "DELETE FROM proxy_request_logs
          WHERE COALESCE(data_source, 'proxy') IN ('session_log', 'codex_session', 'gemini_session', 'opencode_session', 'agy_session')
            AND app_type = ?1
            AND status_code >= 200
            AND status_code < 300
-           AND input_tokens = ?3
+           AND (
+               CASE
+                   WHEN COALESCE(data_source, 'proxy') = 'agy_session' THEN input_tokens = ?9
+                   ELSE input_tokens = ?3
+               END
+           )
            AND output_tokens = ?4
            AND cache_read_tokens = ?5
            AND (
@@ -1446,6 +1463,10 @@ pub(crate) fn delete_session_logs_covered_by_proxy_log(
                OR (
                    cache_creation_tokens = 0
                    AND COALESCE(data_source, 'proxy') IN ('codex_session', 'gemini_session', 'opencode_session')
+               )
+               OR (
+                   ?6 = 0
+                   AND COALESCE(data_source, 'proxy') = 'agy_session'
                )
            )
            AND created_at BETWEEN ?7 - ?8 AND ?7 + ?8
@@ -1463,6 +1484,7 @@ pub(crate) fn delete_session_logs_covered_by_proxy_log(
             usage.cache_creation_tokens as i64,
             created_at,
             crate::services::usage_stats::SESSION_PROXY_DEDUP_WINDOW_SECONDS,
+            fresh_input,
         ],
     )
     .map_err(|error| AppError::Database(format!("删除重复 session 用量日志失败: {error}")))

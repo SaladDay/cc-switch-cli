@@ -656,7 +656,7 @@ fn mcp_remote_fields_and_preview_show_the_complete_url() {
     let all = all_text(&render_with_size(
         &app,
         &minimal_data(&app.app_type),
-        160,
+        166,
         40,
     ));
     for visible in ["user:pass", "secret-path", "URL_SECRET", "access_token"] {

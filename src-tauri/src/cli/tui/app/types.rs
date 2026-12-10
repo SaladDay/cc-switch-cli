@@ -4501,6 +4501,7 @@ pub enum TextSubmit {
     SettingsOutboundProxyPassword,
     SettingsOpenClawConfigDir,
     SettingsPiConfigDir,
+    SettingsAgyConfigDir,
     SettingsPreferredEditor,
     PiPromptTemplateCreate,
     PiPromptTemplateRename {

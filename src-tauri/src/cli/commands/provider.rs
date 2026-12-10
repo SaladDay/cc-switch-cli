@@ -1375,6 +1375,26 @@ fn gemini_current_env(current: Option<&serde_json::Value>, keys: &[&str]) -> Opt
     })
 }
 
+fn sync_agy_category_for_settings(
+    app_type: &AppType,
+    current_category: Option<String>,
+    settings_config: &serde_json::Value,
+) -> Option<String> {
+    if !matches!(app_type, AppType::Agy) {
+        return current_category;
+    }
+    let has_gateway_or_env = settings_config
+        .as_object()
+        .is_some_and(|obj| !obj.is_empty());
+    if !has_gateway_or_env {
+        Some("official".to_string())
+    } else if current_category.as_deref() == Some("official") || current_category.is_none() {
+        Some("custom".to_string())
+    } else {
+        current_category
+    }
+}
+
 /// Build a provider's `settings_config` from CLI flags (raw or field mode).
 fn build_add_settings_config(
     app_type: &AppType,
@@ -1467,9 +1487,19 @@ fn build_add_settings_config(
             None => Ok(build_gemini_oauth_settings_config(current)),
         },
         AppType::Agy => {
-            let api_format =
-                non_empty(args.api_format.clone()).unwrap_or_else(|| "genai".to_string());
-            if !matches!(api_format.as_str(), "genai" | "openai") {
+            let current_protocol = current
+                .and_then(|v| v.pointer("/gateway/wireProtocol"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let api_format = non_empty(args.api_format.clone())
+                .or(current_protocol)
+                .unwrap_or_else(|| crate::live::project::agy::WIRE_GENAI.to_string());
+            if !matches!(
+                api_format.as_str(),
+                crate::live::project::agy::WIRE_GENAI | crate::live::project::agy::WIRE_OPENAI
+            ) {
                 return Err(add_invalid_api_format_error(&api_format, "genai|openai"));
             }
             match non_empty(args.api_key.clone()) {
@@ -1484,18 +1514,45 @@ fn build_add_settings_config(
                             serde_json::json!(base_url),
                         );
                     }
-                    let mut gateway = serde_json::Map::new();
+                    let mut gateway = current
+                        .and_then(|v| v.get("gateway"))
+                        .and_then(serde_json::Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
                     gateway.insert("wireProtocol".to_string(), serde_json::json!(api_format));
                     if let Some(model) = non_empty(args.model.clone()) {
                         gateway.insert("defaultModel".to_string(), serde_json::json!(model));
-                        gateway.insert("models".to_string(), serde_json::json!([model]));
+                        crate::live::project::agy::ensure_gateway_models_contain(
+                            &mut gateway,
+                            &model,
+                        );
+                    } else if let Some(default_model) = gateway
+                        .get("defaultModel")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                    {
+                        crate::live::project::agy::ensure_gateway_models_contain(
+                            &mut gateway,
+                            &default_model,
+                        );
                     }
                     Ok(serde_json::json!({
                         "env": env,
                         "gateway": gateway,
                     }))
                 }
-                None => Ok(serde_json::json!({})),
+                None => {
+                    if current.is_some()
+                        || non_empty(args.base_url.clone()).is_some()
+                        || non_empty(args.model.clone()).is_some()
+                        || non_empty(args.api_format.clone()).is_some()
+                    {
+                        return Err(add_missing_field_error("--api-key"));
+                    }
+                    Ok(serde_json::json!({}))
+                }
             }
         }
         AppType::Pi => {
@@ -1686,9 +1743,9 @@ fn add_provider(
         Provider {
             id,
             name,
+            category: sync_agy_category_for_settings(&app_type, None, &settings_config),
             settings_config,
             website_url: non_empty(args.website_url.clone()),
-            category: None,
             created_at: Some(current_timestamp()),
             sort_index: None,
             notes: None,
@@ -1897,9 +1954,13 @@ fn edit_provider(
     let mut updated = Provider {
         id: id.to_string(),
         name: name.trim().to_string(),
+        category: sync_agy_category_for_settings(
+            &app_type,
+            original.category.clone(),
+            &settings_config,
+        ),
         settings_config,
         website_url,
-        category: original.category.clone(),
         created_at: original.created_at,
         sort_index: optional.sort_index,
         notes: optional.notes,
@@ -2153,9 +2214,13 @@ fn duplicate_provider_interactive(
     let mut copied = Provider {
         id: draft.id.clone(),
         name: name.trim().to_string(),
+        category: sync_agy_category_for_settings(
+            &app_type,
+            source.category.clone(),
+            &settings_config,
+        ),
         settings_config,
         website_url,
-        category: source.category.clone(),
         created_at: None,
         sort_index: optional.sort_index,
         notes: optional.notes,

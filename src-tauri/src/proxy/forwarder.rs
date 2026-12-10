@@ -499,9 +499,37 @@ impl RequestForwarder {
         options: ForwardOptions,
         rectifier_config: RectifierConfig,
     ) -> Result<ForwardedResponse<BufferedResponse>, ForwardFailure> {
-        self.forward_buffered_response_inner(
+        self.forward_buffered_method_detailed(
             app_type,
             reqwest::Method::POST,
+            endpoint,
+            body,
+            headers,
+            providers,
+            options,
+            rectifier_config,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwarding requires HTTP method, request, provider, and retry options"
+    )]
+    pub async fn forward_buffered_method_detailed(
+        &self,
+        app_type: &AppType,
+        method: reqwest::Method,
+        endpoint: &str,
+        body: Value,
+        headers: &HeaderMap,
+        providers: Vec<Provider>,
+        options: ForwardOptions,
+        rectifier_config: RectifierConfig,
+    ) -> Result<ForwardedResponse<BufferedResponse>, ForwardFailure> {
+        self.forward_buffered_response_inner(
+            app_type,
+            method,
             endpoint,
             body,
             headers,

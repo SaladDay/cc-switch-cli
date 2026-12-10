@@ -856,7 +856,7 @@ impl ProviderAddFormState {
                 self.gemini_base_url.set(preset.gemini_base_url);
                 self.gemini_model.set(GEMINI_DEFAULT_MODEL);
                 self.agy_wire_protocol = AgyWireProtocol::Genai;
-                self.agy_models.set("");
+                self.agy_models.set(GEMINI_DEFAULT_MODEL);
                 self.agy_ca_cert_path.set("");
             }
             AppType::OpenCode => {

@@ -251,7 +251,7 @@ pub(super) fn set_pi_config_dir(
     ctx: &mut RuntimeActionContext<'_>,
     path: Option<String>,
 ) -> Result<(), AppError> {
-    let path = validate_pi_config_dir(path)?;
+    let path = validate_override_config_dir("Pi", path)?;
     let mut settings = crate::settings::get_settings();
     settings.pi_config_dir = path;
     crate::settings::update_settings(settings)?;
@@ -277,7 +277,30 @@ pub(super) fn set_pi_config_dir(
     Ok(())
 }
 
-fn validate_pi_config_dir(path: Option<String>) -> Result<Option<String>, AppError> {
+pub(super) fn set_agy_config_dir(
+    ctx: &mut RuntimeActionContext<'_>,
+    path: Option<String>,
+) -> Result<(), AppError> {
+    let path = validate_override_config_dir("Antigravity", path)?;
+    let mut settings = crate::settings::get_settings();
+    settings.agy_config_dir = path;
+    crate::settings::update_settings(settings)?;
+
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
+    ctx.app.push_toast(
+        texts::tui_toast_agy_config_dir_saved(),
+        super::super::app::ToastKind::Success,
+    );
+
+    Ok(())
+}
+
+fn validate_override_config_dir(
+    label: &str,
+    path: Option<String>,
+) -> Result<Option<String>, AppError> {
     let path = path
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
@@ -285,12 +308,17 @@ fn validate_pi_config_dir(path: Option<String>) -> Result<Option<String>, AppErr
         let resolved = crate::settings::resolve_override_path(raw);
         if !resolved.is_absolute() {
             return Err(AppError::InvalidInput(format!(
-                "Pi config directory must resolve to an absolute path: {}",
+                "{label} config directory must resolve to an absolute path: {}",
                 resolved.display()
             )));
         }
     }
     Ok(path)
+}
+
+#[cfg(test)]
+fn validate_pi_config_dir(path: Option<String>) -> Result<Option<String>, AppError> {
+    validate_override_config_dir("Pi", path)
 }
 
 #[cfg(test)]

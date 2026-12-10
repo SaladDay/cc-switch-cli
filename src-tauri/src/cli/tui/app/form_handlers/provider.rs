@@ -101,14 +101,6 @@ impl App {
                     ProviderValidationTarget::Main(ProviderAddField::OpenCodeBaseUrl),
                     texts::base_url_empty_error().to_string(),
                 ))
-            } else if matches!(provider.app_type, crate::app_config::AppType::Agy)
-                && provider.gemini_auth_type == GeminiAuthType::ApiKey
-                && provider.gemini_api_key.is_blank()
-            {
-                Some((
-                    ProviderValidationTarget::Main(ProviderAddField::GeminiApiKey),
-                    texts::tui_toast_provider_add_missing_fields().to_string(),
-                ))
             } else if matches!(provider.app_type, crate::app_config::AppType::Pi)
                 && !provider.mode.is_edit()
                 && !crate::openclaw_config::OPENCLAW_API_PROTOCOLS
@@ -116,14 +108,6 @@ impl App {
             {
                 Some((
                     ProviderValidationTarget::Main(ProviderAddField::OpenClawApiProtocol),
-                    texts::tui_toast_provider_add_missing_fields().to_string(),
-                ))
-            } else if matches!(provider.app_type, crate::app_config::AppType::Agy)
-                && provider.gemini_auth_type == GeminiAuthType::ApiKey
-                && provider.gemini_api_key.is_blank()
-            {
-                Some((
-                    ProviderValidationTarget::Main(ProviderAddField::GeminiApiKey),
                     texts::tui_toast_provider_add_missing_fields().to_string(),
                 ))
             } else if matches!(provider.app_type, crate::app_config::AppType::Pi)

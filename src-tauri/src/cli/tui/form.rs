@@ -518,6 +518,7 @@ pub enum McpAddField {
     AppGemini,
     AppOpenCode,
     AppHermes,
+    AppAgy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

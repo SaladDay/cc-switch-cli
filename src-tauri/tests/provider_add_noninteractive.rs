@@ -925,3 +925,53 @@ fn add_official_template_rejects_field_overrides() {
         "error should reject overrides on official templates: {err}"
     );
 }
+
+#[test]
+#[serial]
+fn add_agy_requires_api_key_with_gateway_flags_and_preserves_88api_models() {
+    let _guard = lock_test_mutex();
+    prepare_empty_state();
+
+    let err = run_add(
+        Some("AgyMissingKey"),
+        AppType::Agy,
+        AddOpts {
+            base_url: Some("https://relay.example/v1".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect_err("gateway flags without --api-key must fail rather than create Official");
+    assert!(
+        err.to_string().contains("--api-key"),
+        "expected missing --api-key error, got: {err}"
+    );
+
+    run_add(Some("AgyOfficial"), AppType::Agy, AddOpts::default())
+        .expect("agy official add without flags should succeed");
+    let official = saved_provider(AppType::Agy, "agyofficial");
+    assert_eq!(official.category.as_deref(), Some("official"));
+    assert_eq!(official.settings_config, serde_json::json!({}));
+
+    run_add(
+        Some("Agy88"),
+        AppType::Agy,
+        AddOpts {
+            template: Some(ProviderAddTemplate::Api88),
+            api_key: Some("sk-88-test".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("88api template add with --api-key should succeed");
+    let p88 = saved_provider(AppType::Agy, "agy88");
+    assert_eq!(
+        p88.settings_config["env"]["GEMINI_API_KEY"],
+        serde_json::json!("sk-88-test")
+    );
+    assert!(
+        p88.settings_config["gateway"]["models"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "88api template should preserve preset gateway.models: {}",
+        p88.settings_config
+    );
+}

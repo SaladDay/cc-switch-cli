@@ -42,6 +42,27 @@ pub const GOOG_API_KEY_HEADER: &str = "x-goog-api-key";
 /// 分开，两个应用的路由互不影响。
 pub const PROXY_PREFIX: &str = "/agy";
 
+/// 保证 `gateway.models` 在设置了非空模型时包含该模型名，避免网关下拉框遗漏默认模型。
+pub(crate) fn ensure_gateway_models_contain(gateway: &mut Map<String, Value>, model: &str) {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match gateway.get_mut("models").and_then(Value::as_array_mut) {
+        Some(models) => {
+            if !models
+                .iter()
+                .any(|entry| entry.as_str().map(str::trim) == Some(trimmed))
+            {
+                models.push(Value::String(trimmed.to_string()));
+            }
+        }
+        None => {
+            gateway.insert("models".to_string(), json!([trimmed]));
+        }
+    }
+}
+
 /// 推理强度变体能用的档位，按强弱排。openai 协议原样写进 `reasoning_effort`（DeepSeek 实测
 /// 都认）；genai 的 `thinkingLevel` 最高到 `XHIGH`（Gemini 4 Hydrogen / Neon），没有 `max`。
 /// agy 自己的 `--effort` 只到 high。

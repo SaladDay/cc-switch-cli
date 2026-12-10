@@ -232,10 +232,14 @@ async fn insert_request_log(
         lookup_model_pricing(state.db.as_ref(), pricing_model).as_ref(),
         pricing_config.cost_multiplier,
     );
-    let request_id = context
-        .usage_request_id
-        .clone()
-        .unwrap_or_else(|| usage.dedup_request_id());
+    let request_id = if (200..300).contains(&status_code) {
+        context
+            .usage_request_id
+            .clone()
+            .unwrap_or_else(|| usage.dedup_request_id())
+    } else {
+        usage.dedup_request_id()
+    };
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)

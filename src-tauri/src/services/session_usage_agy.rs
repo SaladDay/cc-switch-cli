@@ -20,6 +20,7 @@ use crate::services::session_usage::{
     cached_model_pricing, metadata_modified_nanos, PricingCache, SessionSyncResult,
 };
 use crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_FRESH;
+use crate::services::usage_stats::{has_matching_proxy_usage_log, DedupKey};
 use crate::session_manager::providers::agy::{self, model_from_settings_change};
 
 const APP_TYPE: &str = "agy";
@@ -267,6 +268,29 @@ fn import_transcript_records(
             continue;
         }
 
+        let raw_display = known_model(row)
+            .map(str::to_string)
+            .or_else(|| model_by_step.get(&step).cloned())
+            .unwrap_or_else(|| UNKNOWN_MODEL.to_string());
+        let model_id = model_id_of(&raw_display);
+        let model = crate::live::project::agy::split_effort_marker(&model_id)
+            .map_or_else(|| model_id.clone(), |(base, _)| base.to_string());
+        let created_at = agy::timestamp(row).unwrap_or(0) / 1000;
+
+        let dedup_key = DedupKey {
+            app_type: APP_TYPE,
+            model: &model,
+            input_tokens: u32::try_from(input).unwrap_or(u32::MAX),
+            output_tokens: u32::try_from(output).unwrap_or(u32::MAX),
+            cache_read_tokens: u32::try_from(cache).unwrap_or(u32::MAX),
+            cache_creation_tokens: u32::try_from(write).unwrap_or(u32::MAX),
+            created_at,
+        };
+        if has_matching_proxy_usage_log(&tx, &dedup_key)? {
+            skipped += 1;
+            continue;
+        }
+
         // Persist tombstone before inserting so pruned history is never resurrected.
         let fresh = tx
             .prepare_cached(
@@ -275,18 +299,9 @@ fn import_transcript_records(
             )?
             .execute(params![DATA_SOURCE, &request_id])?;
 
-        let raw_display = known_model(row)
-            .map(str::to_string)
-            .or_else(|| model_by_step.get(&step).cloned())
-            .unwrap_or_else(|| UNKNOWN_MODEL.to_string());
-        let model_id = model_id_of(&raw_display);
-        let model = crate::live::project::agy::split_effort_marker(&model_id)
-            .map_or_else(|| model_id.clone(), |(base, _)| base.to_string());
-
         let (pricing_model_opt, [input_cost, output_cost, cache_cost, write_cost, total_cost]) =
             calculate_fresh_costs(&tx, pricing_cache, &model, tokens);
         let pricing_model = pricing_model_opt.as_deref().unwrap_or("");
-        let created_at = agy::timestamp(row).unwrap_or(0) / 1000;
 
         if fresh == 0 {
             let changed = tx
@@ -561,6 +576,43 @@ mod tests {
             (provider_id.as_str(), data_source.as_str(), input_tokens),
             ("relay-1", "proxy", 999)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn skips_existing_proxy_row_matched_by_cross_source_dedup() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let created_at_str = "2026-04-01T10:00:00Z";
+        let created_at_ts = chrono::DateTime::parse_from_rfc3339(created_at_str)
+            .expect("valid timestamp")
+            .timestamp();
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs
+                 (request_id, provider_id, app_type, model, request_model,
+                  input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                  input_token_semantics, input_cost_usd, output_cost_usd,
+                  cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
+                  latency_ms, status_code, created_at, data_source)
+                 VALUES ('uuid-proxy-1', 'local', 'agy', 'gemini-3.8-flash', 'gemini-3.8-flash',
+                         120, 10, 20, 0, 1, '0', '0', '0', '0', '0', 120, 200, ?1, 'proxy')",
+                [created_at_ts],
+            )?;
+        }
+
+        let rows = vec![json!({
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.8-flash",
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "cache_read_tokens": 20,
+            "created_at": created_at_str
+        })];
+        let (imported, skipped) = import_records_for_test(&db, "sess-cross", &rows)?;
+        assert_eq!((imported, skipped), (0, 1));
         Ok(())
     }
 }

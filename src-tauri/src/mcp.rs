@@ -1885,6 +1885,16 @@ enum AgyMcpChange<'a> {
     Remove,
 }
 
+pub(crate) fn validate_agy_mcp_entry(spec: &Value) -> Result<(), AppError> {
+    if spec.get("type").and_then(Value::as_str) == Some("sse") {
+        return Err(AppError::McpValidation(
+            "Antigravity supports stdio and streamable HTTP, not SSE".to_string(),
+        ));
+    }
+    let unified = agy_unified_spec(spec);
+    validate_server_spec(&unified)
+}
+
 fn apply_agy_mcp_entry(
     servers: &mut serde_json::Map<String, Value>,
     id: &str,
@@ -1892,13 +1902,8 @@ fn apply_agy_mcp_entry(
 ) -> Result<(), AppError> {
     match change {
         AgyMcpChange::Upsert(spec) => {
-            if spec.get("type").and_then(Value::as_str) == Some("sse") {
-                return Err(AppError::McpValidation(
-                    "Antigravity supports stdio and streamable HTTP, not SSE".to_string(),
-                ));
-            }
+            validate_agy_mcp_entry(spec)?;
             let unified = agy_unified_spec(spec);
-            validate_server_spec(&unified)?;
             let mut merged = servers.get(id).cloned().unwrap_or_else(|| json!({}));
             let object = merged
                 .as_object_mut()

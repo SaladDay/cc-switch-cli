@@ -4558,10 +4558,18 @@ fn prompt_agy_config(current: Option<&Value>) -> Result<Value, AppError> {
     if !base_url.trim().is_empty() {
         env.insert("GOOGLE_GEMINI_BASE_URL".into(), json!(base_url.trim()));
     }
-    let mut gateway = serde_json::Map::new();
+    let mut gateway = current
+        .and_then(|v| v.get("gateway"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     gateway.insert("wireProtocol".into(), json!(wire_protocol));
     if !default_model.trim().is_empty() {
-        gateway.insert("defaultModel".into(), json!(default_model.trim()));
+        let model = default_model.trim();
+        gateway.insert("defaultModel".into(), json!(model));
+        crate::live::project::agy::ensure_gateway_models_contain(&mut gateway, model);
+    } else {
+        gateway.remove("defaultModel");
     }
 
     Ok(json!({

@@ -60,6 +60,7 @@ pub(super) fn set_apps(
         AppType::Gemini,
         AppType::OpenCode,
         AppType::Hermes,
+        AppType::Agy,
     ] {
         let next_enabled = apps.is_enabled_for(&app_type);
         if before.is_enabled_for(&app_type) == next_enabled {

@@ -493,6 +493,15 @@ impl App {
                 };
                 Action::SetPiConfigDir { path }
             }
+            TextSubmit::SettingsAgyConfigDir => {
+                let trimmed = raw.trim().to_string();
+                let path = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+                Action::SetAgyConfigDir { path }
+            }
             TextSubmit::SettingsPreferredEditor => {
                 let trimmed = raw.trim().to_string();
                 let command = if trimmed.is_empty() {

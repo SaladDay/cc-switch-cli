@@ -510,6 +510,10 @@ fn mix_summary_db_into_fingerprint(
             target,
             &base.join("conversation_summaries.db"),
         )?;
+        cache::mix_sibling_into_fingerprint_strict(
+            target,
+            &base.join("conversation_summaries.db-wal"),
+        )?;
     }
     Ok(())
 }
@@ -1018,5 +1022,37 @@ mod tests {
 
         let out_err = delete_session("ext-3", &outside).expect_err("outside rejected");
         assert!(out_err.contains("outside provider root"));
+    }
+
+    #[test]
+    fn summary_db_wal_change_updates_fingerprint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let brain = tmp.path().join("brain");
+        fs::create_dir_all(&brain).unwrap();
+        let db_path = tmp.path().join("conversation_summaries.db");
+        let wal_path = tmp.path().join("conversation_summaries.db-wal");
+        fs::write(&db_path, b"db").unwrap();
+        fs::write(&wal_path, b"wal-v1").unwrap();
+
+        let mut target_a = FileScanTarget {
+            path: brain.join("conv-1.jsonl"),
+            source_mtime_ns: 0,
+            mtime_ns: 0,
+            size: 0,
+        };
+        mix_summary_db_into_fingerprint(&mut target_a, &brain).unwrap();
+
+        fs::write(&wal_path, b"wal-v2-longer").unwrap();
+        let mut target_b = FileScanTarget {
+            path: brain.join("conv-1.jsonl"),
+            source_mtime_ns: 0,
+            mtime_ns: 0,
+            size: 0,
+        };
+        mix_summary_db_into_fingerprint(&mut target_b, &brain).unwrap();
+        assert_ne!(
+            (target_a.mtime_ns, target_a.size),
+            (target_b.mtime_ns, target_b.size)
+        );
     }
 }

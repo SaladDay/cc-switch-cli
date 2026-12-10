@@ -397,6 +397,7 @@ fn show_settings(json_output: bool) -> Result<(), AppError> {
             "hasCodexHistoryUnifyBackup": crate::codex_history_migration::has_codex_official_history_unify_backup(),
             "openclawConfigDir": settings.openclaw_config_dir,
             "piConfigDir": settings.pi_config_dir,
+            "agyConfigDir": settings.agy_config_dir,
             "preferredEditor": settings.preferred_editor,
         });
         println!(
@@ -435,6 +436,10 @@ fn show_settings(json_output: bool) -> Result<(), AppError> {
     println!(
         "Pi config dir: {}",
         settings.pi_config_dir.as_deref().unwrap_or("(default)")
+    );
+    println!(
+        "Antigravity config dir: {}",
+        settings.agy_config_dir.as_deref().unwrap_or("(default)")
     );
     println!(
         "Preferred editor: {}",

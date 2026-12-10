@@ -308,6 +308,7 @@ pub async fn handle_agy(
 
     if genai && method == axum::http::Method::GET && path == "/v1beta/models" {
         if let Some(list) = agy_project::genai_model_list(&providers[0].settings_config) {
+            state.record_request_success().await;
             return Json(list).into_response();
         }
     }
@@ -352,7 +353,10 @@ pub async fn handle_agy(
         .then(|| agy_provider::session_usage_id(&path, &body))
         .flatten();
     let skip_success_logging = !genai;
-    let is_stream = request_is_streaming(&context.app_type, &endpoint, &body);
+    let is_stream = !matches!(
+        method,
+        axum::http::Method::DELETE | axum::http::Method::HEAD
+    ) && request_is_streaming(&context.app_type, &endpoint, &body);
     let options = if is_stream {
         ForwardOptions {
             max_retries: context.app_proxy.max_retries,
@@ -444,9 +448,12 @@ pub async fn handle_agy(
         .await;
     }
 
+    let upstream_method =
+        reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST);
     let forward_result = match forwarder
-        .forward_buffered_response_detailed(
+        .forward_buffered_method_detailed(
             &context.app_type,
+            upstream_method,
             &endpoint,
             body,
             &headers,
