@@ -28,6 +28,7 @@ pub(super) fn render_skills_installed(
         Cell::from(crate::app_config::AppType::OpenCode.as_str()),
         Cell::from(crate::app_config::AppType::Hermes.as_str()),
         Cell::from(crate::app_config::AppType::Pi.as_str()),
+        Cell::from(crate::app_config::AppType::Agy.as_str()),
     ])
     .style(Style::default().fg(theme.dim).add_modifier(Modifier::BOLD));
 
@@ -46,18 +47,20 @@ pub(super) fn render_skills_installed(
             Cell::from(skill_marker(skill.apps.opencode)),
             Cell::from(skill_marker(skill.apps.hermes)),
             Cell::from(skill_marker(skill.apps.pi)),
+            Cell::from(skill_marker(skill.apps.agy)),
         ])
     });
 
     let table = Table::new(
         rows,
         [
-            Constraint::Percentage(50),
+            Constraint::Percentage(46),
             Constraint::Length(8),
             Constraint::Length(8),
             Constraint::Length(8),
             Constraint::Length(10),
             Constraint::Length(8),
+            Constraint::Length(5),
             Constraint::Length(5),
         ],
     )
@@ -114,6 +117,7 @@ fn installed_summary(app: &App, data: &UiData) -> String {
         .filter(|s| s.apps.hermes)
         .count();
     let enabled_pi = data.skills.installed.iter().filter(|s| s.apps.pi).count();
+    let enabled_agy = data.skills.installed.iter().filter(|s| s.apps.agy).count();
 
     let counts = texts::tui_skills_installed_counts(
         enabled_claude,
@@ -122,6 +126,7 @@ fn installed_summary(app: &App, data: &UiData) -> String {
         enabled_opencode,
         enabled_hermes,
         enabled_pi,
+        enabled_agy,
     );
     if app.skill_updates.is_empty() {
         counts

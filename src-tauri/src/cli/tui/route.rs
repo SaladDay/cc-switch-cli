@@ -108,9 +108,12 @@ impl NavItem {
         NavItem::Exit,
     ];
 
-    pub const AGY_ALL: [NavItem; 6] = [
+    pub const AGY_ALL: [NavItem; 9] = [
         NavItem::Main,
         NavItem::Providers,
+        NavItem::Mcp,
+        NavItem::Skills,
+        NavItem::Prompts,
         NavItem::Usage,
         NavItem::Config,
         NavItem::Settings,

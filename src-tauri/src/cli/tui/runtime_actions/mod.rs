@@ -100,6 +100,12 @@ fn normalize_route_for_app(app_type: &AppType, route: &super::route::Route) -> s
             | super::route::Route::UsageLogs
             | super::route::Route::UsageLogDetail { .. }
             | super::route::Route::Pricing
+            | super::route::Route::Mcp
+            | super::route::Route::Prompts
+            | super::route::Route::Skills
+            | super::route::Route::SkillsDiscover
+            | super::route::Route::SkillsRepos
+            | super::route::Route::SkillDetail { .. }
             | super::route::Route::Config
             | super::route::Route::ConfigCloudSync
             | super::route::Route::ConfigWebDav

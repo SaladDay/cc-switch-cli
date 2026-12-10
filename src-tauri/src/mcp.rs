@@ -366,6 +366,7 @@ where
         AppType::OpenCode => "OpenCode",
         AppType::Codex => "Codex",
         AppType::Hermes => "Hermes",
+        AppType::Agy => "Antigravity",
         _ => app_type.as_str(),
     };
 
@@ -639,6 +640,7 @@ pub fn import_from_codex(config: &mut MultiAppConfig) -> Result<usize, AppError>
                             gemini: false,
                             opencode: false,
                             hermes: false,
+                            agy: false,
                         },
                         description: None,
                         homepage: None,
@@ -1801,6 +1803,7 @@ pub fn import_from_hermes(config: &mut MultiAppConfig) -> Result<usize, AppError
                         gemini: false,
                         opencode: false,
                         hermes: true,
+                        agy: false,
                     },
                     description: None,
                     homepage: None,
@@ -1819,6 +1822,233 @@ pub fn import_from_hermes(config: &mut MultiAppConfig) -> Result<usize, AppError
             errors.len(),
             errors
         );
+    }
+
+    Ok(changed)
+}
+
+// ============================================================================
+// Antigravity MCP sync / remove / import (`~/.gemini/config/mcp_config.json`)
+// ============================================================================
+
+const AGY_MCP_TRANSPORT_FIELDS: [&str; 6] = ["command", "args", "env", "url", "headers", "type"];
+
+fn agy_mcp_config_path() -> std::path::PathBuf {
+    crate::agy_config::customizations_dir().join("mcp_config.json")
+}
+
+fn read_agy_mcp_doc(path: &std::path::Path) -> Result<Value, AppError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({ "mcpServers": {} }))
+        }
+        Err(e) => return Err(AppError::io(path, e)),
+    };
+    // Antigravity may create an empty 0-byte mcp_config.json on first run.
+    if text.trim().is_empty() {
+        return Ok(json!({ "mcpServers": {} }));
+    }
+    let value: Value = serde_json::from_str(&text).map_err(|e| AppError::json(path, e))?;
+    if !value.is_object() || value.get("mcpServers").is_some_and(|v| !v.is_object()) {
+        return Err(AppError::Config(
+            "Antigravity mcp_config.json must be a JSON object with an object `mcpServers` field"
+                .to_string(),
+        ));
+    }
+    Ok(value)
+}
+
+fn agy_unified_spec(native: &Value) -> Value {
+    let mut spec = native.clone();
+    if let Some(url) = spec.get("serverUrl").cloned() {
+        if spec.get("url").is_none() {
+            spec["url"] = url;
+        }
+        if let Some(obj) = spec.as_object_mut() {
+            obj.remove("serverUrl");
+        }
+    }
+    if spec["type"] == "streamable-http"
+        || (spec.is_object() && spec.get("type").is_none() && spec.get("url").is_some())
+    {
+        spec["type"] = json!("http");
+    } else if spec.is_object() && spec.get("type").is_none() && spec.get("command").is_some() {
+        spec["type"] = json!("stdio");
+    }
+    spec
+}
+
+#[derive(Clone, Copy)]
+enum AgyMcpChange<'a> {
+    Upsert(&'a Value),
+    Remove,
+}
+
+fn apply_agy_mcp_entry(
+    servers: &mut serde_json::Map<String, Value>,
+    id: &str,
+    change: AgyMcpChange<'_>,
+) -> Result<(), AppError> {
+    match change {
+        AgyMcpChange::Upsert(spec) => {
+            if spec.get("type").and_then(Value::as_str) == Some("sse") {
+                return Err(AppError::McpValidation(
+                    "Antigravity supports stdio and streamable HTTP, not SSE".to_string(),
+                ));
+            }
+            let unified = agy_unified_spec(spec);
+            validate_server_spec(&unified)?;
+            let mut merged = servers.get(id).cloned().unwrap_or_else(|| json!({}));
+            let object = merged
+                .as_object_mut()
+                .ok_or_else(|| AppError::Config(format!("Invalid Antigravity MCP entry '{id}'")))?;
+            for field in AGY_MCP_TRANSPORT_FIELDS {
+                object.remove(field);
+            }
+            if let Some(unified_obj) = unified.as_object() {
+                object.extend(unified_obj.clone());
+            }
+            object.remove("enabled");
+            object.remove("serverUrl");
+            object.remove("type");
+            object.insert("disabled".into(), json!(false));
+            servers.insert(id.to_string(), merged);
+        }
+        AgyMcpChange::Remove => {
+            servers.remove(id);
+        }
+    }
+    Ok(())
+}
+
+fn write_agy_mcp_doc(path: &std::path::Path, document: &Value) -> Result<(), AppError> {
+    let serialized = serde_json::to_string_pretty(document)
+        .map_err(|e| AppError::Config(format!("Failed to serialize Antigravity MCP JSON: {e}")))?;
+    crate::config::atomic_write_private(path, serialized.as_bytes())
+}
+
+pub fn sync_single_server_to_agy(
+    _config: &MultiAppConfig,
+    id: &str,
+    server_spec: &Value,
+) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::Agy) {
+        return Ok(());
+    }
+    let path = agy_mcp_config_path();
+    let mut document = read_agy_mcp_doc(&path)?;
+    if document.get("mcpServers").is_none() {
+        document["mcpServers"] = json!({});
+    }
+    let servers = document["mcpServers"]
+        .as_object_mut()
+        .ok_or_else(|| AppError::Config("Invalid Antigravity mcpServers object".into()))?;
+    apply_agy_mcp_entry(servers, id, AgyMcpChange::Upsert(server_spec))?;
+    write_agy_mcp_doc(&path, &document)
+}
+
+pub fn remove_server_from_agy(id: &str) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::Agy) {
+        return Ok(());
+    }
+    let path = agy_mcp_config_path();
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut document = read_agy_mcp_doc(&path)?;
+    if let Some(servers) = document
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+    {
+        if servers.remove(id).is_some() {
+            write_agy_mcp_doc(&path, &document)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn sync_servers_to_agy(servers: &HashMap<String, McpServer>) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::Agy) {
+        return Ok(());
+    }
+    let path = agy_mcp_config_path();
+    let mut document = read_agy_mcp_doc(&path)?;
+    if document.get("mcpServers").is_none() {
+        document["mcpServers"] = json!({});
+    }
+    let map = document["mcpServers"]
+        .as_object_mut()
+        .ok_or_else(|| AppError::Config("Invalid Antigravity mcpServers object".into()))?;
+    for server in servers.values() {
+        if server.apps.is_enabled_for(&AppType::Agy) {
+            apply_agy_mcp_entry(map, &server.id, AgyMcpChange::Upsert(&server.server))?;
+        } else {
+            apply_agy_mcp_entry(map, &server.id, AgyMcpChange::Remove)?;
+        }
+    }
+    write_agy_mcp_doc(&path, &document)
+}
+
+pub fn import_from_agy(config: &mut MultiAppConfig) -> Result<usize, AppError> {
+    use crate::app_config::{McpApps, McpServer};
+
+    let path = agy_mcp_config_path();
+    if !path.exists() {
+        return Ok(0);
+    }
+    let document = read_agy_mcp_doc(&path)?;
+    let Some(native_servers) = document.get("mcpServers").and_then(Value::as_object) else {
+        return Ok(0);
+    };
+    if native_servers.is_empty() {
+        return Ok(0);
+    }
+
+    if config.mcp.servers.is_none() {
+        config.mcp.servers = Some(HashMap::new());
+    }
+    let servers = config.mcp.servers.as_mut().unwrap();
+    let mut changed = 0usize;
+
+    for (id, native) in native_servers {
+        let mut spec = agy_unified_spec(native);
+        if validate_server_spec(&spec).is_err() {
+            log::warn!("Skipping invalid Antigravity MCP server '{id}' during import");
+            continue;
+        }
+        let enabled = native
+            .get("disabled")
+            .and_then(Value::as_bool)
+            .map(|disabled| !disabled)
+            .unwrap_or(true);
+        if let Some(obj) = spec.as_object_mut() {
+            obj.remove("disabled");
+        }
+        if let Some(existing) = servers.get_mut(id) {
+            if !existing.apps.agy && enabled {
+                existing.apps.agy = true;
+                changed += 1;
+            }
+        } else {
+            servers.insert(
+                id.clone(),
+                McpServer {
+                    id: id.clone(),
+                    name: id.clone(),
+                    server: spec,
+                    apps: McpApps {
+                        agy: enabled,
+                        ..Default::default()
+                    },
+                    description: None,
+                    homepage: None,
+                    docs: None,
+                    tags: Vec::new(),
+                },
+            );
+            changed += 1;
+        }
     }
 
     Ok(changed)
@@ -2254,6 +2484,7 @@ mod hermes_mcp_tests {
                     gemini: true,
                     opencode: false,
                     hermes: false,
+                    agy: false,
                 },
                 description: None,
                 homepage: None,
@@ -2300,5 +2531,75 @@ mod hermes_mcp_tests {
         assert_eq!(std::fs::metadata(&claude_path).unwrap().ino(), claude_ino);
         assert_eq!(std::fs::metadata(&codex_path).unwrap().ino(), codex_ino);
         assert_eq!(std::fs::metadata(&gemini_path).unwrap().ino(), gemini_ino);
+    }
+
+    #[test]
+    fn agy_mcp_zero_byte_sse_rejection_server_url_and_options_preservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp_config.json");
+
+        // Empty 0-byte file created by Antigravity on first launch
+        std::fs::write(&path, "").unwrap();
+        let mut doc = read_agy_mcp_doc(&path).unwrap();
+        let map = doc["mcpServers"].as_object_mut().unwrap();
+        apply_agy_mcp_entry(
+            map,
+            "new-srv",
+            AgyMcpChange::Upsert(&json!({ "command": "npx", "args": ["-y", "demo"] })),
+        )
+        .unwrap();
+        write_agy_mcp_doc(&path, &doc).unwrap();
+        let reloaded = read_agy_mcp_doc(&path).unwrap();
+        assert_eq!(reloaded["mcpServers"]["new-srv"]["command"], "npx");
+        assert_eq!(reloaded["mcpServers"]["new-srv"]["disabled"], false);
+        assert!(reloaded["mcpServers"]["new-srv"].get("type").is_none());
+
+        // Reject SSE without mutating existing file
+        let mut sse_map = reloaded["mcpServers"].as_object().unwrap().clone();
+        assert!(apply_agy_mcp_entry(
+            &mut sse_map,
+            "sse-srv",
+            AgyMcpChange::Upsert(&json!({ "type": "sse", "url": "https://example.test/sse" })),
+        )
+        .is_err());
+
+        // Preserve extra fields like `timeout` on upsert, normalize legacy `serverUrl` on import
+        let mut rich_doc = json!({
+            "extraRoot": 1,
+            "mcpServers": {
+                "managed": {
+                    "serverUrl": "https://legacy.example/mcp",
+                    "timeout": 3000,
+                    "disabled": true
+                }
+            }
+        });
+        let imported = agy_unified_spec(&rich_doc["mcpServers"]["managed"]);
+        assert_eq!(imported["url"], "https://legacy.example/mcp");
+        assert_eq!(imported["type"], "http");
+        assert!(imported.get("serverUrl").is_none());
+
+        let rich_map = rich_doc["mcpServers"].as_object_mut().unwrap();
+        apply_agy_mcp_entry(
+            rich_map,
+            "managed",
+            AgyMcpChange::Upsert(&json!({ "type": "http", "url": "https://new.example/mcp" })),
+        )
+        .unwrap();
+        assert_eq!(rich_doc["mcpServers"]["managed"]["timeout"], 3000);
+        assert_eq!(rich_doc["mcpServers"]["managed"]["disabled"], false);
+        assert_eq!(
+            rich_doc["mcpServers"]["managed"]["url"],
+            "https://new.example/mcp"
+        );
+        assert!(rich_doc["mcpServers"]["managed"].get("serverUrl").is_none());
+
+        apply_agy_mcp_entry(
+            rich_doc["mcpServers"].as_object_mut().unwrap(),
+            "managed",
+            AgyMcpChange::Remove,
+        )
+        .unwrap();
+        assert!(rich_doc["mcpServers"].get("managed").is_none());
     }
 }

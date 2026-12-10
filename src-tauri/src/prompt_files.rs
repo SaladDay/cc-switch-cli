@@ -18,7 +18,7 @@ pub fn prompt_file_path(app: &AppType) -> Result<PathBuf, AppError> {
         AppType::Hermes => crate::hermes_config::get_hermes_dir(),
         AppType::OpenClaw => get_openclaw_override_dir().unwrap_or_else(default_openclaw_dir),
         AppType::Pi => crate::pi_config::get_pi_agent_dir()?,
-        AppType::Agy => crate::agy_config::agy_dir(),
+        AppType::Agy => crate::agy_config::customizations_dir(),
     };
 
     let filename = match app {
@@ -56,4 +56,23 @@ fn get_base_dir_with_fallback(
                 format!("Cannot determine {fallback_dir} config directory: user home not found"),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestEnvGuard;
+    use serial_test::serial;
+
+    #[test]
+    #[serial]
+    fn agy_prompt_file_uses_customizations_agents_md() {
+        let home = tempfile::TempDir::new().expect("temp home");
+        let _env = TestEnvGuard::isolated(home.path());
+        let path = prompt_file_path(&AppType::Agy).expect("agy prompt path");
+        assert_eq!(
+            path,
+            home.path().join(".gemini").join("config").join("AGENTS.md")
+        );
+    }
 }

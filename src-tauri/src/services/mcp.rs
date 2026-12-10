@@ -16,6 +16,7 @@ impl McpService {
             AppType::Gemini,
             AppType::OpenCode,
             AppType::Hermes,
+            AppType::Agy,
         ]
         .into_iter()
     }
@@ -216,8 +217,11 @@ impl McpService {
             AppType::Hermes => {
                 mcp::sync_single_server_to_hermes(cfg, &server.id, &server.server)?;
             }
+            AppType::Agy => {
+                mcp::sync_single_server_to_agy(cfg, &server.id, &server.server)?;
+            }
             AppType::OpenClaw => {}
-            AppType::Pi | AppType::Agy => {}
+            AppType::Pi => {}
         }
         Ok(())
     }
@@ -242,8 +246,9 @@ impl McpService {
             AppType::Gemini => mcp::remove_server_from_gemini(id)?,
             AppType::OpenCode => mcp::remove_server_from_opencode(id)?,
             AppType::Hermes => mcp::remove_server_from_hermes(id)?,
+            AppType::Agy => mcp::remove_server_from_agy(id)?,
             AppType::OpenClaw => {}
-            AppType::Pi | AppType::Agy => {}
+            AppType::Pi => {}
         }
         Ok(())
     }
@@ -292,7 +297,8 @@ impl McpService {
             AppType::Gemini => mcp::sync_servers_to_gemini(servers),
             AppType::OpenCode => mcp::sync_servers_to_opencode(servers),
             AppType::Hermes => mcp::sync_servers_to_hermes(servers),
-            AppType::OpenClaw | AppType::Pi | AppType::Agy => Ok(()),
+            AppType::Agy => mcp::sync_servers_to_agy(servers),
+            AppType::OpenClaw | AppType::Pi => Ok(()),
         }
     }
 
@@ -389,6 +395,15 @@ impl McpService {
         Ok(count)
     }
 
+    /// 从 Antigravity 导入 MCP
+    pub fn import_from_agy(state: &AppState) -> Result<usize, AppError> {
+        let mut cfg = state.config.write()?;
+        let count = mcp::import_from_agy(&mut cfg)?;
+        drop(cfg);
+        state.save()?;
+        Ok(count)
+    }
+
     pub fn import_from_supported_apps(state: &AppState) -> Result<usize, AppError> {
         let mut total = 0;
         total += Self::import_from_claude(state)?;
@@ -396,6 +411,7 @@ impl McpService {
         total += Self::import_from_gemini(state)?;
         total += Self::import_from_opencode(state)?;
         total += Self::import_from_hermes(state)?;
+        total += Self::import_from_agy(state)?;
         Ok(total)
     }
 }

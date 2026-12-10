@@ -17,6 +17,8 @@ pub struct McpApps {
     pub opencode: bool,
     #[serde(default)]
     pub hermes: bool,
+    #[serde(default)]
+    pub agy: bool,
 }
 
 impl McpApps {
@@ -30,7 +32,7 @@ impl McpApps {
             AppType::Hermes => self.hermes,
             AppType::OpenClaw => false,
             AppType::Pi => false,
-            AppType::Agy => false,
+            AppType::Agy => self.agy,
         }
     }
 
@@ -44,7 +46,7 @@ impl McpApps {
             AppType::Hermes => self.hermes = enabled,
             AppType::OpenClaw => {}
             AppType::Pi => {}
-            AppType::Agy => {}
+            AppType::Agy => self.agy = enabled,
         }
     }
 
@@ -66,12 +68,15 @@ impl McpApps {
         if self.hermes {
             apps.push(AppType::Hermes);
         }
+        if self.agy {
+            apps.push(AppType::Agy);
+        }
         apps
     }
 
     /// 检查是否所有应用都未启用
     pub fn is_empty(&self) -> bool {
-        !self.claude && !self.codex && !self.gemini && !self.opencode && !self.hermes
+        !self.claude && !self.codex && !self.gemini && !self.opencode && !self.hermes && !self.agy
     }
 }
 
@@ -90,6 +95,8 @@ pub struct SkillApps {
     pub hermes: bool,
     #[serde(default)]
     pub pi: bool,
+    #[serde(default)]
+    pub agy: bool,
 }
 
 impl SkillApps {
@@ -102,7 +109,7 @@ impl SkillApps {
             AppType::Hermes => self.hermes,
             AppType::OpenClaw => false,
             AppType::Pi => self.pi,
-            AppType::Agy => false,
+            AppType::Agy => self.agy,
         }
     }
 
@@ -115,12 +122,18 @@ impl SkillApps {
             AppType::Hermes => self.hermes = enabled,
             AppType::OpenClaw => {}
             AppType::Pi => self.pi = enabled,
-            AppType::Agy => {}
+            AppType::Agy => self.agy = enabled,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.claude && !self.codex && !self.gemini && !self.opencode && !self.hermes && !self.pi
+        !self.claude
+            && !self.codex
+            && !self.gemini
+            && !self.opencode
+            && !self.hermes
+            && !self.pi
+            && !self.agy
     }
 
     pub fn only(app: &AppType) -> Self {
@@ -146,6 +159,7 @@ impl SkillApps {
         self.opencode |= other.opencode;
         self.hermes |= other.hermes;
         self.pi |= other.pi;
+        self.agy |= other.agy;
     }
 }
 
