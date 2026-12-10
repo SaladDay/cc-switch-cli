@@ -142,7 +142,8 @@ fn build_provider_from_request(
         AppType::OpenCode => build_opencode_settings(request),
         AppType::Hermes => build_hermes_settings(request),
         AppType::OpenClaw => build_openclaw_settings(request),
-        AppType::Pi | AppType::Agy => {
+        AppType::Agy => build_agy_settings(request),
+        AppType::Pi => {
             return Err(AppError::InvalidInput(format!(
                 "{} providers are not supported via deeplink yet",
                 app_type.as_str()
@@ -339,6 +340,37 @@ fn build_gemini_settings(request: &DeepLinkImportRequest) -> serde_json::Value {
         env.insert("GEMINI_MODEL".to_string(), json!(model));
     }
     json!({ "env": env })
+}
+
+fn build_agy_settings(request: &DeepLinkImportRequest) -> serde_json::Value {
+    let mut env = serde_json::Map::new();
+    if let Some(api_key) = &request.api_key {
+        if !api_key.trim().is_empty() {
+            env.insert("GEMINI_API_KEY".to_string(), json!(api_key.trim()));
+        }
+    }
+    let endpoint = get_primary_endpoint(request);
+    if !endpoint.is_empty() {
+        env.insert("GOOGLE_GEMINI_BASE_URL".to_string(), json!(endpoint));
+    }
+    let mut gateway = serde_json::Map::new();
+    gateway.insert(
+        "wireProtocol".to_string(),
+        json!(crate::live::project::agy::WIRE_GENAI),
+    );
+    if let Some(model) = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        gateway.insert("defaultModel".to_string(), json!(model));
+        gateway.insert("models".to_string(), json!([model]));
+    }
+    json!({
+        "env": env,
+        "gateway": gateway,
+    })
 }
 
 fn build_opencode_settings(request: &DeepLinkImportRequest) -> serde_json::Value {

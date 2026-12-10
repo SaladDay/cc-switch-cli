@@ -4160,6 +4160,7 @@ fn installed_skill(directory: &str, name: &str) -> InstalledSkill {
             opencode: false,
             hermes: false,
             pi: false,
+            agy: false,
         },
         installed_at: 1,
         content_hash: None,
@@ -6194,6 +6195,7 @@ fn home_connection_card_labels_mcp_and_skills_with_active_counts() {
                 opencode: false,
                 hermes: false,
                 pi: false,
+                agy: false,
             },
             installed_at: 0,
             content_hash: None,
@@ -7114,7 +7116,7 @@ fn skills_page_renders_sync_method_and_installed_rows() {
     let buf = render(&app, &data);
     let all = all_text(&buf);
 
-    assert!(all.contains(&texts::tui_skills_installed_counts(1, 0, 0, 0, 0, 0)));
+    assert!(all.contains(&texts::tui_skills_installed_counts(1, 0, 0, 0, 0, 0, 0)));
     assert!(!all.contains(texts::tui_header_directory()));
     assert!(all.contains(AppType::Claude.as_str()));
     assert!(all.contains(AppType::Codex.as_str()));
@@ -7174,7 +7176,7 @@ fn skills_page_empty_state_keeps_summary_and_shows_guidance() {
 
     // The summary bar stays; the blank table body is replaced with the
     // shared empty-state guidance (same style as MCP/Prompts/Providers).
-    assert!(all.contains(&texts::tui_skills_installed_counts(0, 0, 0, 0, 0, 0)));
+    assert!(all.contains(&texts::tui_skills_installed_counts(0, 0, 0, 0, 0, 0, 0)));
     assert!(all.contains(texts::tui_skills_empty_title()));
     assert!(all.contains(texts::tui_skills_empty_subtitle()));
 }
@@ -7235,6 +7237,7 @@ fn skills_page_shows_opencode_summary() {
         opencode: true,
         hermes: false,
         pi: false,
+        agy: false,
     };
     data.skills.installed = vec![skill];
 
@@ -7262,6 +7265,7 @@ fn skills_page_shows_hermes_column_and_summary() {
         opencode: false,
         hermes: true,
         pi: false,
+        agy: false,
     };
     data.skills.installed = vec![skill];
 
@@ -7292,6 +7296,7 @@ fn skill_detail_page_shows_opencode_enabled_state() {
         opencode: true,
         hermes: false,
         pi: false,
+        agy: false,
     };
     data.skills.installed = vec![skill];
 
@@ -7323,6 +7328,7 @@ fn skill_detail_page_shows_hermes_enabled_state() {
         opencode: false,
         hermes: true,
         pi: false,
+        agy: false,
     };
     data.skills.installed = vec![skill];
 
@@ -7386,6 +7392,7 @@ fn mcp_page_renders_opencode_column() {
                 gemini: false,
                 opencode: true,
                 hermes: false,
+                agy: false,
             },
             description: None,
             homepage: None,
@@ -7423,6 +7430,7 @@ fn mcp_page_renders_hermes_column() {
                 gemini: false,
                 opencode: false,
                 hermes: true,
+                agy: false,
             },
             description: None,
             homepage: None,
@@ -7479,6 +7487,7 @@ fn mcp_page_uses_space_toggle_key() {
                 gemini: false,
                 opencode: false,
                 hermes: false,
+                agy: false,
             },
             description: None,
             homepage: None,
@@ -7776,6 +7785,7 @@ fn mcp_page_shows_summary_bar() {
                     gemini: false,
                     opencode: true,
                     hermes: false,
+                    agy: false,
                 },
                 description: None,
                 homepage: None,
@@ -7796,6 +7806,7 @@ fn mcp_page_shows_summary_bar() {
                     gemini: false,
                     opencode: false,
                     hermes: false,
+                    agy: false,
                 },
                 description: None,
                 homepage: None,

@@ -120,7 +120,7 @@ fn list_servers(app_type: AppType, initial_state: Option<AppState>) -> Result<()
     // 创建表格
     let mut table = create_table();
     table.set_header(vec![
-        "ID", "Name", "Claude", "Codex", "Gemini", "OpenCode", "Hermes", "Tags",
+        "ID", "Name", "Claude", "Codex", "Gemini", "OpenCode", "Hermes", "Agy", "Tags",
     ]);
 
     // 按 ID 排序
@@ -133,6 +133,7 @@ fn list_servers(app_type: AppType, initial_state: Option<AppState>) -> Result<()
         let gemini_marker = if server.apps.gemini { "✓" } else { " " };
         let opencode_marker = if server.apps.opencode { "✓" } else { " " };
         let hermes_marker = if server.apps.hermes { "✓" } else { " " };
+        let agy_marker = if server.apps.agy { "✓" } else { " " };
         let tags = server.tags.join(", ");
 
         let row = vec![
@@ -143,6 +144,7 @@ fn list_servers(app_type: AppType, initial_state: Option<AppState>) -> Result<()
             gemini_marker.to_string(),
             opencode_marker.to_string(),
             hermes_marker.to_string(),
+            agy_marker.to_string(),
             tags,
         ];
 
@@ -197,6 +199,11 @@ fn delete_server(id: &str, initial_state: Option<AppState>) -> Result<(), AppErr
         },
         if server.apps.hermes {
             Some("Hermes")
+        } else {
+            None
+        },
+        if server.apps.agy {
+            Some("Antigravity")
         } else {
             None
         },

@@ -963,3 +963,37 @@ fn app_sync_rejects_an_ssot_alias_without_deleting_the_skill() {
 
     assert!(skill.join("SKILL.md").is_file());
 }
+
+#[test]
+fn agy_skills_sync_uses_customizations_dir_and_persists_enabled_agy() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let home = ensure_test_home();
+
+    let ssot_skill = SkillService::get_ssot_dir()
+        .expect("create managed SSOT root")
+        .join("agy-skill");
+    write_skill_md(&ssot_skill, "Agy Skill", "Antigravity shared skill");
+    register_managed_skill("agy-skill", SkillApps::only(&AppType::Agy));
+
+    SkillService::sync_all_enabled(Some(&AppType::Agy)).expect("sync agy skills");
+
+    let live_skill = home
+        .join(".gemini")
+        .join("config")
+        .join("skills")
+        .join("agy-skill")
+        .join("SKILL.md");
+    assert!(
+        live_skill.is_file(),
+        "expected Antigravity skill at {}",
+        live_skill.display()
+    );
+
+    let db = Database::init().expect("init db");
+    let reloaded = db
+        .get_installed_skill("local:agy-skill")
+        .expect("query skill")
+        .expect("skill persisted in db");
+    assert!(reloaded.apps.agy, "enabled_agy should persist in SQLite");
+}

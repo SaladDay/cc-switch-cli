@@ -271,6 +271,9 @@ pub fn import_mcp_from_deeplink(
             if target_apps.hermes {
                 merged_apps.hermes = true;
             }
+            if target_apps.agy {
+                merged_apps.agy = true;
+            }
 
             McpServer {
                 id: existing.id.clone(),
@@ -327,6 +330,7 @@ pub(crate) fn parse_mcp_apps(apps_str: &str) -> Result<McpApps, AppError> {
         gemini: false,
         opencode: false,
         hermes: false,
+        agy: false,
     };
 
     for app in apps_str.split(',') {
@@ -340,6 +344,7 @@ pub(crate) fn parse_mcp_apps(apps_str: &str) -> Result<McpApps, AppError> {
                 log::debug!("OpenClaw doesn't support MCP, ignoring in apps parameter");
             }
             "hermes" => apps.hermes = true,
+            "agy" => apps.agy = true,
             other => {
                 return Err(AppError::InvalidInput(format!(
                     "Invalid app in 'apps': {other}"

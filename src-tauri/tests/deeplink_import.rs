@@ -667,3 +667,62 @@ fn deeplink_parse_rejects_mcp_invalid_app_in_apps_list() {
         "expected 'invalid app' error, got: {err}"
     );
 }
+
+#[test]
+fn deeplink_import_agy_provider_and_mcp_succeed() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let home = ensure_test_home();
+    std::fs::create_dir_all(home.join(".gemini").join("config")).expect("create agy config dir");
+
+    let url = "ccswitch://v1/import?resource=provider&app=agy&name=Relay%20Agy&endpoint=https%3A%2F%2Frelay.example%2Fv1&apiKey=sk-agy-dl&model=gemini-3.8-flash";
+    let request = parse_deeplink_url(url).expect("parse agy provider deeplink");
+    let mut config = MultiAppConfig::default();
+    config.ensure_app(&AppType::Agy);
+    let state = state_from_config(config);
+
+    let provider_id = import_provider_from_deeplink(&state, request).expect("import agy provider");
+    let guard = state.config.read().expect("read config");
+    let provider = guard
+        .get_manager(&AppType::Agy)
+        .expect("agy manager")
+        .providers
+        .get(&provider_id)
+        .expect("agy provider");
+    assert_eq!(
+        provider.settings_config["env"]["GEMINI_API_KEY"],
+        "sk-agy-dl"
+    );
+    assert_eq!(
+        provider.settings_config["env"]["GOOGLE_GEMINI_BASE_URL"],
+        "https://relay.example/v1"
+    );
+    assert_eq!(provider.settings_config["gateway"]["wireProtocol"], "genai");
+    assert_eq!(
+        provider.settings_config["gateway"]["defaultModel"],
+        "gemini-3.8-flash"
+    );
+    drop(guard);
+
+    let payload = serde_json::json!({
+        "mcpServers": {
+            "agy-demo": {
+                "command": "npx",
+                "args": ["-y", "demo-mcp"]
+            }
+        }
+    })
+    .to_string();
+    let config_b64 = BASE64_URL_SAFE_NO_PAD.encode(payload);
+    let mcp_url = format!("ccswitch://v1/import?resource=mcp&apps=agy&config={config_b64}");
+    let mcp_req = parse_deeplink_url(&mcp_url).expect("parse agy mcp deeplink");
+    let result = import_mcp_from_deeplink(&state, mcp_req).expect("import agy mcp");
+    assert_eq!(result.imported_count, 1);
+
+    let live_mcp =
+        std::fs::read_to_string(home.join(".gemini").join("config").join("mcp_config.json"))
+            .expect("read live agy mcp_config.json");
+    let live_json: serde_json::Value = serde_json::from_str(&live_mcp).expect("parse live mcp");
+    assert_eq!(live_json["mcpServers"]["agy-demo"]["command"], "npx");
+    assert_eq!(live_json["mcpServers"]["agy-demo"]["disabled"], false);
+}

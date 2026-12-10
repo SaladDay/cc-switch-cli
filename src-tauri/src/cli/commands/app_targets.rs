@@ -4,12 +4,12 @@ use crate::app_config::AppType;
 use crate::error::AppError;
 
 pub(crate) fn supported_app_target_labels() -> &'static str {
-    "claude, codex, gemini, opencode, hermes, pi"
+    "claude, codex, gemini, opencode, hermes, pi, agy"
 }
 
 fn supported_app_target_labels_for(feature: &str) -> &'static str {
     if feature.eq_ignore_ascii_case("MCP") {
-        "claude, codex, gemini, opencode, hermes"
+        "claude, codex, gemini, opencode, hermes, agy"
     } else {
         supported_app_target_labels()
     }
@@ -136,5 +136,17 @@ mod tests {
         let error = parse_app_targets(&["pi".to_string()], "MCP")
             .expect_err("Pi must not be an MCP target");
         assert!(error.to_string().contains("does not support pi"));
+    }
+
+    #[test]
+    fn parse_app_targets_accepts_agy_for_mcp_and_skills() {
+        assert_eq!(
+            parse_app_targets(&["agy".to_string()], "MCP").expect("Agy MCP target"),
+            vec![AppType::Agy]
+        );
+        assert_eq!(
+            parse_app_targets(&["antigravity".to_string()], "Skills").expect("Agy Skills target"),
+            vec![AppType::Agy]
+        );
     }
 }

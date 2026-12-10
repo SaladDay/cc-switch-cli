@@ -402,6 +402,7 @@ fn prop_mcp_import_preserves_existing_and_is_idempotent() {
                                 gemini: false,
                                 opencode: false,
                                 hermes: false,
+                                agy: false,
                             },
                             description: None,
                             homepage: None,

@@ -427,6 +427,7 @@ fn setup_switched_codex_state_with_managed_mcp() -> (TempDir, EnvGuard, AppState
                 gemini: false,
                 opencode: false,
                 hermes: false,
+                agy: false,
             },
             description: None,
             homepage: None,
