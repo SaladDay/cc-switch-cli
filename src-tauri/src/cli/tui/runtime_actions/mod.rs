@@ -12,6 +12,7 @@ use super::runtime_systems::{
 };
 use super::terminal::{ClipboardCopyOutcome, TuiTerminal};
 
+mod agy_temp_launch;
 mod claude_temp_launch;
 mod codex_temp_launch;
 mod config;
@@ -100,6 +101,7 @@ fn normalize_route_for_app(app_type: &AppType, route: &super::route::Route) -> s
             | super::route::Route::UsageLogs
             | super::route::Route::UsageLogDetail { .. }
             | super::route::Route::Pricing
+            | super::route::Route::Sessions
             | super::route::Route::Mcp
             | super::route::Route::Prompts
             | super::route::Route::Skills
@@ -111,6 +113,7 @@ fn normalize_route_for_app(app_type: &AppType, route: &super::route::Route) -> s
             | super::route::Route::ConfigWebDav
             | super::route::Route::ConfigS3
             | super::route::Route::Settings
+            | super::route::Route::SettingsProxy
             | super::route::Route::SettingsOutboundProxy => route.clone(),
             _ => super::route::Route::Main,
         },
@@ -939,6 +942,7 @@ pub(crate) fn handle_action(
         Action::ProviderLaunchTemporary { id } => match ctx.app.app_type {
             AppType::Claude => claude_temp_launch::launch(&mut ctx, id),
             AppType::Codex => codex_temp_launch::launch(&mut ctx, id),
+            AppType::Agy => agy_temp_launch::launch(&mut ctx, id),
             _ => Ok(()),
         },
         Action::ProviderStreamCheck { id } => providers::stream_check(&mut ctx, id),

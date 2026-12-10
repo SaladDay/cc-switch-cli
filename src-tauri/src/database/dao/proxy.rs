@@ -1118,9 +1118,9 @@ impl Database {
         let conn = lock_conn!(self.conn);
         conn.query_row(
             "SELECT
-                EXISTS(SELECT 1 FROM proxy_config WHERE app_type IN ('claude', 'codex', 'gemini') AND (enabled != 0 OR auto_failover_enabled != 0))
-                OR EXISTS(SELECT 1 FROM proxy_live_backup WHERE app_type IN ('claude', 'codex', 'gemini'))
-                OR EXISTS(SELECT 1 FROM proxy_failover_live_snapshots WHERE app_type IN ('claude', 'codex', 'gemini'))",
+                EXISTS(SELECT 1 FROM proxy_config WHERE app_type IN ('claude', 'codex', 'gemini', 'agy') AND (enabled != 0 OR auto_failover_enabled != 0))
+                OR EXISTS(SELECT 1 FROM proxy_live_backup WHERE app_type IN ('claude', 'codex', 'gemini', 'agy'))
+                OR EXISTS(SELECT 1 FROM proxy_failover_live_snapshots WHERE app_type IN ('claude', 'codex', 'gemini', 'agy'))",
             [],
             |row| row.get::<_, bool>(0),
         )

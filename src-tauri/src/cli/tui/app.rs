@@ -100,7 +100,7 @@ const PROVIDER_NOTES_MAX_CHARS: usize = 120;
 
 #[cfg(unix)]
 pub(crate) fn supports_temporary_provider_launch(app_type: &AppType) -> bool {
-    matches!(app_type, AppType::Claude | AppType::Codex)
+    matches!(app_type, AppType::Claude | AppType::Codex | AppType::Agy)
 }
 
 #[cfg(not(unix))]
