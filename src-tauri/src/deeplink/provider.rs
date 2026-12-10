@@ -142,10 +142,11 @@ fn build_provider_from_request(
         AppType::OpenCode => build_opencode_settings(request),
         AppType::Hermes => build_hermes_settings(request),
         AppType::OpenClaw => build_openclaw_settings(request),
-        AppType::Pi => {
-            return Err(AppError::InvalidInput(
-                "Pi providers must be added from the Pi provider page".to_string(),
-            ));
+        AppType::Pi | AppType::Agy => {
+            return Err(AppError::InvalidInput(format!(
+                "{} providers are not supported via deeplink yet",
+                app_type.as_str()
+            )));
         }
     };
 

@@ -383,7 +383,7 @@ pub struct Database {
     pub(crate) conn: Mutex<Connection>,
     runtime_key: String,
     db_path: Option<PathBuf>,
-    pub(crate) route_revisions: Arc<[AtomicU64; 7]>,
+    pub(crate) route_revisions: Arc<[AtomicU64; 8]>,
 }
 
 impl Database {

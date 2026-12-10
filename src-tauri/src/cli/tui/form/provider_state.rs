@@ -17,12 +17,12 @@ use super::provider_json::{
 };
 use super::provider_state_loading::populate_form_from_provider;
 use super::{
-    ClaudeApiFormat, ClaudeModelRole, CodexLocalRoutingField, CodexModelCatalogField,
-    CodexModelCatalogRow, CodexPreviewSection, CodexWireApi, FormFocus, FormMode, GeminiAuthType,
-    HermesModelField, InlineFieldError, LocalProxySettingsField, PromptCacheRoutingMode,
-    ProviderAddField, ProviderAddFormState, ProviderFormPage, ProviderTextField, TextEditSession,
-    TextInput, UsageQueryField, UsageQueryTemplate, HERMES_API_MODES, HERMES_DEFAULT_API_MODE,
-    OPENCLAW_DEFAULT_API_PROTOCOL,
+    AgyWireProtocol, ClaudeApiFormat, ClaudeModelRole, CodexLocalRoutingField,
+    CodexModelCatalogField, CodexModelCatalogRow, CodexPreviewSection, CodexWireApi, FormFocus,
+    FormMode, GeminiAuthType, HermesModelField, InlineFieldError, LocalProxySettingsField,
+    PromptCacheRoutingMode, ProviderAddField, ProviderAddFormState, ProviderFormPage,
+    ProviderTextField, TextEditSession, TextInput, UsageQueryField, UsageQueryTemplate,
+    HERMES_API_MODES, HERMES_DEFAULT_API_MODE, OPENCLAW_DEFAULT_API_PROTOCOL,
 };
 
 fn provider_copy_id(original_id: &str, existing_ids: &[String]) -> String {
@@ -214,6 +214,9 @@ impl ProviderAddFormState {
             gemini_api_key: TextInput::new(""),
             gemini_base_url: TextInput::new("https://generativelanguage.googleapis.com"),
             gemini_model: TextInput::new(if is_gemini { GEMINI_DEFAULT_MODEL } else { "" }),
+            agy_wire_protocol: AgyWireProtocol::Genai,
+            agy_models: TextInput::new(""),
+            agy_ca_cert_path: TextInput::new(""),
             openclaw_user_agent: false,
             openclaw_models: Vec::new(),
             usage_query_enabled: false,
@@ -369,7 +372,8 @@ impl ProviderAddFormState {
             | AppType::OpenCode
             | AppType::Hermes
             | AppType::OpenClaw
-            | AppType::Pi => false,
+            | AppType::Pi
+            | AppType::Agy => false,
         }
     }
 
@@ -426,7 +430,8 @@ impl ProviderAddFormState {
             | AppType::OpenCode
             | AppType::Hermes
             | AppType::OpenClaw
-            | AppType::Pi => false,
+            | AppType::Pi
+            | AppType::Agy => false,
         }
     }
 
@@ -546,6 +551,17 @@ impl ProviderAddFormState {
                     fields.push(ProviderAddField::GeminiApiKey);
                     fields.push(ProviderAddField::GeminiBaseUrl);
                     fields.push(ProviderAddField::GeminiModel);
+                }
+            }
+            AppType::Agy => {
+                fields.push(ProviderAddField::GeminiAuthType);
+                if self.gemini_auth_type == GeminiAuthType::ApiKey {
+                    fields.push(ProviderAddField::AgyWireProtocol);
+                    fields.push(ProviderAddField::GeminiApiKey);
+                    fields.push(ProviderAddField::GeminiBaseUrl);
+                    fields.push(ProviderAddField::GeminiModel);
+                    fields.push(ProviderAddField::AgyModels);
+                    fields.push(ProviderAddField::AgyCaCertPath);
                 }
             }
             AppType::OpenCode => {
@@ -739,6 +755,8 @@ impl ProviderAddFormState {
             ProviderAddField::GeminiApiKey => Some(&self.gemini_api_key),
             ProviderAddField::GeminiBaseUrl => Some(&self.gemini_base_url),
             ProviderAddField::GeminiModel => Some(&self.gemini_model),
+            ProviderAddField::AgyModels => Some(&self.agy_models),
+            ProviderAddField::AgyCaCertPath => Some(&self.agy_ca_cert_path),
             ProviderAddField::OpenCodeNpmPackage => Some(&self.opencode_npm_package),
             ProviderAddField::OpenCodeApiKey => Some(&self.opencode_api_key),
             ProviderAddField::OpenCodeBaseUrl => Some(&self.opencode_base_url),
@@ -773,6 +791,7 @@ impl ProviderAddFormState {
             | ProviderAddField::ClaudeEffortMax
             | ProviderAddField::ClaudeDisableAutoUpgrade
             | ProviderAddField::GeminiAuthType
+            | ProviderAddField::AgyWireProtocol
             | ProviderAddField::OpenClawApiProtocol
             | ProviderAddField::OpenClawUserAgent
             | ProviderAddField::OpenClawModels
@@ -807,6 +826,8 @@ impl ProviderAddFormState {
             ProviderAddField::GeminiApiKey => Some(&mut self.gemini_api_key),
             ProviderAddField::GeminiBaseUrl => Some(&mut self.gemini_base_url),
             ProviderAddField::GeminiModel => Some(&mut self.gemini_model),
+            ProviderAddField::AgyModels => Some(&mut self.agy_models),
+            ProviderAddField::AgyCaCertPath => Some(&mut self.agy_ca_cert_path),
             ProviderAddField::OpenCodeNpmPackage => Some(&mut self.opencode_npm_package),
             ProviderAddField::OpenCodeApiKey => Some(&mut self.opencode_api_key),
             ProviderAddField::OpenCodeBaseUrl => Some(&mut self.opencode_base_url),
@@ -845,6 +866,7 @@ impl ProviderAddFormState {
             | ProviderAddField::ClaudeEffortMax
             | ProviderAddField::ClaudeDisableAutoUpgrade
             | ProviderAddField::GeminiAuthType
+            | ProviderAddField::AgyWireProtocol
             | ProviderAddField::OpenClawApiProtocol
             | ProviderAddField::OpenClawUserAgent
             | ProviderAddField::OpenClawModels
@@ -1204,7 +1226,8 @@ impl ProviderAddFormState {
             | AppType::OpenCode
             | AppType::Hermes
             | AppType::OpenClaw
-            | AppType::Pi => {}
+            | AppType::Pi
+            | AppType::Agy => {}
         }
         Ok(())
     }
@@ -1436,7 +1459,8 @@ impl ProviderAddFormState {
             | AppType::OpenCode
             | AppType::Hermes
             | AppType::OpenClaw
-            | AppType::Pi => false,
+            | AppType::Pi
+            | AppType::Agy => false,
         }
     }
 
@@ -2244,7 +2268,7 @@ impl ProviderAddFormState {
         match self.app_type {
             AppType::Claude => self.claude_base_url.value.clone(),
             AppType::Codex => self.codex_base_url.value.clone(),
-            AppType::Gemini => self.gemini_base_url.value.clone(),
+            AppType::Gemini | AppType::Agy => self.gemini_base_url.value.clone(),
             AppType::Hermes => self.hermes_base_url.value.clone(),
             AppType::OpenCode | AppType::OpenClaw => self.opencode_base_url.value.clone(),
             AppType::Pi => {
@@ -2273,7 +2297,9 @@ impl ProviderAddFormState {
         let (api_key, base_url) = match self.app_type {
             AppType::Claude => (&self.claude_api_key.value, &self.claude_base_url.value),
             AppType::Codex => (&self.codex_api_key.value, &self.codex_base_url.value),
-            AppType::Gemini => (&self.gemini_api_key.value, &self.gemini_base_url.value),
+            AppType::Gemini | AppType::Agy => {
+                (&self.gemini_api_key.value, &self.gemini_base_url.value)
+            }
             AppType::Hermes => (&self.hermes_api_key.value, &self.hermes_base_url.value),
             AppType::OpenCode | AppType::OpenClaw => {
                 (&self.opencode_api_key.value, &self.opencode_base_url.value)
@@ -2565,7 +2591,8 @@ impl ProviderAddFormState {
             | AppType::OpenCode
             | AppType::Hermes
             | AppType::OpenClaw
-            | AppType::Pi => false,
+            | AppType::Pi
+            | AppType::Agy => false,
         }
     }
 

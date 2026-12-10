@@ -12,6 +12,19 @@
       "GEMINI_MODEL": "gemini-3.8-flash"
     }
   },
+  "agy": {
+    "env": {
+      "GOOGLE_GEMINI_BASE_URL": "https://api.88api.net",
+      "GEMINI_API_KEY": ""
+    },
+    "gateway": {
+      "wireProtocol": "genai",
+      "defaultModel": "gemini-3.8-flash",
+      "models": [
+        "gemini-3.8-flash"
+      ]
+    }
+  },
   "opencode": {
     "npm": "@ai-sdk/anthropic",
     "name": "88API",

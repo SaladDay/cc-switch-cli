@@ -1092,6 +1092,33 @@ fn model_fetch_target(
                 strategy,
             })
         }
+        AppType::Agy => {
+            let api_key = provider
+                .configured_api_key(&AppType::Agy)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AppError::Message(format!("Missing API key for provider '{}'", provider.id))
+                })?;
+            let wire = provider
+                .settings_config
+                .pointer("/gateway/wireProtocol")
+                .and_then(Value::as_str)
+                .unwrap_or("genai");
+            let strategy = if wire == "openai" {
+                ProviderModelFetchStrategy::Bearer
+            } else {
+                ProviderModelFetchStrategy::GoogleApiKey
+            };
+            Ok(ModelFetchTarget {
+                base_url,
+                is_full_url,
+                auth_value: Some(api_key),
+                custom_user_agent,
+                request_headers: None,
+                strategy,
+            })
+        }
         AppType::OpenCode => Ok(ModelFetchTarget {
             base_url,
             is_full_url,
@@ -1234,7 +1261,7 @@ fn one_off_model_fetch_target(
 fn default_one_off_model_fetch_strategy(app_type: &AppType) -> ProviderModelFetchStrategy {
     match app_type {
         AppType::Claude => ProviderModelFetchStrategy::Anthropic,
-        AppType::Gemini => ProviderModelFetchStrategy::GoogleApiKey,
+        AppType::Gemini | AppType::Agy => ProviderModelFetchStrategy::GoogleApiKey,
         AppType::Codex | AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => {
             ProviderModelFetchStrategy::Bearer
         }

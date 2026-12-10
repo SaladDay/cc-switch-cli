@@ -7,6 +7,7 @@ const COLOR_MODE_ENV: &str = "CC_SWITCH_COLOR_MODE";
 const DRACULA_GREEN: (u8, u8, u8) = (80, 250, 123);
 const DRACULA_CYAN: (u8, u8, u8) = (139, 233, 253);
 const DRACULA_PINK: (u8, u8, u8) = (255, 121, 198);
+const DRACULA_PURPLE: (u8, u8, u8) = (189, 147, 249);
 const DRACULA_ORANGE: (u8, u8, u8) = (255, 184, 108);
 const DRACULA_YELLOW: (u8, u8, u8) = (241, 250, 140);
 const DRACULA_RED: (u8, u8, u8) = (255, 85, 85);
@@ -20,6 +21,7 @@ const DRACULA_FG: (u8, u8, u8) = (248, 248, 242);
 const LIGHT_GREEN: (u8, u8, u8) = (24, 138, 66);
 const LIGHT_CYAN: (u8, u8, u8) = (7, 122, 168);
 const LIGHT_PINK: (u8, u8, u8) = (186, 36, 120);
+const LIGHT_PURPLE: (u8, u8, u8) = (118, 66, 190);
 const LIGHT_ORANGE: (u8, u8, u8) = (182, 98, 16);
 const LIGHT_YELLOW: (u8, u8, u8) = (146, 124, 8);
 const LIGHT_RED: (u8, u8, u8) = (190, 36, 36);
@@ -253,6 +255,7 @@ fn accent_rgb(app: &AppType, light: bool) -> (u8, u8, u8) {
             AppType::Hermes => LIGHT_YELLOW,
             AppType::OpenClaw => LIGHT_CORAL,
             AppType::Pi => LIGHT_CYAN,
+            AppType::Agy => LIGHT_PURPLE,
         };
     }
 
@@ -264,6 +267,7 @@ fn accent_rgb(app: &AppType, light: bool) -> (u8, u8, u8) {
         AppType::Hermes => DRACULA_YELLOW,
         AppType::OpenClaw => OPENCLAW_CORAL,
         AppType::Pi => DRACULA_CYAN,
+        AppType::Agy => DRACULA_PURPLE,
     }
 }
 
@@ -729,5 +733,19 @@ mod tests {
         assert_eq!(rgb_to_ansi256(248, 248, 248), 231);
         assert_eq!(rgb_to_ansi256(108, 108, 108), 242);
         assert_eq!(rgb_to_ansi256(255, 255, 255), 231);
+    }
+
+    #[test]
+    fn agy_uses_dracula_purple_and_curated_light_purple() {
+        let _lock = env_lock().lock().expect("env lock poisoned");
+        let _no_color = EnvGuard::remove("NO_COLOR");
+        let _color_mode = EnvGuard::set("CC_SWITCH_COLOR_MODE", "truecolor");
+        let _colorfgbg_dark = EnvGuard::remove("COLORFGBG");
+        let dark = theme_for(&AppType::Agy);
+        assert_eq!(dark.accent, Color::Rgb(189, 147, 249));
+
+        let _colorfgbg_light = EnvGuard::set("COLORFGBG", "0;15");
+        let light = theme_for(&AppType::Agy);
+        assert_eq!(light.accent, Color::Rgb(118, 66, 190));
     }
 }

@@ -298,7 +298,7 @@ pub(crate) fn sponsor_provider_presets_for_app(
     match app_type {
         AppType::Claude => &CLAUDE_SPONSOR_PRESETS,
         AppType::Codex => &CODEX_SPONSOR_PRESETS,
-        AppType::Gemini => &GEMINI_SPONSOR_PRESETS,
+        AppType::Gemini | AppType::Agy => &GEMINI_SPONSOR_PRESETS,
         AppType::OpenCode | AppType::Hermes | AppType::OpenClaw => &ADDITIVE_SPONSOR_PRESETS,
         AppType::Pi => &[],
     }
@@ -471,6 +471,7 @@ mod tests {
         for app_type in [
             AppType::Claude,
             AppType::Gemini,
+            AppType::Agy,
             AppType::OpenCode,
             AppType::OpenClaw,
             AppType::Hermes,

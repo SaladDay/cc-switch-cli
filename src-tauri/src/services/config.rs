@@ -322,6 +322,7 @@ impl ConfigService {
         Self::sync_current_provider_for_app(config, &AppType::Claude)?;
         Self::sync_current_provider_for_app(config, &AppType::Codex)?;
         Self::sync_current_provider_for_app(config, &AppType::Gemini)?;
+        Self::sync_current_provider_for_app(config, &AppType::Agy)?;
         Self::sync_current_provider_for_app(config, &AppType::OpenCode)?;
         Self::sync_current_provider_for_app(config, &AppType::Hermes)?;
         Self::sync_current_provider_for_app(config, &AppType::OpenClaw)?;
@@ -359,6 +360,7 @@ impl ConfigService {
             AppType::Codex => Self::sync_codex_live(config, &current_id, &provider)?,
             AppType::Claude => Self::sync_claude_live(config, &current_id, &provider)?,
             AppType::Gemini => Self::sync_gemini_live(config, &current_id, &provider)?,
+            AppType::Agy => Self::sync_agy_live(config, &current_id, &provider)?,
             AppType::OpenCode => {}
             AppType::Hermes => {}
             AppType::OpenClaw => {}
@@ -528,6 +530,14 @@ impl ConfigService {
         }
 
         Ok(())
+    }
+
+    fn sync_agy_live(
+        _config: &mut MultiAppConfig,
+        _provider_id: &str,
+        provider: &Provider,
+    ) -> Result<(), AppError> {
+        ProviderService::write_agy_live_force(provider)
     }
 }
 

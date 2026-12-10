@@ -3061,7 +3061,10 @@ fn should_exit_after_initial_loading(
 /// startup. Additive apps (OpenCode/Hermes/OpenClaw) read live config files even
 /// in SnapshotOnly mode, so they are excluded and lazy-load on first switch.
 fn is_lightweight_preseed_app(app_type: &AppType) -> bool {
-    matches!(app_type, AppType::Claude | AppType::Codex | AppType::Gemini)
+    matches!(
+        app_type,
+        AppType::Claude | AppType::Codex | AppType::Gemini | AppType::Agy
+    )
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

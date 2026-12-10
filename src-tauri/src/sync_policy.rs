@@ -26,6 +26,12 @@ pub(crate) fn should_sync_live(app_type: &AppType) -> bool {
         AppType::OpenClaw => get_openclaw_dir().exists(),
         // Pi live provider writes are owned by the revision-aware native service.
         AppType::Pi => false,
+        // Antigravity is considered initialized when its CLI, desktop, or shared config dir exists.
+        AppType::Agy => {
+            crate::agy_config::agy_dir().exists()
+                || crate::agy_config::desktop_dir().exists()
+                || crate::agy_config::customizations_dir().exists()
+        }
     }
 }
 

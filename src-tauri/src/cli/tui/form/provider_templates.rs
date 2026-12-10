@@ -18,8 +18,8 @@ use serde_json::json;
 
 use super::provider_state_loading::{populate_form_from_provider, populate_usage_query_form};
 use super::{
-    ClaudeApiFormat, CodexModelCatalogField, CodexWireApi, FormMode, GeminiAuthType,
-    PromptCacheRoutingMode, ProviderAddFormState, HERMES_DEFAULT_API_MODE,
+    AgyWireProtocol, ClaudeApiFormat, CodexModelCatalogField, CodexWireApi, FormMode,
+    GeminiAuthType, PromptCacheRoutingMode, ProviderAddFormState, HERMES_DEFAULT_API_MODE,
     OPENCLAW_DEFAULT_API_PROTOCOL,
 };
 
@@ -236,6 +236,17 @@ static PROVIDER_TEMPLATE_DEFS_GEMINI: [ProviderTemplateDef; 2] = [
     },
 ];
 
+static PROVIDER_TEMPLATE_DEFS_AGY: [ProviderTemplateDef; 2] = [
+    ProviderTemplateDef {
+        id: ProviderTemplateId::Custom,
+        label: "Custom",
+    },
+    ProviderTemplateDef {
+        id: ProviderTemplateId::GoogleOAuth,
+        label: "Antigravity Official",
+    },
+];
+
 static PROVIDER_TEMPLATE_DEFS_OPENCODE: [ProviderTemplateDef; 1] = [ProviderTemplateDef {
     id: ProviderTemplateId::Custom,
     label: "Custom",
@@ -256,6 +267,7 @@ pub(super) fn provider_builtin_template_defs(app_type: &AppType) -> &'static [Pr
         AppType::Claude => &PROVIDER_TEMPLATE_DEFS_CLAUDE,
         AppType::Codex => &PROVIDER_TEMPLATE_DEFS_CODEX,
         AppType::Gemini => &PROVIDER_TEMPLATE_DEFS_GEMINI,
+        AppType::Agy => &PROVIDER_TEMPLATE_DEFS_AGY,
         AppType::OpenCode => &PROVIDER_TEMPLATE_DEFS_OPENCODE,
         AppType::Hermes => &PROVIDER_TEMPLATE_DEFS_HERMES,
         AppType::OpenClaw => &PROVIDER_TEMPLATE_DEFS_OPENCLAW,
@@ -281,9 +293,12 @@ pub(super) fn provider_after_sponsor_template_defs(
     match app_type {
         AppType::Claude => &PROVIDER_TEMPLATE_DEFS_CLAUDE_AFTER_SPONSORS,
         AppType::Codex => &PROVIDER_TEMPLATE_DEFS_CODEX_AFTER_SPONSORS,
-        AppType::Gemini | AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => {
-            &[]
-        }
+        AppType::Gemini
+        | AppType::OpenCode
+        | AppType::Hermes
+        | AppType::OpenClaw
+        | AppType::Pi
+        | AppType::Agy => &[],
     }
 }
 
@@ -602,6 +617,9 @@ impl ProviderAddFormState {
                     self.gemini_api_key = defaults.gemini_api_key;
                     self.gemini_base_url = defaults.gemini_base_url;
                     self.gemini_model = defaults.gemini_model;
+                    self.agy_wire_protocol = defaults.agy_wire_protocol;
+                    self.agy_models = defaults.agy_models;
+                    self.agy_ca_cert_path = defaults.agy_ca_cert_path;
                     self.openclaw_user_agent = defaults.openclaw_user_agent;
                     self.openclaw_models = defaults.openclaw_models;
                     self.hermes_api_mode = defaults.hermes_api_mode;
@@ -629,7 +647,11 @@ impl ProviderAddFormState {
             self.codex_impersonate_claude_code = false;
             self.codex_max_output_tokens.set("");
             match template_id {
-                ProviderTemplateId::Custom => {}
+                ProviderTemplateId::Custom => {
+                    self.agy_wire_protocol = AgyWireProtocol::Genai;
+                    self.agy_models.set("");
+                    self.agy_ca_cert_path.set("");
+                }
                 ProviderTemplateId::ClaudeOfficial => {
                     self.reset_claude_template_state();
                     self.extra = json!({
@@ -685,15 +707,27 @@ impl ProviderAddFormState {
                     self.apply_builtin_provider_preset(preset);
                 }
                 ProviderTemplateId::GoogleOAuth => {
-                    self.extra = json!({
-                        "category": "official",
-                        "meta": {
-                            "partnerPromotionKey": "google-official",
-                        }
-                    });
-                    self.name.set("Google OAuth");
-                    self.website_url.set("https://ai.google.dev");
-                    self.gemini_auth_type = GeminiAuthType::OAuth;
+                    if matches!(self.app_type, AppType::Agy) {
+                        self.extra = json!({
+                            "category": "official",
+                        });
+                        self.name.set("Antigravity Official");
+                        self.website_url.set("https://antigravity.google");
+                        self.gemini_auth_type = GeminiAuthType::OAuth;
+                        self.agy_wire_protocol = AgyWireProtocol::Genai;
+                        self.agy_models.set("");
+                        self.agy_ca_cert_path.set("");
+                    } else {
+                        self.extra = json!({
+                            "category": "official",
+                            "meta": {
+                                "partnerPromotionKey": "google-official",
+                            }
+                        });
+                        self.name.set("Google OAuth");
+                        self.website_url.set("https://ai.google.dev");
+                        self.gemini_auth_type = GeminiAuthType::OAuth;
+                    }
                 }
             };
         }
@@ -815,6 +849,15 @@ impl ProviderAddFormState {
                 self.gemini_api_key.set("");
                 self.gemini_base_url.set(preset.gemini_base_url);
                 self.gemini_model.set(GEMINI_DEFAULT_MODEL);
+            }
+            AppType::Agy => {
+                self.gemini_auth_type = GeminiAuthType::ApiKey;
+                self.gemini_api_key.set("");
+                self.gemini_base_url.set(preset.gemini_base_url);
+                self.gemini_model.set(GEMINI_DEFAULT_MODEL);
+                self.agy_wire_protocol = AgyWireProtocol::Genai;
+                self.agy_models.set("");
+                self.agy_ca_cert_path.set("");
             }
             AppType::OpenCode => {
                 let family = sponsor_model_family(preset.id);

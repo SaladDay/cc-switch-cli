@@ -296,6 +296,19 @@ impl ProviderAddFormState {
 
         self.update_provider_meta(&mut provider_obj);
 
+        if matches!(self.app_type, AppType::Agy) {
+            match self.gemini_auth_type {
+                GeminiAuthType::OAuth => {
+                    provider_obj.insert("category".to_string(), json!("official"));
+                }
+                GeminiAuthType::ApiKey => {
+                    if provider_obj.get("category").and_then(Value::as_str) == Some("official") {
+                        provider_obj.remove("category");
+                    }
+                }
+            }
+        }
+
         let settings_value = provider_obj
             .entry("settingsConfig".to_string())
             .or_insert_with(|| json!({}));
@@ -482,6 +495,65 @@ impl ProviderAddFormState {
                     }
                 }
             }
+            AppType::Agy => match self.gemini_auth_type {
+                GeminiAuthType::OAuth => {
+                    settings_obj.remove("env");
+                    settings_obj.remove("gateway");
+                }
+                GeminiAuthType::ApiKey => {
+                    let env_value = settings_obj
+                        .entry("env".to_string())
+                        .or_insert_with(|| json!({}));
+                    if !env_value.is_object() {
+                        *env_value = json!({});
+                    }
+                    let env_obj = env_value
+                        .as_object_mut()
+                        .expect("env must be a JSON object");
+                    set_or_remove_trimmed(env_obj, "GEMINI_API_KEY", &self.gemini_api_key.value);
+                    set_or_remove_trimmed(
+                        env_obj,
+                        "GOOGLE_GEMINI_BASE_URL",
+                        &self.gemini_base_url.value,
+                    );
+                    if env_obj.is_empty() {
+                        settings_obj.remove("env");
+                    }
+
+                    let gateway_value = settings_obj
+                        .entry("gateway".to_string())
+                        .or_insert_with(|| json!({}));
+                    if !gateway_value.is_object() {
+                        *gateway_value = json!({});
+                    }
+                    let gateway_obj = gateway_value
+                        .as_object_mut()
+                        .expect("gateway must be a JSON object");
+                    gateway_obj.insert(
+                        "wireProtocol".to_string(),
+                        json!(self.agy_wire_protocol.as_str()),
+                    );
+                    set_or_remove_trimmed(gateway_obj, "defaultModel", &self.gemini_model.value);
+                    let mut parsed_models: Vec<String> = Vec::new();
+                    for item in self
+                        .agy_models
+                        .value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !parsed_models.iter().any(|existing| existing == item) {
+                            parsed_models.push(item.to_string());
+                        }
+                    }
+                    if parsed_models.is_empty() {
+                        gateway_obj.remove("models");
+                    } else {
+                        gateway_obj.insert("models".to_string(), json!(parsed_models));
+                    }
+                    set_or_remove_trimmed(gateway_obj, "caCertPath", &self.agy_ca_cert_path.value);
+                }
+            },
             AppType::OpenCode => {
                 let npm_package = self.opencode_npm_package.value.trim();
                 settings_obj.insert(
@@ -1424,8 +1496,12 @@ pub(crate) fn strip_common_config_from_settings(
             )
             .map_err(|e| e.to_string())?;
         }
-        AppType::Claude | AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => {
-        }
+        AppType::Claude
+        | AppType::OpenCode
+        | AppType::Hermes
+        | AppType::OpenClaw
+        | AppType::Pi
+        | AppType::Agy => {}
         AppType::Codex => {
             *settings_value = ProviderService::remove_common_config_from_settings_for_preview(
                 app_type,

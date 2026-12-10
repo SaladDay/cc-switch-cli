@@ -108,11 +108,21 @@ impl NavItem {
         NavItem::Exit,
     ];
 
+    pub const AGY_ALL: [NavItem; 6] = [
+        NavItem::Main,
+        NavItem::Providers,
+        NavItem::Usage,
+        NavItem::Config,
+        NavItem::Settings,
+        NavItem::Exit,
+    ];
+
     pub fn all_for_app(app_type: &AppType) -> &'static [NavItem] {
         match app_type {
             AppType::OpenClaw => &Self::OPENCLAW_ALL,
             AppType::Hermes => &Self::HERMES_ALL,
             AppType::Pi => &Self::PI_ALL,
+            AppType::Agy => &Self::AGY_ALL,
             _ => &Self::ALL,
         }
     }

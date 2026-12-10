@@ -657,6 +657,7 @@ impl Database {
                 AppType::OpenCode,
                 AppType::Hermes,
                 AppType::OpenClaw,
+                AppType::Agy,
             ] {
                 let app_key = app.as_str();
                 let manager = config.get_manager(&app);
