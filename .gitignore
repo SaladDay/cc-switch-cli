@@ -31,8 +31,13 @@ scripts/*
 !scripts/test_benchmark_cc_switch.py
 
 .agent/
-.agents/
-/.agents/skills/review-pr/
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/verify-cc-switch/
+!.agents/skills/verify-cc-switch/SKILL.md
+__pycache__/
+*.pyc
 .worktrees/
 docs/superpowers/
 .omx/
