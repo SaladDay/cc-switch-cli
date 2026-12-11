@@ -1059,13 +1059,29 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     impl Immutable {
+        /// Toggle the user immutable flag with chflags(2), as `chflags uchg` and
+        /// `chflags nouchg` do.  Calling the system call directly keeps the
+        /// test working where /usr/bin/chflags cannot be run, such as in the
+        /// Nix build sandbox.
         fn set(path: &Path, on: bool) {
-            let status = std::process::Command::new("/usr/bin/chflags")
-                .arg(if on { "uchg" } else { "nouchg" })
-                .arg(path)
-                .status()
-                .unwrap();
-            assert!(status.success());
+            use std::os::macos::fs::MetadataExt;
+            use std::os::unix::ffi::OsStrExt;
+
+            let flags = fs::metadata(path).unwrap().st_flags();
+            let flags = if on {
+                flags | libc::UF_IMMUTABLE
+            } else {
+                flags & !libc::UF_IMMUTABLE
+            };
+            let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::chflags(c_path.as_ptr(), flags) };
+            assert_eq!(
+                rc,
+                0,
+                "chflags {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
         }
     }
 
