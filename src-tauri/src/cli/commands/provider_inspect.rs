@@ -310,7 +310,10 @@ pub(crate) fn stream_check_provider(
 
     println!(
         "{}",
-        info(&format!("Running stream check for '{}'...", provider.name))
+        info(&format!(
+            "Running connectivity check for '{}'...",
+            provider.name
+        ))
     );
 
     let runtime = tokio::runtime::Runtime::new()
@@ -324,16 +327,16 @@ pub(crate) fn stream_check_provider(
         .db
         .save_stream_check_log(id, &provider.name, app_type.as_str(), &result);
 
-    println!("{}", highlight("Stream Check"));
+    println!("{}", highlight(texts::tui_stream_check_title()));
     println!("{}", "═".repeat(60));
     for line in crate::cli::tui::build_stream_check_result_lines(&provider.name, &result) {
         println!("{}", line);
     }
     println!();
     if result.success {
-        println!("{}", success("✓ Stream check completed successfully"));
+        println!("{}", success("✓ Provider endpoint is reachable"));
     } else {
-        println!("{}", warning("Stream check finished with errors."));
+        println!("{}", warning("Provider endpoint is unreachable."));
     }
 
     Ok(())

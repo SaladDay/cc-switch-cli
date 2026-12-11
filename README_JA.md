@@ -151,7 +151,7 @@ cc-switch provider list              # プロバイダーを一覧表示
 cc-switch provider switch <id>       # プロバイダーを切り替え
 cc-switch use <id>                   # プロバイダーを切り替え（ショートカット）
 cc-switch provider export <id>       # Claude プロバイダーを単独の設定ファイルにエクスポート
-cc-switch provider stream-check <id> # プロバイダーのストリームの正常性を確認
+cc-switch provider stream-check <id> # プロバイダーの HTTP 接続を確認
 cc-switch start claude <id>          # グローバル設定を切り替えずに、このプロバイダーで Claude を起動
 cc-switch start codex <id>           # グローバル設定を切り替えずに、このプロバイダーで Codex を起動
 cc-switch start codex <id> --shared-sessions # プロバイダー間で永続的な Codex 履歴を共有
@@ -346,7 +346,7 @@ cc-switch provider duplicate <id>    # プロバイダーを複製
 cc-switch provider delete <id>       # プロバイダーを削除
 cc-switch provider export <id>       # Claude が自動読み込みする ./.claude/settings.local.json にエクスポート
 cc-switch provider speedtest <id>    # API のレイテンシを測定
-cc-switch provider stream-check <id> # ストリームの正常性を確認
+cc-switch provider stream-check <id> # HTTP 接続を確認
 cc-switch provider fetch-models <id> # リモートのモデル一覧を取得
 cc-switch provider export <id> --output ~/.claude/settings-demo.json # 設定ファイルの出力先を指定
 ```
