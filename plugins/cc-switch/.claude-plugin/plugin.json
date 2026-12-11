@@ -1,0 +1,23 @@
+{
+  "name": "cc-switch",
+  "version": "5.11.4",
+  "description": "Manage Claude Code, Codex, Gemini, OpenCode, Hermes, OpenClaw, and Pi provider configs, MCP, prompts, skills, proxy routes, and sync from one CLI/TUI.",
+  "author": {
+    "name": "SaladDay",
+    "url": "https://github.com/SaladDay"
+  },
+  "homepage": "https://github.com/SaladDay/cc-switch-cli",
+  "repository": "https://github.com/SaladDay/cc-switch-cli",
+  "license": "MIT",
+  "keywords": [
+    "cc-switch",
+    "claude-code",
+    "codex",
+    "gemini",
+    "opencode",
+    "providers",
+    "mcp",
+    "proxy",
+    "agent-skills"
+  ]
+}

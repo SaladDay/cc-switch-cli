@@ -41,6 +41,8 @@ __pycache__/
 .worktrees/
 docs/superpowers/
 .omx/
+!.agents/plugins/
+!.agents/plugins/**
 .superpowers/
 skills-lock.json
 /skills/
