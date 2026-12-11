@@ -8,7 +8,6 @@
   "plugins": [
     {
       "name": "cc-switch",
-      "displayName": "CC-Switch CLI",
       "source": "./plugins/cc-switch",
       "description": "Manage Claude Code, Codex, Gemini, OpenCode, Hermes, OpenClaw, and Pi provider configs, MCP, prompts, skills, proxy routes, and sync from one CLI/TUI.",
       "category": "productivity",
