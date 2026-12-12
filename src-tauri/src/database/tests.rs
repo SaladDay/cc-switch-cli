@@ -4496,6 +4496,7 @@ fn model_pricing_seeds_v31_models_and_reverts_expired_promotions() {
             ("qwen4-max", ("1.50", "4.50", "0.075", "1.875")),
             ("gpt-6.2-sol", ("2", "10", "0.10", "2.50")),
             ("gpt-6.2-astra", ("8", "40", "0.40", "10")),
+            ("gpt-6.3-astra", ("8", "40", "0.40", "10")),
             ("gemini-4-neon", ("3.00", "15.00", "0.15", "0")),
             ("gemini-4-hydrogen", ("1.50", "7.50", "0.075", "0")),
         ] {

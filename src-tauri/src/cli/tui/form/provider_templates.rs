@@ -6,7 +6,7 @@ use crate::provider_preset_builtin::{
 use crate::provider_preset_models::{
     codex_oauth_claude_env, sponsor_codex_model, sponsor_hermes_models, sponsor_model_family,
     sponsor_openclaw_models, sponsor_opencode_settings, SponsorModelFamily, CODEX_DEFAULT_MODEL,
-    CODEX_OAUTH_FAST_MODEL, GEMINI_DEFAULT_MODEL,
+    CODEX_OAUTH_FABLE_MODEL, CODEX_OAUTH_FAST_MODEL, GEMINI_DEFAULT_MODEL,
 };
 use crate::provider_preset_pi::{
     PiProviderPreset, PI_BUILTIN_PROVIDER_PRESETS, PI_SPONSOR_PROVIDER_PRESETS,
@@ -684,6 +684,7 @@ impl ProviderAddFormState {
                     self.claude_haiku_model.set(CODEX_OAUTH_FAST_MODEL);
                     self.claude_sonnet_model.set(CODEX_DEFAULT_MODEL);
                     self.claude_opus_model.set(CODEX_DEFAULT_MODEL);
+                    self.claude_fable_model.set(CODEX_OAUTH_FABLE_MODEL);
                     self.claude_hide_attribution = true;
                     self.claude_hide_attribution_touched = true;
                 }

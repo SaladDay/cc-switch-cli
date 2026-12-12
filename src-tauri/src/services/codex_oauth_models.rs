@@ -162,8 +162,8 @@ mod tests {
             .map(|part| part.parse().unwrap())
             .collect();
         // The catalog gate can exceed a model's advertised minimal_client_version:
-        // GPT-6.2 is absent from the ChatGPT-account catalog below 0.169.0.
-        assert!(parts.as_slice() >= [0, 169, 0].as_slice());
+        // GPT-6.3 Astra is absent from the ChatGPT-account catalog below 0.177.1.
+        assert!(parts.as_slice() >= [0, 177, 1].as_slice());
         assert_eq!(request.headers()["version"], version);
         let models = parse_models(json!({"models": [{
             "slug": "gpt-6-astra", "minimal_client_version": "0.153.0"
