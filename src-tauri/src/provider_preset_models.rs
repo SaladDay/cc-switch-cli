@@ -10,8 +10,13 @@ pub(crate) const CLAUDE_HAIKU_NAME: &str = "Claude Haiku 5.5";
 pub(crate) const CODEX_DEFAULT_MODEL: &str = "gpt-6.2-sol";
 pub(crate) const CODEX_DEFAULT_MODEL_NAME: &str = "GPT-6.2 Sol";
 pub(crate) const CODEX_OAUTH_FAST_MODEL: &str = "gpt-6-luna";
+/// GPT-6.3 系列只有 Astra（2026-12-11）。最难任务走 Fable 档，日常默认仍是 Sol。
+/// https://developers.openai.com/api/docs/models/gpt-6.3-astra
+pub(crate) const CODEX_OAUTH_FABLE_MODEL: &str = "gpt-6.3-astra";
 // Codex 订阅后端把 GPT 系窗口封在 272K（超过 272K 输入按 2 倍计价），
 // 与上游 cc-switch 的 GPT_CONTEXT_WINDOW_CAP 保持同值。
+// Claude Code 只有一个压缩窗口，Haiku 档是 Luna，所以共享窗口留在 272K，
+// 不把 Sol 的 Codex 默认 500K 或 API 的 1,050,000 写进来。
 pub(crate) const CODEX_OAUTH_CONTEXT_TOKENS: &str = "272000";
 
 pub(crate) const GEMINI_DEFAULT_MODEL: &str = "gemini-3.8-flash";
@@ -75,6 +80,7 @@ pub(crate) fn codex_oauth_claude_env() -> Value {
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": CODEX_OAUTH_FAST_MODEL,
         "ANTHROPIC_DEFAULT_SONNET_MODEL": CODEX_DEFAULT_MODEL,
         "ANTHROPIC_DEFAULT_OPUS_MODEL": CODEX_DEFAULT_MODEL,
+        "ANTHROPIC_DEFAULT_FABLE_MODEL": CODEX_OAUTH_FABLE_MODEL,
         "CLAUDE_CODE_MAX_CONTEXT_TOKENS": CODEX_OAUTH_CONTEXT_TOKENS,
         "CLAUDE_CODE_AUTO_COMPACT_WINDOW": CODEX_OAUTH_CONTEXT_TOKENS,
     })
@@ -228,7 +234,20 @@ mod tests {
         assert_eq!(CLAUDE_HAIKU_MODEL, "claude-haiku-5-5");
         assert_eq!(CODEX_DEFAULT_MODEL, "gpt-6.2-sol");
         assert_eq!(CODEX_OAUTH_FAST_MODEL, "gpt-6-luna");
+        assert_eq!(CODEX_OAUTH_FABLE_MODEL, "gpt-6.3-astra");
         assert_eq!(GEMINI_DEFAULT_MODEL, "gemini-3.8-flash");
+    }
+
+    #[test]
+    fn codex_oauth_claude_env_routes_fable_to_gpt_6_3_astra() {
+        let env = codex_oauth_claude_env();
+        assert_eq!(env["ANTHROPIC_MODEL"], "gpt-6.2-sol");
+        assert_eq!(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], "gpt-6.2-sol");
+        assert_eq!(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], "gpt-6.2-sol");
+        assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "gpt-6-luna");
+        assert_eq!(env["ANTHROPIC_DEFAULT_FABLE_MODEL"], "gpt-6.3-astra");
+        assert_eq!(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "272000");
+        assert_eq!(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "272000");
     }
 
     #[test]

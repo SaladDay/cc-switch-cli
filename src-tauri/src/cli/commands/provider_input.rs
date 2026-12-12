@@ -1420,6 +1420,10 @@ requires_openai_auth = true
             "gpt-6-luna"
         );
         assert_eq!(
+            provider.settings_config["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"],
+            "gpt-6.3-astra"
+        );
+        assert_eq!(
             provider.settings_config["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"],
             "272000"
         );

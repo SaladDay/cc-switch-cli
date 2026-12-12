@@ -945,10 +945,10 @@ mod tests {
             .split('.')
             .map(|part| part.parse().unwrap())
             .collect();
-        // The ChatGPT-account catalog only lists GPT-6.2 for Codex >= 0.169.0.
+        // The ChatGPT-account catalog lists GPT-6.3 Astra for Codex >= 0.177.1.
         assert!(
-            version.as_slice() >= [0, 169, 0].as_slice(),
-            "ChatGPT OAuth requests should advertise Codex >= 0.169.0; sent {version:?}"
+            version.as_slice() >= [0, 177, 1].as_slice(),
+            "ChatGPT OAuth requests should advertise Codex >= 0.177.1; sent {version:?}"
         );
     }
 

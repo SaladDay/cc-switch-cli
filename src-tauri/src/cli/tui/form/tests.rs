@@ -848,6 +848,7 @@ fn provider_add_form_codex_oauth_template_matches_upstream_contract() {
     assert_eq!(form.claude_haiku_model.value, "gpt-6-luna");
     assert_eq!(form.claude_sonnet_model.value, "gpt-6.2-sol");
     assert_eq!(form.claude_opus_model.value, "gpt-6.2-sol");
+    assert_eq!(form.claude_fable_model.value, "gpt-6.3-astra");
     assert!(!form.codex_fast_mode);
     assert!(form.claude_hide_attribution);
 
@@ -885,6 +886,10 @@ fn provider_add_form_codex_oauth_template_matches_upstream_contract() {
     assert_eq!(
         provider["settingsConfig"]["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"],
         "272000"
+    );
+    assert_eq!(
+        provider["settingsConfig"]["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"],
+        "gpt-6.3-astra"
     );
     assert!(
         provider["settingsConfig"]["env"]

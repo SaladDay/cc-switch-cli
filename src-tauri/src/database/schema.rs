@@ -1969,6 +1969,10 @@ impl Database {
             "gpt-6-astra", "GPT-6 Astra", "10", "50", "1", "12.5";
             "gpt-6.2-sol", "GPT-6.2 Sol", "2", "10", "0.10", "2.50";
             "gpt-6.2-astra", "GPT-6.2 Astra", "8", "40", "0.40", "10";
+            // GPT-6.3 Astra（2026-12-11）：短上下文与 6.2 Astra 同价。超过 272K
+            // 输入按长上下文价（16 / 0.80 / 60，30 分钟 cache write 20），不入表。
+            // https://developers.openai.com/api/docs/models/gpt-6.3-astra
+            "gpt-6.3-astra", "GPT-6.3 Astra", "8", "40", "0.40", "10";
             "gpt-6.1-sol", "GPT-6.1 Sol", "2", "10", "0.10", "2.50";
             "gpt-6.1-terra", "GPT-6.1 Terra", "1", "5", "0.05", "1.25";
             "gpt-6-sol", "GPT-6 Sol", "2", "10", "0.20", "2.50";

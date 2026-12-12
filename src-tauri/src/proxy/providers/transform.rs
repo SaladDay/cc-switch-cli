@@ -1121,7 +1121,12 @@ mod tests {
 
     #[test]
     fn anthropic_to_openai_preserves_max_for_supported_models() {
-        for (model, expected) in [("gpt-5.6-sol", "max"), ("gpt-5.5", "xhigh")] {
+        for (model, expected) in [
+            ("gpt-5.6-sol", "max"),
+            ("gpt-5.5", "xhigh"),
+            // 2026-12-11: gpt-6.3-astra effort includes max.
+            ("gpt-6.3-astra", "max"),
+        ] {
             let input = json!({
                 "model": model,
                 "thinking": {"type": "adaptive"},
