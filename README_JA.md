@@ -453,6 +453,20 @@ cc-switch sessions delete <id>       # 保存済みセッションを削除
 cc-switch sessions sync-usage --all  # ローカルログを使用統計に同期
 ```
 
+### ☁️ S3 互換同期
+
+TUI の **Config → Cloud Sync → S3 Compatible → Configure** を開きます。既存のバケットと、バケット内のオブジェクトを読み取り、書き込み、確認できる認証情報を指定します。AWS S3 ではバケットのリージョンを使用します。MinIO や Cloudflare R2 などの互換サービスでは、バケット名やオブジェクトパスを含めずにサービスのエンドポイントも入力します。
+
+設定を保存して接続を確認してから、同期を有効にします。スナップショットを共有する端末では、バケット、リモートルート、プロファイルを揃えます。プロファイルを分けると、スナップショットを別々に管理できます。
+
+設定後は、CLI でも同じ操作を実行できます。
+
+```bash
+cc-switch config s3 check-connection
+cc-switch config s3 upload
+cc-switch config s3 download
+```
+
 ### ⚙️ 設定管理
 
 設定のバックアップ、インポート、エクスポートを管理します。

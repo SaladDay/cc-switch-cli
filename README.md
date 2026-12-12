@@ -447,6 +447,20 @@ cc-switch sessions delete <id>       # Delete a saved session
 cc-switch sessions sync-usage --all  # Sync local logs into usage statistics
 ```
 
+### ☁️ S3-compatible sync
+
+Open **Config → Cloud Sync → S3 Compatible → Configure** in the TUI. Use an existing bucket and credentials that can read, write, and inspect objects in the bucket. Use the bucket's region for AWS S3. For an S3-compatible service such as MinIO or Cloudflare R2, also enter its service endpoint, without the bucket or object path.
+
+Save the configuration, run the connection check, then enable sync. Devices sharing a snapshot need the same bucket, remote root, and profile. Use a different profile to keep snapshots separate.
+
+After setup, the same operations are available from the CLI.
+
+```bash
+cc-switch config s3 check-connection
+cc-switch config s3 upload
+cc-switch config s3 download
+```
+
 ### ⚙️ Configuration Management
 
 Manage configuration backups, imports, and exports.
