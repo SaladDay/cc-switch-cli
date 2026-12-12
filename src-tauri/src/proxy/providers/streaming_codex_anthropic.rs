@@ -16,12 +16,13 @@ use super::transform_codex_anthropic::{
     decode_anthropic_thinking_block, ANTHROPIC_THINKING_ENCRYPTED_PREFIX,
 };
 use super::transform_codex_chat::{
+    is_actionable_response_item, response_message_item_id_indexed,
     response_tool_call_item_from_chat_name, response_tool_call_item_id_from_chat_name,
     CodexToolContext,
 };
 use super::transform_responses::sanitize_anthropic_tool_use_input_json;
 use crate::proxy::json_canonical::canonicalize_tool_arguments_str;
-use crate::proxy::sse::{strip_sse_field, take_sse_block};
+use crate::proxy::sse::{compact_sse_string, next_sse_block_range, strip_sse_field};
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
@@ -176,7 +177,7 @@ impl AnthropicToResponsesState {
         match block_type {
             "text" => {
                 let output_index = self.next_output_index();
-                let item_id = format!("{}_msg_{output_index}", self.response_id);
+                let item_id = response_message_item_id_indexed(&self.response_id, output_index);
                 events.push(sse::message_item_added(output_index, &item_id));
                 events.push(sse::message_content_part_added(output_index, &item_id));
                 self.blocks.insert(
@@ -445,11 +446,14 @@ impl AnthropicToResponsesState {
     /// started tool call). Used to distinguish a truncated-with-output stream (report
     /// incomplete) from one that produced nothing (report failed).
     fn has_substantive_output(&self) -> bool {
-        !self.output_items.is_empty()
+        self.output_items
+            .iter()
+            .any(|(_, item)| is_actionable_response_item(item))
             || self.blocks.values().any(|b| {
-                !b.accum.trim().is_empty()
-                    || !b.call_id.trim().is_empty()
-                    || !b.name.trim().is_empty()
+                b.kind != BlockKind::Thinking
+                    && (!b.accum.trim().is_empty()
+                        || !b.call_id.trim().is_empty()
+                        || !b.name.trim().is_empty())
             })
     }
 
@@ -672,6 +676,7 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let mut buffer = String::new();
+        let mut consumed = 0usize;
         let mut utf8_remainder: Vec<u8> = Vec::new();
         let mut state = AnthropicToResponsesState::with_tool_context(tool_context);
         let mut stream_failed = false;
@@ -686,9 +691,10 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
                     // A few compatible gateways ignore stream:true and return one
                     // JSON document. Hold that body intact (including pretty-printed
                     // blank lines) until EOF instead of discarding it as SSE blocks.
-                    if json_document_candidate(&buffer).is_none() {
-                        while let Some(block) = take_sse_block(&mut buffer) {
-                            let (events, failed) = process_anthropic_sse_block(&mut state, &block);
+                    if json_document_candidate(&buffer[consumed..]).is_none() {
+                        while let Some(range) = next_sse_block_range(&buffer, &mut consumed) {
+                            let (events, failed) =
+                                process_anthropic_sse_block(&mut state, &buffer[range]);
                             for event in events {
                                 yield Ok(event);
                             }
@@ -697,6 +703,7 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
                                 break;
                             }
                         }
+                        compact_sse_string(&mut buffer, &mut consumed);
                     }
 
                     if stream_failed {
@@ -719,9 +726,10 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
         // Process a final event even when the upstream omitted the trailing blank
         // line. This is common with buffering reverse proxies and must not discard
         // the last delta or terminal message_stop.
-        if !stream_failed && !buffer.trim().is_empty() {
+        let tail = &buffer[consumed..];
+        if !stream_failed && !tail.trim().is_empty() {
             if !state.response_started {
-                if let Some(candidate) = json_document_candidate(&buffer) {
+                if let Some(candidate) = json_document_candidate(tail) {
                     if let Ok(body) = serde_json::from_str::<Value>(candidate) {
                         for event in responses_sse_events_from_anthropic_message(
                             &body,
@@ -734,7 +742,7 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
                 }
             }
             if !state.completed {
-                let (events, failed) = process_anthropic_sse_block(&mut state, &buffer);
+                let (events, failed) = process_anthropic_sse_block(&mut state, tail);
                 for event in events {
                     yield Ok(event);
                 }
@@ -1235,5 +1243,33 @@ mod tests {
         let merged = run(input).await;
         assert!(merged.contains("event: response.failed"));
         assert!(merged.contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn empty_text_block_after_thinking_still_reports_max_tokens() {
+        let input = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_capped\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"thinking\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let merged = run(input).await;
+        assert!(merged.contains("event: response.incomplete"));
+        assert!(merged.contains("max_output_tokens"));
+        assert!(!merged.contains("event: response.completed"));
     }
 }

@@ -549,7 +549,7 @@ fn provider_add_form_codex_builtin_presets_match_upstream_fields() {
             "OpenRouter",
             "openrouter",
             "https://openrouter.ai/api/v1",
-            "openai/gpt-6.1-sol",
+            "openai/gpt-6.2-sol",
             "openai_responses",
             0,
         ),
@@ -633,7 +633,7 @@ fn provider_add_form_codex_builtin_presets_match_upstream_fields() {
 fn qiniu_and_fenno_templates_keep_distinct_models_in_cli_and_tui() {
     for (label, template, model) in [
         ("Qiniu", ProviderAddTemplate::Qiniu, "gpt-6-astra"),
-        ("FennoAI", ProviderAddTemplate::Fenno, "gpt-6.1-sol"),
+        ("FennoAI", ProviderAddTemplate::Fenno, "gpt-6.2-sol"),
     ] {
         for app in [
             AppType::Codex,
@@ -844,10 +844,10 @@ fn provider_add_form_codex_oauth_template_matches_upstream_contract() {
         form.claude_api_format,
         crate::cli::tui::form::ClaudeApiFormat::OpenAiResponses
     );
-    assert_eq!(form.claude_model.value, "gpt-6.1-sol");
+    assert_eq!(form.claude_model.value, "gpt-6.2-sol");
     assert_eq!(form.claude_haiku_model.value, "gpt-6-luna");
-    assert_eq!(form.claude_sonnet_model.value, "gpt-6.1-sol");
-    assert_eq!(form.claude_opus_model.value, "gpt-6.1-sol");
+    assert_eq!(form.claude_sonnet_model.value, "gpt-6.2-sol");
+    assert_eq!(form.claude_opus_model.value, "gpt-6.2-sol");
     assert!(!form.codex_fast_mode);
     assert!(form.claude_hide_attribution);
 
@@ -1122,7 +1122,7 @@ fn provider_add_form_dds_template_codex_sets_base_url_and_partner_meta() {
         .as_str()
         .expect("settingsConfig.config should be string");
     assert!(cfg.contains("base_url = \"https://www.ddshub.cc\""));
-    assert!(cfg.contains("model = \"gpt-6.1-sol\""));
+    assert!(cfg.contains("model = \"gpt-6.2-sol\""));
     assert!(cfg.contains("wire_api = \"responses\""));
     assert!(cfg.contains("requires_openai_auth = true"));
     let meta = provider["meta"]
@@ -1389,7 +1389,7 @@ fn provider_add_form_runapi_template_codex_sets_v1_base_url() {
     assert!(cfg.contains("[model_providers.custom]"));
     assert!(cfg.contains("name = \"RunAPI\""));
     assert!(cfg.contains("base_url = \"https://runapi.co/v1\""));
-    assert!(cfg.contains("model = \"gpt-6.1-sol\""));
+    assert!(cfg.contains("model = \"gpt-6.2-sol\""));
     assert!(cfg.contains("wire_api = \"responses\""));
     assert_eq!(provider["meta"]["partnerPromotionKey"], "runapi");
 }
@@ -2865,7 +2865,7 @@ fn provider_add_form_aicodemirror_template_codex_preserves_third_party_auth_beha
         .as_str()
         .expect("settingsConfig.config should be string");
     assert!(cfg.contains("base_url = \"https://api.aicodemirror.ai/api/codex/backend-api/codex\""));
-    assert!(cfg.contains("model = \"gpt-6.1-sol\""));
+    assert!(cfg.contains("model = \"gpt-6.2-sol\""));
     assert!(cfg.contains("wire_api = \"responses\""));
     assert!(cfg.contains("requires_openai_auth = true"));
     assert!(form.codex_api_key.value.is_empty());
@@ -2890,7 +2890,7 @@ fn provider_add_form_codex_custom_defaults_to_upstream_model() {
     let form = ProviderAddFormState::new(AppType::Codex);
 
     assert_eq!(form.codex_base_url.value, "");
-    assert_eq!(form.codex_model.value, "gpt-6.1-sol");
+    assert_eq!(form.codex_model.value, "gpt-6.2-sol");
 }
 
 #[test]
@@ -7410,6 +7410,16 @@ fn provider_add_form_usage_query_table_fields_hide_script_row() {
 }
 
 #[test]
+fn opencode_go_usage_query_recognizes_the_current_base_url() {
+    assert_eq!(
+        super::provider_state::detect_coding_plan_provider_for_usage_query(
+            "https://opencode.ai/inference/go/anthropic"
+        ),
+        Some("opencode_go")
+    );
+}
+
+#[test]
 fn opencode_go_templates_enable_token_plan_usage_query() {
     for app_type in [AppType::Claude, AppType::Codex, AppType::Pi] {
         let mut form = ProviderAddFormState::new(app_type.clone());
@@ -7758,7 +7768,7 @@ fn api88_claude_key_and_pi_catalog_survive_form_save() {
     pi.apply_template(template_index_by_label(AppType::Pi, "88API"), &[]);
     let saved = pi.to_provider_json_value();
     assert_eq!(saved["id"], "cc-switch-88api");
-    assert_eq!(saved["settingsConfig"]["baseUrl"], "https://api.88api.ai");
+    assert_eq!(saved["settingsConfig"]["baseUrl"], "https://api.88api.net");
     assert_eq!(saved["settingsConfig"]["api"], "anthropic-messages");
     assert_eq!(
         saved["settingsConfig"]["models"].as_array().unwrap().len(),
@@ -7770,7 +7780,7 @@ fn api88_claude_key_and_pi_catalog_survive_form_save() {
     );
     assert_eq!(
         crate::provider_preset_sponsors::API88.register_url,
-        "https://88api.ai/sign-up?aff=TeNl"
+        "https://88api.net/sign-up?aff=TeNl"
     );
 }
 
@@ -8178,4 +8188,78 @@ fn codex_official_managed_account_binding_round_trip() {
     assert!(native["meta"].get("authBinding").is_none());
     assert!(native["meta"].get("providerType").is_none());
     assert_eq!(native["meta"]["codexOfficial"], true);
+}
+
+#[test]
+fn agy_form_gateway_official_and_sponsor_templates_roundtrip() {
+    let mut official_form = ProviderAddFormState::new(AppType::Agy);
+    official_form.apply_template(
+        template_index_by_label(AppType::Agy, "Antigravity Official"),
+        &[],
+    );
+    assert_eq!(official_form.gemini_auth_type, GeminiAuthType::OAuth);
+    let official_json = official_form.to_provider_json_value();
+    assert_eq!(official_json["category"], "official");
+    assert_eq!(official_json["settingsConfig"], json!({}));
+
+    let mut sponsor_form = ProviderAddFormState::new(AppType::Agy);
+    sponsor_form.apply_template(template_index_by_label(AppType::Agy, "88API"), &[]);
+    assert_eq!(sponsor_form.gemini_auth_type, GeminiAuthType::ApiKey);
+    assert_eq!(sponsor_form.gemini_base_url.value, "https://api.88api.net");
+
+    let mut custom = ProviderAddFormState::new(AppType::Agy);
+    custom.name.set("Relay Agy");
+    custom.id.set("relay-agy");
+    custom.agy_wire_protocol = super::AgyWireProtocol::Openai;
+    custom.gemini_api_key.set("sk-relay-agy");
+    custom.gemini_base_url.set("https://relay.example/v1");
+    custom.gemini_model.set("claude-opus-4-6");
+    custom.agy_models.set("claude-opus-4-6, gemini-3.8-flash");
+    custom.agy_ca_cert_path.set("/etc/ssl/relay.pem");
+
+    let saved = custom.to_provider_json_value();
+    assert!(saved.get("category").is_none());
+    assert_eq!(
+        saved["settingsConfig"],
+        json!({
+            "env": {
+                "GEMINI_API_KEY": "sk-relay-agy",
+                "GOOGLE_GEMINI_BASE_URL": "https://relay.example/v1",
+            },
+            "gateway": {
+                "wireProtocol": "openai",
+                "defaultModel": "claude-opus-4-6",
+                "models": ["claude-opus-4-6", "gemini-3.8-flash"],
+                "caCertPath": "/etc/ssl/relay.pem",
+            }
+        })
+    );
+
+    let provider: Provider = serde_json::from_value(saved).unwrap();
+    let reopened = ProviderAddFormState::from_provider(AppType::Agy, &provider);
+    assert_eq!(reopened.gemini_auth_type, GeminiAuthType::ApiKey);
+    assert_eq!(reopened.agy_wire_protocol, super::AgyWireProtocol::Openai);
+    assert_eq!(reopened.gemini_api_key.value, "sk-relay-agy");
+    assert_eq!(reopened.gemini_base_url.value, "https://relay.example/v1");
+    assert_eq!(reopened.gemini_model.value, "claude-opus-4-6");
+    assert_eq!(
+        reopened.agy_models.value,
+        "claude-opus-4-6, gemini-3.8-flash"
+    );
+    assert_eq!(reopened.agy_ca_cert_path.value, "/etc/ssl/relay.pem");
+
+    let mut default_only = ProviderAddFormState::new(AppType::Agy);
+    default_only.name.set("Default Model Agy");
+    default_only.gemini_api_key.set("sk-default");
+    default_only.gemini_model.set("gemini-3.8-flash");
+    default_only.agy_models.set("");
+    let saved_default = default_only.to_provider_json_value();
+    assert_eq!(
+        saved_default["settingsConfig"]["gateway"]["models"],
+        json!(["gemini-3.8-flash"])
+    );
+    assert_eq!(
+        sponsor_form.agy_models.value,
+        crate::provider_preset_models::GEMINI_DEFAULT_MODEL
+    );
 }

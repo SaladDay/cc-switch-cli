@@ -6,7 +6,7 @@
 
 **通过交互式 TUI 或脚本化 CLI，统一管理 Claude Code、Codex、Gemini、OpenCode、Hermes、OpenClaw 和 Pi。**
 
-[![Version](https://img.shields.io/badge/version-5.11.4-blue.svg)](https://github.com/saladday/cc-switch-cli/releases)
+[![Version](https://img.shields.io/badge/version-5.13.0-blue.svg)](https://github.com/saladday/cc-switch-cli/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/saladday/cc-switch-cli/releases)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -30,14 +30,6 @@
 
 <table>
   <tr>
-<td width="180"><a href="https://88api.ai/sign-up?aff=TeNl"><img src="assets/partners/logos/88api-banner.jpg" alt="88API" width="150"></a></td>
-<td>感谢 88API Token聚合平台赞助了本项目！88API 是一家由香港企业运营并且主要面向开发者、创作者与 AI 应用用户的一站式多模型 API 平台，通过统一接口接入文本、图片、语音和视频模型，覆盖 AI 编程、智能翻译、内容创作、配音、图像生成、视频生成等常见工作流。可以直接在 CC-Switch CLI 中完成 Provider 添加并切换，支持国际主流付款方式，可提供发票，提供企业级稳定服务。通过<a href="https://88api.ai/sign-up?aff=TeNl">此链接</a>注册可以获取专属赠送额度！</td>
-</tr>
-  <tr>
-<td width="180"><a href="https://go.apimart.ai/gh-cc-switch-cli"><img src="assets/partners/logos/apimart.png" alt="APIMart" width="150"></a></td>
-<td>感谢 APIMart 赞助了本项目！APIMart 是专注 AI 图片/视频生成的低价 API 平台，GPT-Image-2 低至 $0.006/张，1 美元可出图 160+ 张。图片、视频一套异步 API 通吃，提交任务拿 ID、回调取结果，跑批万张不超时、换模型不改代码。按量付费、无月费，通过<a href="https://go.apimart.ai/gh-cc-switch-cli">此注册链接</a>注册即可开用。</td>
-</tr>
-  <tr>
     <td width="180">
       <a href="https://cubence.com/signup?code=SC3M1CAH&source=ccscli">
         <img src="assets/partners/logos/cubence.png" alt="Cubence" width="150">
@@ -45,6 +37,26 @@
     </td>
     <td>
       感谢 <b>Cubence</b> 赞助本项目！Cubence 是一家致力为客户提供稳定、高效的API中转服务商。从25年9月运营至今，提供了Claude code、Codex、Gemini等多种模型支持。通过<a href="https://cubence.com/signup?code=SC3M1CAH&source=ccscli">此链接</a>注册，并在充值时使用 <code>CCSCLI</code> 优惠码享受9折优惠。
+    </td>
+  </tr>
+  <tr>
+    <td width="180">
+      <a href="https://nekoapi.ai/">
+        <img src="assets/partners/logos/nekocode.jpg" alt="NekoCode" width="150">
+      </a>
+    </td>
+    <td>
+      <b>NekoCode</b> 为开发者提供稳定、高效、可靠的 Claude、Codex 等 AI 模型 API 中转服务，价格透明，接入便捷，支持灵活的按量计费。CCSCLI 用户专享 9 折福利：通过<a href="https://nekoapi.ai/">此链接</a>注册，并在充值时输入优惠码 <code>CCSCLI</code>，即可享受充值 9 折优惠。
+    </td>
+  </tr>
+  <tr>
+    <td width="180">
+      <a href="https://proxy-seller.com/">
+        <img src="assets/partners/logos/proxy-seller.png" alt="Proxy-Seller" width="150">
+      </a>
+    </td>
+    <td>
+      <a href="https://proxy-seller.com/"><b>Proxy-Seller</b></a> 提供住宅、ISP、数据中心（IPv4/IPv6）和移动代理，支持 API 访问，适用于数据采集、自动化和特定地区的工作流。结账时使用优惠码 <b><code>CCSCLI</code></b>，即可享受 <b>15% 折扣（八五折）</b>。
     </td>
   </tr>
   <tr>
@@ -58,6 +70,10 @@
     </td>
   </tr>
 
+  <tr>
+    <td width="180"><a href="https://www.swiftproxy.net/?ref=ccswitchcli"><img src="assets/partners/logos/swiftproxy.png" alt="Swiftproxy" width="150"></a></td>
+    <td>Swiftproxy 在全球 220 多个地点提供超过 9000 万个纯净住宅 IP，支持动态和静态住宅代理，适用于 AI 工作流、跨地区网络访问和需要指定地理位置的任务。支持 HTTP(S)、SOCKS5 和灵活的地理位置选择。可前往 <a href="https://www.swiftproxy.net/?ref=ccswitchcli">Swiftproxy</a> 免费试用，使用优惠码 <code>PROXY90</code> 可享九折。</td>
+  </tr>
   <tr>
     <td width="180">
       <a href="https://www.packyapi.com/register?aff=cc-switch-cli">
@@ -157,7 +173,7 @@ cc-switch --app pi provider list        # 管理 Pi 供应商
 # 支持的应用：`claude`（默认）、`codex`、`gemini`、`opencode`、`hermes`、`openclaw`、`pi`
 ```
 
-需要在多个终端同时使用不同供应商时，请使用 `cc-switch start`。它只影响由该命令启动的 Claude 或 Codex 会话；`provider switch` 和 `use` 仍会切换全局供应商。在 TUI 的供应商页选中供应商后按 `o`，效果相同。
+需要在多个终端同时使用不同供应商时，请使用 `cc-switch start`。它只影响由该命令启动的 Claude 或 Codex 会话；`provider switch` 和 `use` 仍会切换全局供应商。在 macOS/Linux 上，也可以在 TUI 的供应商页选中供应商后按 `o`，效果相同。
 
 在 macOS/Linux 上，为 `start codex` 添加 `--shared-sessions`，即可共享当前配置的 Codex 目录中的会话、归档会话和 SQLite 历史索引。各供应商使用该目录下 `.cc-switch-launches/` 中独立、持久化的私有目录；Codex 会通过这些目录记录会话路径，因此请保留它们。不同供应商可以并行运行；同一供应商已有共享实例运行时，会拒绝第二次共享启动。原生 Codex 的会话写锁也会共享，因此切换供应商继续同一会话前，请先退出原会话。登录变更会回写到对应供应商，启动专用配置不会写回供应商设置。支持透传 `--model`、`resume` 和 `fork`；共享模式不支持 `--config`、`--profile` 和 `--oss` 覆盖。
 
@@ -169,9 +185,9 @@ cc-switch --app pi provider list        # 管理 Pi 供应商
 
 ## 📥 安装
 
-### 方法 1：快速安装（macOS / Linux）
+### 方法 1：快速安装
 
-> Windows 用户请参考下方手动安装。
+macOS / Linux：
 
 ```bash
 curl -fsSL https://github.com/SaladDay/cc-switch-cli/releases/latest/download/install.sh | bash
@@ -181,6 +197,23 @@ curl -fsSL https://github.com/SaladDay/cc-switch-cli/releases/latest/download/in
 
 - 如果目标文件已存在，安装脚本会在 TTY 中提示确认；在非交互环境中，只有设置 `CC_SWITCH_FORCE=1` 才会覆盖。
 - Linux 的 auto 模式固定使用静态 musl 构建，不会回退到 glibc。仅在明确需要且系统兼容时设置 `CC_SWITCH_LINUX_LIBC=glibc`。
+
+Windows（PowerShell，无需管理员权限）：
+
+```powershell
+irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+```
+
+默认将 `cc-switch.exe` 安装到 `%LOCALAPPDATA%\cc-switch`，并把该目录加入用户级 PATH。`CC_SWITCH_INSTALL_DIR` 和 `CC_SWITCH_FORCE` 的用法与上面相同，`CC_SWITCH_VERSION` 可安装指定版本。请在 PowerShell 中先设置再运行命令，例如不经确认直接覆盖，或固定版本：
+
+```powershell
+$env:CC_SWITCH_FORCE = '1'; irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+$env:CC_SWITCH_VERSION = 'v5.11.4'; irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+```
+
+这些变量会在当前 PowerShell 会话中一直生效；关闭窗口，或运行 `Remove-Item Env:CC_SWITCH_FORCE`（或 `Env:CC_SWITCH_VERSION`）即可清除。
+
+如果之前把 `cc-switch.exe` 复制到了 `C:\Windows\System32`，请删除那份副本（需要在管理员终端中操作），否则它会优先于新安装的版本被调用。
 
 <details>
 <summary>手动安装</summary>
@@ -236,10 +269,7 @@ sudo mv cc-switch /usr/local/bin/
 # 下载 zip 文件
 # https://github.com/saladday/cc-switch-cli/releases/latest/download/cc-switch-cli-windows-x64.zip
 
-# 解压后将 cc-switch.exe 移动到 PATH 目录，例如：
-move cc-switch.exe C:\Windows\System32\
-
-# 或者直接运行
+# 解压后将 cc-switch.exe 放到用户级 PATH 中的目录（例如 %LOCALAPPDATA%\cc-switch），或者直接运行
 .\cc-switch.exe
 ```
 
@@ -264,7 +294,8 @@ brew upgrade cc-switch-cli
 ### 方法 3：从源码构建
 
 **前提条件：**
-- Rust 1.85+（[通过 rustup 安装](https://rustup.rs/)）
+- [rustup](https://rustup.rs/) 会使用 [`src-tauri/rust-toolchain.toml`](src-tauri/rust-toolchain.toml) 中指定的 Rust 版本。
+- Windows 上请使用 MSVC Rust 工具链，并安装 Visual Studio C++ 生成工具。
 
 **构建：**
 ```bash
@@ -275,13 +306,16 @@ cargo build --release
 # 二进制位置：./target/release/cc-switch
 ```
 
-**安装到系统：**
-```bash
-# macOS/Linux
-sudo cp target/release/cc-switch /usr/local/bin/
+在 macOS/Linux 上，将可执行文件安装到系统目录：
 
-# Windows
-copy target\release\cc-switch.exe C:\Windows\System32\
+```bash
+sudo cp target/release/cc-switch /usr/local/bin/
+```
+
+在 Windows 上，可直接在 PowerShell 中运行构建产物：
+
+```powershell
+.\target\release\cc-switch.exe --version
 ```
 
 ---
@@ -686,7 +720,7 @@ cc-switch --app codex provider list
 
 ### 环境要求
 
-- **Rust**：1.85+（[rustup](https://rustup.rs/)）
+- **Rust**：[当前检出的版本要求](src-tauri/rust-toolchain.toml)（[rustup](https://rustup.rs/)）
 - **Cargo**：与 Rust 捆绑
 
 ### 开发命令

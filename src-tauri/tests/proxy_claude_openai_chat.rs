@@ -1,3 +1,5 @@
+mod support;
+
 #[path = "proxy_claude_openai_chat/error_cases.rs"]
 mod error_cases;
 #[path = "proxy_claude_openai_chat/helpers.rs"]

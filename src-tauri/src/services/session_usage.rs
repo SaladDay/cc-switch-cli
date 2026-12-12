@@ -394,6 +394,11 @@ pub(crate) fn sync_all_session_usage_unlocked(
         "Pi",
         crate::services::session_usage_pi::sync_pi_usage(db),
     );
+    merge_sync_step(
+        &mut result,
+        "Antigravity",
+        crate::services::session_usage_agy::sync_agy_usage(db),
+    );
     if result.imported > 0 {
         crate::usage_events::notify_log_recorded();
     }
@@ -431,15 +436,36 @@ pub(crate) fn run_session_usage_sync_cycle(
         errors: vec![],
     };
 
-    match db.backfill_missing_usage_costs() {
-        Ok(updated) if updated > 0 => {
-            log::info!("Usage cost backfill completed ({context}): updated={updated}");
-        }
-        Ok(_) => log::debug!("No missing usage costs to backfill ({context})"),
-        Err(error) => {
-            let message = format!("Usage cost backfill failed: {error}");
-            log::warn!("{message} ({context})");
-            result.errors.push(message);
+    let pricing_epoch = crate::services::usage_stats::current_pricing_epoch();
+    let db_key = db.runtime_key();
+    static BACKFILL_EPOCHS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    > = std::sync::OnceLock::new();
+    let epoch_map = BACKFILL_EPOCHS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::with_capacity(8)));
+    let should_backfill = {
+        let guard = epoch_map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(db_key).copied() != Some(pricing_epoch)
+    };
+    if should_backfill {
+        match db.backfill_missing_usage_costs() {
+            Ok(updated) => {
+                if updated > 0 {
+                    log::info!("Usage cost backfill completed ({context}): updated={updated}");
+                } else {
+                    log::debug!("No missing usage costs to backfill ({context})");
+                }
+                let mut guard = epoch_map.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= 16 {
+                    guard.clear();
+                }
+                guard.insert(db_key.to_string(), pricing_epoch);
+            }
+            Err(error) => {
+                let message = format!("Usage cost backfill failed: {error}");
+                log::warn!("{message} ({context})");
+                result.errors.push(message);
+            }
         }
     }
 
@@ -1086,6 +1112,7 @@ fn sync_single_file(
 /// 获取 session_log_sync 表中某条目的同步进度。
 ///
 /// Shared by all session_usage_* parsers.
+#[cfg(test)]
 pub(crate) fn get_sync_state(db: &Database, file_path: &str) -> Result<(i64, i64), AppError> {
     let conn = lock_conn!(db.conn);
     let result = conn.query_row(
@@ -1405,13 +1432,30 @@ pub(crate) fn delete_session_logs_covered_by_proxy_log(
         return Ok(0);
     }
 
+    let fresh_input = crate::services::sql_helpers::fresh_input_tokens(
+        app_type,
+        usage.input_tokens as u64,
+        usage.cache_read_tokens as u64,
+        usage.cache_creation_tokens as u64,
+        if matches!(app_type, "codex" | "gemini" | "agy") {
+            crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_TOTAL
+        } else {
+            crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_FRESH
+        },
+    ) as i64;
+
     conn.execute(
         "DELETE FROM proxy_request_logs
-         WHERE COALESCE(data_source, 'proxy') IN ('session_log', 'codex_session', 'gemini_session', 'opencode_session')
+         WHERE COALESCE(data_source, 'proxy') IN ('session_log', 'codex_session', 'gemini_session', 'opencode_session', 'agy_session')
            AND app_type = ?1
            AND status_code >= 200
            AND status_code < 300
-           AND input_tokens = ?3
+           AND (
+               CASE
+                   WHEN COALESCE(data_source, 'proxy') = 'agy_session' THEN input_tokens = ?9
+                   ELSE input_tokens = ?3
+               END
+           )
            AND output_tokens = ?4
            AND cache_read_tokens = ?5
            AND (
@@ -1419,6 +1463,10 @@ pub(crate) fn delete_session_logs_covered_by_proxy_log(
                OR (
                    cache_creation_tokens = 0
                    AND COALESCE(data_source, 'proxy') IN ('codex_session', 'gemini_session', 'opencode_session')
+               )
+               OR (
+                   ?6 = 0
+                   AND COALESCE(data_source, 'proxy') = 'agy_session'
                )
            )
            AND created_at BETWEEN ?7 - ?8 AND ?7 + ?8
@@ -1436,6 +1484,7 @@ pub(crate) fn delete_session_logs_covered_by_proxy_log(
             usage.cache_creation_tokens as i64,
             created_at,
             crate::services::usage_stats::SESSION_PROXY_DEDUP_WINDOW_SECONDS,
+            fresh_input,
         ],
     )
     .map_err(|error| AppError::Database(format!("删除重复 session 用量日志失败: {error}")))
@@ -2454,6 +2503,65 @@ mod tests {
         let cost_direct = CostCalculator::calculate(&usage, &direct, Decimal::from(1));
         let cost_cached = CostCalculator::calculate(&usage, &second, Decimal::from(1));
         assert_eq!(cost_direct.total_cost, cost_cached.total_cost);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_insert_claude_session_skips_matching_proxy_log_via_request_model(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    total_cost_usd, latency_ms, status_code, created_at, data_source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rusqlite::params![
+                    "proxy-rewritten-model-id",
+                    "cpa-provider",
+                    "claude",
+                    "grok-4.5-build-free",
+                    "claude-fable-5",
+                    100,
+                    20,
+                    10,
+                    5,
+                    "0.02",
+                    100,
+                    200,
+                    1000,
+                    "proxy"
+                ],
+            )?;
+        }
+
+        let msg = ParsedAssistantUsage {
+            message_id: "msg_rewritten_1".to_string(),
+            model: "claude-fable-5".to_string(),
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 10,
+            cache_creation_tokens: 5,
+            stop_reason: Some("end_turn".to_string()),
+            timestamp: Some("1970-01-01T00:16:45Z".to_string()),
+            session_id: Some("session-1".to_string()),
+        };
+
+        let inserted = {
+            let conn = lock_conn!(db.conn);
+            let mut pricing_cache = PricingCache::new();
+            insert_session_log_entry(&conn, &mut pricing_cache, "session:msg_rewritten_1", &msg)?
+        };
+        assert!(!inserted);
+
+        let conn = lock_conn!(db.conn);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| {
+            row.get(0)
+        })?;
+        assert_eq!(count, 1);
 
         Ok(())
     }

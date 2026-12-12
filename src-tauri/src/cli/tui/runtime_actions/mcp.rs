@@ -4,7 +4,7 @@ use crate::error::AppError;
 use crate::services::McpService;
 
 use super::super::app::ToastKind;
-use super::super::data::{load_state, UiData};
+use super::super::data::load_state;
 use super::helpers::import_mcp_from_supported_apps;
 use super::RuntimeActionContext;
 
@@ -26,7 +26,9 @@ pub(super) fn toggle(
         ctx.app
             .push_toast(texts::tui_toast_mcp_updated(), ToastKind::Success);
     }
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -58,6 +60,7 @@ pub(super) fn set_apps(
         AppType::Gemini,
         AppType::OpenCode,
         AppType::Hermes,
+        AppType::Agy,
     ] {
         let next_enabled = apps.is_enabled_for(&app_type);
         if before.is_enabled_for(&app_type) == next_enabled {
@@ -81,7 +84,9 @@ pub(super) fn set_apps(
         );
     }
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -95,7 +100,9 @@ pub(super) fn delete(ctx: &mut RuntimeActionContext<'_>, id: String) -> Result<(
         ctx.app
             .push_toast(texts::tui_toast_mcp_server_not_found(), ToastKind::Warning);
     }
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 

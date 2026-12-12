@@ -138,6 +138,8 @@ pub struct ProxyTakeoverStatus {
     pub claude: bool,
     pub codex: bool,
     pub gemini: bool,
+    #[serde(default)]
+    pub agy: bool,
 }
 
 /// API 格式类型（预留，当前不需要格式转换）

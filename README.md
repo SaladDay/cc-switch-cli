@@ -6,7 +6,7 @@
 
 **Manage Claude Code, Codex, Gemini, OpenCode, Hermes, OpenClaw, and Pi from one interactive TUI or scriptable CLI.**
 
-[![Version](https://img.shields.io/badge/version-5.11.4-blue.svg)](https://github.com/saladday/cc-switch-cli/releases)
+[![Version](https://img.shields.io/badge/version-5.13.0-blue.svg)](https://github.com/saladday/cc-switch-cli/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/saladday/cc-switch-cli/releases)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -34,14 +34,6 @@ This project is a **CLI fork** of [CC-Switch](https://github.com/farion1231/cc-s
 
 <table>
   <tr>
-<td width="180"><a href="https://88api.ai/sign-up?aff=TeNl"><img src="assets/partners/logos/88api-banner-en.jpg" alt="88API" width="150"></a></td>
-<td>Thanks to 88API Token Aggregation Platform for sponsoring this project! 88API is a one-stop multi-model API platform operated by a Hong Kong company, built mainly for developers, creators and AI application users. A unified interface gives access to text, image, speech and video models, covering common workflows such as AI coding, smart translation, content creation, voice-over, image generation and video generation. You can add it as a provider and switch to it right inside CC-Switch CLI. 88API supports major international payment methods, can issue invoices, and provides enterprise-grade stable service. Register via <a href="https://88api.ai/sign-up?aff=TeNl">this link</a> to receive exclusive bonus credits!</td>
-</tr>
-  <tr>
-<td width="180"><a href="https://go.apimart.ai/gh-cc-switch-cli"><img src="assets/partners/logos/apimart.png" alt="APIMart" width="150"></a></td>
-<td>Thanks to APIMart for sponsoring this project! APIMart is a low-cost API platform for AI image &amp; video generation — GPT-Image-2 from $0.006/image, 160+ images per dollar. One async API covers both image and video: submit a task, get an ID, fetch results via polling or callback. Batch tens of thousands of images without timeouts, switch models without changing code. Pay-as-you-go with no monthly fee — <a href="https://go.apimart.ai/gh-cc-switch-cli">sign up here</a> to get started.</td>
-</tr>
-  <tr>
     <td width="180">
       <a href="https://cubence.com/signup?code=SC3M1CAH&source=ccscli">
         <img src="assets/partners/logos/cubence.png" alt="Cubence" width="150">
@@ -49,6 +41,26 @@ This project is a **CLI fork** of [CC-Switch](https://github.com/farion1231/cc-s
     </td>
     <td>
       Thanks to <b>Cubence</b> for sponsoring this project! Cubence is an API relay service provider dedicated to offering stable and efficient services to its customers. Operating since September 2025, it has provided support for various models such as Claude code, Codex, and Gemini. Register via <a href="https://cubence.com/signup?code=SC3M1CAH&source=ccscli">this link</a> and use the <code>CCSCLI</code> discount code when topping up to enjoy a 10% discount.
+    </td>
+  </tr>
+  <tr>
+    <td width="180">
+      <a href="https://nekoapi.ai/">
+        <img src="assets/partners/logos/nekocode.jpg" alt="NekoCode" width="150">
+      </a>
+    </td>
+    <td>
+      <b>NekoCode</b> provides developers with a stable, efficient, and reliable API relay service for Claude, Codex, and other AI models. With transparent pricing and flexible pay-as-you-go billing, it offers a simple and cost-effective way to access AI models. CCSCLI users can enjoy an exclusive 10% discount: register via <a href="https://nekoapi.ai/">this link</a> and enter promo code <code>CCSCLI</code> during recharge to receive 10% off your top-up.
+    </td>
+  </tr>
+  <tr>
+    <td width="180">
+      <a href="https://proxy-seller.com/">
+        <img src="assets/partners/logos/proxy-seller.png" alt="Proxy-Seller" width="150">
+      </a>
+    </td>
+    <td>
+      <a href="https://proxy-seller.com/"><b>Proxy-Seller</b></a>: residential, ISP, datacenter (IPv4/IPv6) and mobile proxies with API access, for scraping, automation and geo-specific workflows. Use code <b><code>CCSCLI</code></b> at checkout for <b>15% off</b>.
     </td>
   </tr>
   <tr>
@@ -63,6 +75,10 @@ This project is a **CLI fork** of [CC-Switch](https://github.com/farion1231/cc-s
   </tr>
 
 
+  <tr>
+    <td width="180"><a href="https://www.swiftproxy.net/?ref=ccswitchcli"><img src="assets/partners/logos/swiftproxy.png" alt="Swiftproxy" width="150"></a></td>
+    <td>Swiftproxy offers 90M+ clean residential IPs across 220+ locations worldwide, with rotating and static residential proxies for AI-powered workflows, cross-region web access, and location-specific tasks. Supports HTTP(S), SOCKS5, and flexible geo-targeting. Free testing available, with 10% off using code <code>PROXY90</code>. Visit <a href="https://www.swiftproxy.net/?ref=ccswitchcli">Swiftproxy</a> now!</td>
+  </tr>
   <tr>
     <td width="180">
       <a href="https://www.packyapi.com/register?aff=cc-switch-cli">
@@ -159,7 +175,7 @@ cc-switch --app pi provider list        # Manage Pi providers
 # Supported apps: `claude` (default), `codex`, `gemini`, `opencode`, `hermes`, `openclaw`, `pi`
 ```
 
-Use `cc-switch start` when you want different providers in multiple terminals. It only affects the Claude or Codex session launched by that command; `provider switch` and `use` still change the global provider. In the TUI, select a provider on the Providers page and press `o` for the same behavior.
+Use `cc-switch start` when you want different providers in multiple terminals. It only affects the Claude or Codex session launched by that command; `provider switch` and `use` still change the global provider. On macOS/Linux, you can also select a provider on the TUI Providers page and press `o` for the same behavior.
 
 On macOS/Linux, add `--shared-sessions` to `start codex` to share the configured Codex home's sessions, archived sessions, and SQLite history index. Each provider uses a persistent, private directory under that home's `.cc-switch-launches/`; these directories must remain in place because Codex records session paths through them. Different providers can run concurrently; a second shared launch of the same provider is rejected while the first is running. Codex's per-thread writer locks are shared too, so close an active session before resuming it from another provider. Login changes are saved back to that provider, while launch-specific configuration is kept out of the saved provider settings. Native `--model`, `resume`, and `fork` arguments are supported; `--config`, `--profile`, and `--oss` overrides are not supported in shared mode.
 
@@ -171,9 +187,9 @@ See the "Features" section for full command list.
 
 ## 📥 Installation
 
-### Method 1: Quick Install (macOS / Linux)
+### Method 1: Quick Install
 
-> Windows users: see Manual Installation below.
+macOS / Linux:
 
 ```bash
 curl -fsSL https://github.com/SaladDay/cc-switch-cli/releases/latest/download/install.sh | bash
@@ -183,6 +199,23 @@ This installs `cc-switch` to `~/.local/bin`. Set `CC_SWITCH_INSTALL_DIR` to chan
 
 - If the target already exists, the installer prompts in TTY and refuses to overwrite in non-interactive shells unless `CC_SWITCH_FORCE=1` is set.
 - On Linux, auto mode uses the static musl build and never falls back to glibc. Set `CC_SWITCH_LINUX_LIBC=glibc` only when you explicitly need a compatible glibc build.
+
+Windows (PowerShell, no administrator rights needed):
+
+```powershell
+irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+```
+
+This installs `cc-switch.exe` to `%LOCALAPPDATA%\cc-switch` and adds that directory to your user PATH. `CC_SWITCH_INSTALL_DIR` and `CC_SWITCH_FORCE` work the same way as above, and `CC_SWITCH_VERSION` installs a specific release. Set them in PowerShell before running the command, for example to overwrite without prompting or to pin a version:
+
+```powershell
+$env:CC_SWITCH_FORCE = '1'; irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+$env:CC_SWITCH_VERSION = 'v5.11.4'; irm https://raw.githubusercontent.com/SaladDay/cc-switch-cli/main/install.ps1 | iex
+```
+
+These variables stay set for the rest of the PowerShell session; close the window or run `Remove-Item Env:CC_SWITCH_FORCE` (or `Env:CC_SWITCH_VERSION`) to clear them.
+
+If you previously copied `cc-switch.exe` into `C:\Windows\System32`, delete that copy (from an administrator terminal); otherwise it takes precedence over the new install.
 
 <details>
 <summary>Manual Installation</summary>
@@ -238,10 +271,7 @@ sudo mv cc-switch /usr/local/bin/
 # Download the zip file
 # https://github.com/saladday/cc-switch-cli/releases/latest/download/cc-switch-cli-windows-x64.zip
 
-# After extracting, move cc-switch.exe to a PATH directory, e.g.:
-move cc-switch.exe C:\Windows\System32\
-
-# Or run directly
+# After extracting, put cc-switch.exe in a folder on your user PATH, such as %LOCALAPPDATA%\cc-switch, or run it directly
 .\cc-switch.exe
 ```
 
@@ -262,7 +292,8 @@ If you installed cc-switch via Homebrew, please use Homebrew to upgrade cc-switc
 ### Method 3: Build from Source
 
 **Prerequisites:**
-- Rust 1.85+ ([install via rustup](https://rustup.rs/))
+- [Rustup](https://rustup.rs/) selects the Rust version pinned in [`src-tauri/rust-toolchain.toml`](src-tauri/rust-toolchain.toml).
+- On Windows, use the MSVC Rust toolchain with the Visual Studio C++ Build Tools.
 
 **Build:**
 ```bash
@@ -273,13 +304,16 @@ cargo build --release
 # Binary location: ./target/release/cc-switch
 ```
 
-**Install to System:**
-```bash
-# macOS/Linux
-sudo cp target/release/cc-switch /usr/local/bin/
+On macOS/Linux, install the binary to a system bin directory:
 
-# Windows
-copy target\release\cc-switch.exe C:\Windows\System32\
+```bash
+sudo cp target/release/cc-switch /usr/local/bin/
+```
+
+On Windows, run the built executable directly from PowerShell:
+
+```powershell
+.\target\release\cc-switch.exe --version
 ```
 
 ---
@@ -685,7 +719,7 @@ Please open an issue on our [GitHub Issues](https://github.com/saladday/cc-switc
 
 ### Requirements
 
-- **Rust**: 1.85+ ([rustup](https://rustup.rs/))
+- **Rust**: [Version pinned for this checkout](src-tauri/rust-toolchain.toml) ([rustup](https://rustup.rs/))
 - **Cargo**: Bundled with Rust
 
 ### Commands

@@ -1,3 +1,4 @@
+use super::codex_chat_common::chat_thinking_part_text;
 use crate::proxy::{
     error::ProxyError,
     json_canonical::canonical_json_string,
@@ -10,6 +11,29 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 
 const ANTHROPIC_BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
+
+pub(crate) fn anthropic_text_document_as_text(block: &Value) -> Option<String> {
+    let source = block.get("source")?;
+    if source.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    let data = source.get("data").and_then(Value::as_str)?;
+    let title = block
+        .get("title")
+        .or_else(|| block.get("filename"))
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty());
+    let open = match title {
+        Some(title) => format!("<document title=\"{title}\">\n"),
+        None => "<document>\n".to_string(),
+    };
+    let separator = if data.ends_with('\n') || data.is_empty() {
+        ""
+    } else {
+        "\n"
+    };
+    Some(format!("{open}{data}{separator}</document>"))
+}
 
 pub fn is_openai_o_series(model: &str) -> bool {
     model.len() > 1
@@ -26,6 +50,37 @@ pub fn supports_reasoning_effort(model: &str) -> bool {
             .is_some_and(|c| c.is_ascii_digit() && c >= '5')
 }
 
+/// Detect models whose OpenAI reasoning effort supports a distinct `max` tier.
+///
+/// Matched by family instead of by name, so new releases need no list update:
+/// GPT 5.6 and later, bare or as a Sol / Terra / Luna / Astra variant (every such
+/// model on the OpenAI model pages and in the Codex catalog accepts `max`, e.g.
+/// gpt-5.6-sol, gpt-6-astra, gpt-6.1-sol, gpt-6.1-terra). Other variants
+/// (`-pro`, `-codex`, `-mini`, dated snapshots, …) keep falling back to `xhigh`.
+fn supports_max_reasoning_effort(model: &str) -> bool {
+    let normalized = model.to_ascii_lowercase();
+    let Some(rest) = normalized.strip_prefix("gpt-") else {
+        return false;
+    };
+    let (version, variant) = rest.split_once('-').unwrap_or((rest, ""));
+    if !matches!(variant, "" | "sol" | "terra" | "luna" | "astra") {
+        return false;
+    }
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    match (major.parse::<u32>(), minor.parse::<u32>()) {
+        (Ok(major), Ok(minor)) => major > 5 || (major == 5 && minor >= 6),
+        _ => false,
+    }
+}
+
+pub(crate) fn max_reasoning_effort_for_model(model: Option<&str>) -> &'static str {
+    if model.is_some_and(supports_max_reasoning_effort) {
+        "max"
+    } else {
+        "xhigh"
+    }
+}
+
 pub fn resolve_reasoning_effort(body: &Value) -> Option<&'static str> {
     if let Some(effort) = body
         .pointer("/output_config/effort")
@@ -35,7 +90,9 @@ pub fn resolve_reasoning_effort(body: &Value) -> Option<&'static str> {
             "low" => Some("low"),
             "medium" => Some("medium"),
             "high" => Some("high"),
-            "max" => Some("xhigh"),
+            "max" => Some(max_reasoning_effort_for_model(
+                body.get("model").and_then(Value::as_str),
+            )),
             _ => None,
         };
     }
@@ -305,6 +362,11 @@ fn convert_message_to_openai(
                         content_parts.push(image);
                     }
                 }
+                "document" => {
+                    if let Some(text) = anthropic_text_document_as_text(block) {
+                        content_parts.push(json!({"type": "text", "text": text}));
+                    }
+                }
                 "tool_use" => {
                     let id = block.get("id").and_then(|i| i.as_str()).unwrap_or("");
                     let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -551,6 +613,11 @@ pub fn openai_to_anthropic(body: Value) -> Result<Value, ProxyError> {
                             }
                         }
                     }
+                    "thinking" => {
+                        if let Some(thinking) = chat_thinking_part_text(part) {
+                            content.push(json!({"type": "thinking", "thinking": thinking}));
+                        }
+                    }
                     "refusal" => {
                         if let Some(refusal) = part.get("refusal").and_then(|r| r.as_str()) {
                             if !refusal.is_empty() {
@@ -652,6 +719,50 @@ pub fn openai_to_anthropic(body: Value) -> Result<Value, ProxyError> {
         "stop_sequence": null,
         "usage": usage_json
     }))
+}
+
+/// Send mid-conversation system messages as `user` messages at their position.
+pub(crate) fn demote_mid_conversation_system_messages(result: &mut Value) {
+    fn has_role(message: &Value, role: &str) -> bool {
+        message.get("role").and_then(Value::as_str) == Some(role)
+    }
+
+    let Some(messages) = result.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let leading = messages
+        .iter()
+        .take_while(|message| has_role(message, "system"))
+        .count();
+    if !messages[leading..]
+        .iter()
+        .any(|message| has_role(message, "system"))
+    {
+        return;
+    }
+
+    let tail = messages.split_off(leading);
+    let mut deferred = Vec::new();
+    for mut message in tail {
+        if has_role(&message, "system") {
+            let empty = match message.get("content") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(text)) => text.is_empty(),
+                Some(Value::Array(parts)) => parts.is_empty(),
+                Some(_) => false,
+            };
+            if !empty {
+                message["role"] = json!("user");
+                deferred.push(message);
+            }
+            continue;
+        }
+        if !has_role(&message, "tool") {
+            messages.append(&mut deferred);
+        }
+        messages.push(message);
+    }
+    messages.append(&mut deferred);
 }
 
 #[cfg(test)]
@@ -1006,6 +1117,20 @@ mod tests {
 
         assert_eq!(result["reasoning_effort"], "xhigh");
         assert_eq!(result["max_tokens"], 1024);
+    }
+
+    #[test]
+    fn anthropic_to_openai_preserves_max_for_supported_models() {
+        for (model, expected) in [("gpt-5.6-sol", "max"), ("gpt-5.5", "xhigh")] {
+            let input = json!({
+                "model": model,
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "max"},
+                "messages": [{"role": "user", "content": "Hello"}]
+            });
+            let result = anthropic_to_openai(input, None).unwrap();
+            assert_eq!(result["reasoning_effort"], expected, "model {model}");
+        }
     }
 
     #[test]
@@ -1511,5 +1636,29 @@ mod tests {
             &second_messages[..first_messages.len()],
             &first_messages[..]
         );
+    }
+
+    #[test]
+    fn test_anthropic_to_openai_keeps_text_document_body() {
+        let input = json!({
+            "model": "claude-3-opus",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "document", "title": "app.log", "source": {
+                        "type": "text", "media_type": "text/plain", "data": "boot ok"
+                    }},
+                    {"type": "text", "text": "Read the log."}
+                ]
+            }]
+        });
+
+        let result = anthropic_to_openai_with_reasoning_content(input, None, false).unwrap();
+        let content = result["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(
+            content[0],
+            json!({"type": "text", "text": "<document title=\"app.log\">\nboot ok\n</document>"})
+        );
+        assert_eq!(content[1]["text"], "Read the log.");
     }
 }

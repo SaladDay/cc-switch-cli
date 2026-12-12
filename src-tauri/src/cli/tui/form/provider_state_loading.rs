@@ -25,6 +25,7 @@ pub(super) fn populate_form_from_provider(
         AppType::Claude => populate_claude_form(form, provider),
         AppType::Codex => populate_codex_form(form, provider),
         AppType::Gemini => populate_gemini_form(form, provider),
+        AppType::Agy => populate_agy_form(form, provider),
         AppType::OpenCode => populate_opencode_form(form, provider),
         AppType::Hermes => populate_hermes_form(form, provider),
         AppType::OpenClaw => populate_openclaw_form(form, provider),
@@ -341,6 +342,66 @@ fn populate_gemini_form(form: &mut ProviderAddFormState, provider: &Provider) {
         }
     } else {
         form.gemini_auth_type = super::GeminiAuthType::OAuth;
+    }
+}
+
+fn populate_agy_form(form: &mut ProviderAddFormState, provider: &Provider) {
+    form.gemini_model.set("");
+    form.gemini_api_key.set("");
+    form.gemini_base_url.set("");
+    form.agy_wire_protocol = super::AgyWireProtocol::Genai;
+    form.agy_models.set("");
+    form.agy_ca_cert_path.set("");
+
+    if crate::services::provider::agy::is_official_agy(provider) {
+        form.gemini_auth_type = super::GeminiAuthType::OAuth;
+        return;
+    }
+
+    form.gemini_auth_type = super::GeminiAuthType::ApiKey;
+    if let Some(env) = provider
+        .settings_config
+        .get("env")
+        .and_then(|value| value.as_object())
+    {
+        if let Some(key) = env.get("GEMINI_API_KEY").and_then(|v| v.as_str()) {
+            form.gemini_api_key.set(key);
+        }
+        if let Some(url) = env
+            .get("GOOGLE_GEMINI_BASE_URL")
+            .or_else(|| env.get("GEMINI_BASE_URL"))
+            .and_then(|v| v.as_str())
+        {
+            form.gemini_base_url.set(url);
+        }
+    }
+
+    if let Some(gateway) = provider
+        .settings_config
+        .get("gateway")
+        .and_then(|value| value.as_object())
+    {
+        if gateway.get("wireProtocol").and_then(Value::as_str)
+            == Some(crate::live::project::agy::WIRE_OPENAI)
+        {
+            form.agy_wire_protocol = super::AgyWireProtocol::Openai;
+        }
+        if let Some(default_model) = gateway.get("defaultModel").and_then(Value::as_str) {
+            form.gemini_model.set(default_model);
+        }
+        if let Some(models) = gateway.get("models").and_then(Value::as_array) {
+            let joined = models
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            form.agy_models.set(joined);
+        }
+        if let Some(cert) = gateway.get("caCertPath").and_then(Value::as_str) {
+            form.agy_ca_cert_path.set(cert);
+        }
     }
 }
 

@@ -37,6 +37,11 @@ fn get_keywords_for_app(app: &str) -> Vec<&str> {
         "claude" => vec!["ANTHROPIC"],
         "codex" => vec!["OPENAI"],
         "gemini" => vec!["GEMINI", "GOOGLE_GEMINI"],
+        "agy" => vec![
+            "GEMINI_API_KEY",
+            "GOOGLE_GEMINI_BASE_URL",
+            "AGY_LLM_GATEWAY",
+        ],
         _ => vec![],
     }
 }

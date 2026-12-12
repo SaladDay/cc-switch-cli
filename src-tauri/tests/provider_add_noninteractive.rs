@@ -577,7 +577,7 @@ fn add_openmodel_template_is_scriptable_for_every_app() {
     let codex_config = codex.settings_config["config"]
         .as_str()
         .expect("OpenModel Codex config should be TOML");
-    assert!(codex_config.contains("model = \"gpt-6.1-sol\""));
+    assert!(codex_config.contains("model = \"gpt-6.2-sol\""));
     assert!(codex_config.contains("base_url = \"https://api.openmodel.ai/v1\""));
     assert!(codex_config.contains("wire_api = \"responses\""));
 
@@ -659,7 +659,7 @@ fn add_patewayai_template_uses_upstream_claude_and_codex_settings() {
     let config = codex.settings_config["config"]
         .as_str()
         .expect("PatewayAI Codex config should be TOML");
-    assert!(config.contains("model = \"gpt-6.1-sol\""));
+    assert!(config.contains("model = \"gpt-6.2-sol\""));
     assert!(config.contains("base_url = \"https://api.pateway.ai/v1\""));
     assert!(config.contains("name = \"patewayai\""));
     assert!(config.contains("wire_api = \"responses\""));
@@ -923,5 +923,55 @@ fn add_official_template_rejects_field_overrides() {
     assert!(
         err.to_string().contains("does not accept") || err.to_string().contains("不接受"),
         "error should reject overrides on official templates: {err}"
+    );
+}
+
+#[test]
+#[serial]
+fn add_agy_requires_api_key_with_gateway_flags_and_preserves_88api_models() {
+    let _guard = lock_test_mutex();
+    prepare_empty_state();
+
+    let err = run_add(
+        Some("AgyMissingKey"),
+        AppType::Agy,
+        AddOpts {
+            base_url: Some("https://relay.example/v1".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect_err("gateway flags without --api-key must fail rather than create Official");
+    assert!(
+        err.to_string().contains("--api-key"),
+        "expected missing --api-key error, got: {err}"
+    );
+
+    run_add(Some("AgyOfficial"), AppType::Agy, AddOpts::default())
+        .expect("agy official add without flags should succeed");
+    let official = saved_provider(AppType::Agy, "agyofficial");
+    assert_eq!(official.category.as_deref(), Some("official"));
+    assert_eq!(official.settings_config, serde_json::json!({}));
+
+    run_add(
+        Some("Agy88"),
+        AppType::Agy,
+        AddOpts {
+            template: Some(ProviderAddTemplate::Api88),
+            api_key: Some("sk-88-test".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("88api template add with --api-key should succeed");
+    let p88 = saved_provider(AppType::Agy, "agy88");
+    assert_eq!(
+        p88.settings_config["env"]["GEMINI_API_KEY"],
+        serde_json::json!("sk-88-test")
+    );
+    assert!(
+        p88.settings_config["gateway"]["models"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "88api template should preserve preset gateway.models: {}",
+        p88.settings_config
     );
 }

@@ -3,7 +3,6 @@
 use serde_json::json;
 use serial_test::serial;
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 
@@ -249,38 +248,8 @@ mod services {
     }
 }
 
-mod test_support {
-    use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
-
-    pub(crate) type TestHomeSettingsLock = MutexGuard<'static, ()>;
-
-    pub(crate) fn lock_test_home_and_settings() -> TestHomeSettingsLock {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn test_home_store() -> &'static RwLock<Option<PathBuf>> {
-        static STORE: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
-        STORE.get_or_init(|| RwLock::new(None))
-    }
-
-    pub(crate) fn set_test_home_override(path: Option<&Path>) {
-        let mut guard = test_home_store()
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = path.map(Path::to_path_buf);
-    }
-
-    pub(crate) fn test_home_override() -> Option<PathBuf> {
-        test_home_store()
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-}
+#[path = "../src/test_support.rs"]
+mod test_support;
 
 #[path = "../src/openclaw_config.rs"]
 mod openclaw_config_impl;
@@ -295,9 +264,8 @@ use settings::{get_settings, update_settings, AppSettings};
 use tempfile::TempDir;
 
 struct FixtureGuard {
+    _home: crate::test_support::TestEnvGuard,
     _temp: TempDir,
-    old_home: Option<OsString>,
-    old_test_home: Option<OsString>,
     old_settings: AppSettings,
 }
 
@@ -308,12 +276,8 @@ impl FixtureGuard {
         fs::create_dir_all(&openclaw_dir).expect("create openclaw dir");
         fs::write(openclaw_dir.join("openclaw.json"), source).expect("seed openclaw config");
 
-        let old_home = std::env::var_os("HOME");
-        let old_test_home = std::env::var_os("CC_SWITCH_TEST_HOME");
         let old_settings = get_settings();
-
-        std::env::set_var("HOME", temp.path());
-        std::env::set_var("CC_SWITCH_TEST_HOME", temp.path());
+        let home = crate::test_support::TestEnvGuard::isolated(temp.path());
 
         update_settings(AppSettings {
             openclaw_config_dir: Some(openclaw_dir.display().to_string()),
@@ -322,9 +286,8 @@ impl FixtureGuard {
         .expect("set openclaw override dir");
 
         Self {
+            _home: home,
             _temp: temp,
-            old_home,
-            old_test_home,
             old_settings,
         }
     }
@@ -332,18 +295,6 @@ impl FixtureGuard {
 
 impl Drop for FixtureGuard {
     fn drop(&mut self) {
-        if let Some(value) = self.old_home.take() {
-            std::env::set_var("HOME", value);
-        } else {
-            std::env::remove_var("HOME");
-        }
-
-        if let Some(value) = self.old_test_home.take() {
-            std::env::set_var("CC_SWITCH_TEST_HOME", value);
-        } else {
-            std::env::remove_var("CC_SWITCH_TEST_HOME");
-        }
-
         update_settings(self.old_settings.clone()).expect("restore settings");
     }
 }

@@ -55,6 +55,10 @@ impl ProviderRouter {
                 let Some(provider) = all_providers.get(&provider_id).cloned() else {
                     continue;
                 };
+                if app_type == "agy" && super::providers::agy::is_proxy_eligible(&provider).is_err()
+                {
+                    continue;
+                }
 
                 let breaker = self
                     .get_or_create_circuit_breaker(&format!("{app_type}:{}", provider.id))
@@ -136,6 +140,19 @@ impl ProviderRouter {
     pub async fn reset_provider_breaker(&self, provider_id: &str, app_type: &str) {
         self.reset_circuit_breaker(&format!("{app_type}:{provider_id}"))
             .await;
+    }
+
+    pub async fn forget(&self, app_type: &str, provider_id: Option<&str>) {
+        let mut breakers = self.circuit_breakers.write().await;
+        match provider_id {
+            Some(provider_id) => {
+                breakers.remove(&format!("{app_type}:{provider_id}"));
+            }
+            None => {
+                let prefix = format!("{app_type}:");
+                breakers.retain(|key, _| !key.starts_with(&prefix));
+            }
+        }
     }
 
     pub async fn release_permit_neutral(

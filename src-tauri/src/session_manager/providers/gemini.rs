@@ -105,14 +105,19 @@ fn visit_stream_targets(
     Ok(())
 }
 
-fn fingerprint_target(path: &Path) -> Option<FileScanTarget> {
-    let mut target = cache::stat_target_strict(path).ok().flatten()?;
-    let project_root = path
+fn fingerprint_target(path: &Path) -> std::io::Result<Option<FileScanTarget>> {
+    let Some(mut target) = cache::stat_target_strict(path)? else {
+        return Ok(None);
+    };
+    let Some(project_root) = path
         .parent()
         .and_then(Path::parent)
-        .map(|project| project.join(".project_root"))?;
-    cache::mix_sibling_into_fingerprint_strict(&mut target, &project_root).ok()?;
-    Some(target)
+        .map(|project| project.join(".project_root"))
+    else {
+        return Ok(None);
+    };
+    cache::mix_sibling_into_fingerprint_strict(&mut target, &project_root)?;
+    Ok(Some(target))
 }
 
 fn parse_meta_cancellable(

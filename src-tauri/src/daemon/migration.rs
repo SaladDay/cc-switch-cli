@@ -117,8 +117,14 @@ impl ResumePlan {
         if takeovers.gemini {
             targets.insert("gemini".to_string(), None);
         }
+        if takeovers.agy {
+            targets.insert("agy".to_string(), None);
+        }
         for worker in workers {
-            if !matches!(worker.app_type.as_str(), "claude" | "codex" | "gemini") {
+            if !matches!(
+                worker.app_type.as_str(),
+                "claude" | "codex" | "gemini" | "agy"
+            ) {
                 continue;
             }
             let fallback = worker
@@ -1199,6 +1205,7 @@ mod tests {
                 claude: true,
                 codex: false,
                 gemini: false,
+                agy: false,
             },
             vec![WorkerState {
                 app_type: "codex".to_string(),

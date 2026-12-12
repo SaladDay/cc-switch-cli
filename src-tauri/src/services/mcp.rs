@@ -16,6 +16,7 @@ impl McpService {
             AppType::Gemini,
             AppType::OpenCode,
             AppType::Hermes,
+            AppType::Agy,
         ]
         .into_iter()
     }
@@ -39,6 +40,9 @@ impl McpService {
 
     /// 添加或更新 MCP 服务器
     pub fn upsert_server(state: &AppState, server: McpServer) -> Result<(), AppError> {
+        if server.apps.agy {
+            crate::mcp::validate_agy_mcp_entry(&server.server)?;
+        }
         let (server_id, apps_to_remove) = {
             let mut cfg = state.config.write()?;
 
@@ -63,7 +67,7 @@ impl McpService {
             (server_id, apps_to_remove)
         };
 
-        state.save()?;
+        state.db.save_mcp_server(&server)?;
 
         // 如果是更新：对“由启用变为禁用”的应用，清理对应 live 配置
         for app in apps_to_remove {
@@ -89,7 +93,7 @@ impl McpService {
         };
 
         if let Some(server) = server {
-            state.save()?;
+            state.db.delete_mcp_server(id)?;
 
             // 从所有应用的 live 配置中移除
             Self::remove_server_from_all_apps(state, id, &server)?;
@@ -111,6 +115,9 @@ impl McpService {
 
             if let Some(servers) = &mut cfg.mcp.servers {
                 if let Some(server) = servers.get_mut(server_id) {
+                    if enabled && matches!(app, AppType::Agy) {
+                        crate::mcp::validate_agy_mcp_entry(&server.server)?;
+                    }
                     server.apps.set_enabled_for(&app, enabled);
                     Some(server.clone())
                 } else {
@@ -122,7 +129,7 @@ impl McpService {
         };
 
         if let Some(server) = server {
-            state.save()?;
+            state.db.save_mcp_server(&server)?;
 
             // 同步到对应应用
             if enabled {
@@ -146,6 +153,9 @@ impl McpService {
             let Some(server) = servers.get_mut(server_id) else {
                 return Ok(false);
             };
+            if apps.agy {
+                crate::mcp::validate_agy_mcp_entry(&server.server)?;
+            }
 
             let before = server.apps.clone();
             server.apps = apps;
@@ -161,7 +171,7 @@ impl McpService {
             (server, changes)
         };
 
-        state.save()?;
+        state.db.save_mcp_server(&server)?;
 
         for (app, enabled) in changes {
             if enabled {
@@ -216,6 +226,9 @@ impl McpService {
             AppType::Hermes => {
                 mcp::sync_single_server_to_hermes(cfg, &server.id, &server.server)?;
             }
+            AppType::Agy => {
+                mcp::sync_single_server_to_agy(cfg, &server.id, &server.server)?;
+            }
             AppType::OpenClaw => {}
             AppType::Pi => {}
         }
@@ -242,6 +255,7 @@ impl McpService {
             AppType::Gemini => mcp::remove_server_from_gemini(id)?,
             AppType::OpenCode => mcp::remove_server_from_opencode(id)?,
             AppType::Hermes => mcp::remove_server_from_hermes(id)?,
+            AppType::Agy => mcp::remove_server_from_agy(id)?,
             AppType::OpenClaw => {}
             AppType::Pi => {}
         }
@@ -282,19 +296,19 @@ impl McpService {
     }
 
     fn project_servers_to_app(
-        state: &AppState,
+        _state: &AppState,
         servers: &HashMap<String, McpServer>,
         app: &AppType,
     ) -> Result<(), AppError> {
-        for server in servers.values() {
-            if server.apps.is_enabled_for(app) {
-                Self::sync_server_to_app(state, server, app)?;
-            } else {
-                Self::remove_server_from_app(state, &server.id, app)?;
-            }
+        match app {
+            AppType::Claude => mcp::sync_servers_to_claude(servers),
+            AppType::Codex => mcp::sync_servers_to_codex(servers),
+            AppType::Gemini => mcp::sync_servers_to_gemini(servers),
+            AppType::OpenCode => mcp::sync_servers_to_opencode(servers),
+            AppType::Hermes => mcp::sync_servers_to_hermes(servers),
+            AppType::Agy => mcp::sync_servers_to_agy(servers),
+            AppType::OpenClaw | AppType::Pi => Ok(()),
         }
-
-        Ok(())
     }
 
     // ========================================================================
@@ -390,6 +404,15 @@ impl McpService {
         Ok(count)
     }
 
+    /// 从 Antigravity 导入 MCP
+    pub fn import_from_agy(state: &AppState) -> Result<usize, AppError> {
+        let mut cfg = state.config.write()?;
+        let count = mcp::import_from_agy(&mut cfg)?;
+        drop(cfg);
+        state.save()?;
+        Ok(count)
+    }
+
     pub fn import_from_supported_apps(state: &AppState) -> Result<usize, AppError> {
         let mut total = 0;
         total += Self::import_from_claude(state)?;
@@ -397,6 +420,7 @@ impl McpService {
         total += Self::import_from_gemini(state)?;
         total += Self::import_from_opencode(state)?;
         total += Self::import_from_hermes(state)?;
+        total += Self::import_from_agy(state)?;
         Ok(total)
     }
 }

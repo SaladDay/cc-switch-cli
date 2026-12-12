@@ -25,6 +25,7 @@ pub(crate) mod s3;
 pub mod s3_sync;
 pub(crate) mod session_cost;
 pub mod session_usage;
+pub mod session_usage_agy;
 pub mod session_usage_codex;
 pub mod session_usage_driver;
 pub mod session_usage_gemini;

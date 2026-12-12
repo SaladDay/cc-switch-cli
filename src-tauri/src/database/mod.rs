@@ -58,10 +58,10 @@ const USAGE_MAINTENANCE_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// 每次修改表结构时递增，并在 schema.rs 中添加相应的迁移逻辑
 ///
 /// 注意：本库 schema 与上游项目保持一致（WebDAV 亦会整库同步），只跟随上游
-/// 已有的迁移推进版本（当前 v26），
+/// 已有的迁移推进版本（当前 v31），
 /// 本仓库不得自行加表/加列或提升版本号；本地新增的持久化需求一律放独立
 /// sidecar 存储（如 session_manager::scan_cache_store）。
-pub(crate) const SCHEMA_VERSION: i32 = 26;
+pub(crate) const SCHEMA_VERSION: i32 = 31;
 
 fn database_open_flags() -> OpenFlags {
     OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -383,9 +383,17 @@ pub struct Database {
     pub(crate) conn: Mutex<Connection>,
     runtime_key: String,
     db_path: Option<PathBuf>,
+    pub(crate) route_revisions: Arc<[AtomicU64; 8]>,
 }
 
 impl Database {
+    pub(crate) fn route_revision(&self, app: &crate::app_config::AppType) -> u64 {
+        self.route_revisions[app.clone() as usize].load(Ordering::Acquire)
+    }
+
+    pub(crate) fn advance_route_revision(&self, app: &crate::app_config::AppType) {
+        self.route_revisions[app.clone() as usize].fetch_add(1, Ordering::AcqRel);
+    }
     fn configure_connection(conn: &Connection) -> Result<(), AppError> {
         conn.execute("PRAGMA foreign_keys = ON;", [])
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -513,6 +521,7 @@ impl Database {
         }
         crate::config::create_managed_config_dir_all(&get_app_config_dir())?;
         let db_path = database_path()?;
+        crate::config::assert_safe_test_write_path(&db_path);
         let migration_probe = Self::existing_database_needs_migration(&db_path)?;
 
         // Lock order is daemon.pid -> database init lock. Probing is strictly
@@ -547,12 +556,12 @@ impl Database {
             .map(acquire_database_init_lock)
             .transpose()?;
 
-        // Re-check after taking the init lock. This closes the probe-to-lock
-        // race with an already-running v15 TUI/foreground proxy and also
-        // protects daemon-owned startup, which intentionally bypasses
-        // self-quiescence because it already owns daemon.pid.
+        // Re-check after taking the init lock when the initial probe observed
+        // a migration-pending database. This closes the probe-to-lock race with
+        // an already-running v15 TUI/foreground proxy and protects daemon-owned
+        // startup without opening a second read-only connection on every fast boot.
         #[cfg(unix)]
-        if Self::existing_database_needs_migration(&db_path)? {
+        if migration_probe {
             if let Err(error) =
                 crate::daemon::migration::ensure_no_external_database_holders(&db_path)
             {
@@ -601,19 +610,49 @@ impl Database {
 
         Self::configure_connection(&conn)?;
 
+        let version = Self::get_user_version(&conn)?;
+        if version > SCHEMA_VERSION {
+            return Err(Self::future_schema_error(version));
+        }
+
+        let mut pre_migration_backup_created = pre_migration_backup_created;
+
+        if !migration_probe && version < SCHEMA_VERSION && Self::has_user_tables(&conn)? {
+            #[cfg(unix)]
+            if let Err(error) =
+                crate::daemon::migration::ensure_no_external_database_holders(&db_path)
+            {
+                drop(conn);
+                drop(init_lock);
+                if let Some(guard) = daemon_migration_guard {
+                    guard.resume_after_safe_abort();
+                }
+                return Err(AppError::Message(error));
+            }
+            if version > 0 && !pre_migration_backup_created {
+                Self::create_pre_migration_backup(&db_path)?;
+                pre_migration_backup_created = true;
+            }
+        }
+
         // 全新库：在建表、且在切到 WAL 之前启用增量 auto-vacuum。
         // 顺序很重要——`journal_mode=WAL` 会写入 page 1，之后再设 `auto_vacuum`
         // 对空库将静默失效（模式仍为 NONE，需整库 VACUUM 才能切换）。
         // unix 下文件已被预创建为空，因此以「是否已存在用户表」判断是否为全新库。
-        if !Self::has_user_tables(&conn)? {
+        if version == 0 && !Self::has_user_tables(&conn)? {
             conn.execute("PRAGMA auto_vacuum = INCREMENTAL;", [])
                 .map_err(|e| AppError::Database(e.to_string()))?;
         }
 
         // 多进程并发：daemon 与 worker 都会打开这个文件，WAL + busy_timeout 让
         // 短暂的 SQLITE_BUSY 自动重试而不是直接失败。
-        conn.pragma_update(None, "journal_mode", "WAL")
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
             .map_err(|e| AppError::Database(e.to_string()))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            conn.pragma_update(None, "journal_mode", "WAL")
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        }
 
         // synchronous 保持 SQLite 默认（FULL）：本库除可重建的 usage 行外还存
         // provider/settings 等权威配置，不应全局降低耐久性。批量导入期间由
@@ -623,18 +662,7 @@ impl Database {
             conn: Mutex::new(conn),
             runtime_key: format!("file:{}", db_path.display()),
             db_path: Some(db_path.clone()),
-        };
-
-        let version = {
-            let conn = lock_conn!(db.conn);
-            let version = Self::get_user_version(&conn)?;
-            drop(conn);
-
-            if version > SCHEMA_VERSION {
-                return Err(Self::future_schema_error(version));
-            }
-
-            version
+            route_revisions: Arc::default(),
         };
 
         // New-version foreground processes and daemons rendezvous here before
@@ -676,8 +704,8 @@ impl Database {
         if let Err(err) = db.ensure_incremental_auto_vacuum() {
             log::warn!("Failed to ensure incremental auto-vacuum: {err}");
         }
-        db.ensure_model_pricing_seeded()?;
-        db.run_usage_maintenance("startup");
+        let pricing_seeded = db.ensure_model_pricing_seeded_if_needed()?;
+        db.run_usage_maintenance_if_due("startup", pricing_seeded);
 
         drop(migration_sync_guard);
 
@@ -772,6 +800,7 @@ impl Database {
             conn: Mutex::new(conn),
             runtime_key: format!("file:{}", db_path.display()),
             db_path: Some(db_path),
+            route_revisions: Arc::default(),
         })
     }
 
@@ -793,6 +822,7 @@ impl Database {
                 NEXT_MEMORY_DB_ID.fetch_add(1, Ordering::Relaxed)
             ),
             db_path: None,
+            route_revisions: Arc::default(),
         };
         db.create_tables()?;
         db.ensure_model_pricing_seeded()?;
@@ -852,7 +882,25 @@ impl Database {
         })
     }
 
+    fn run_usage_maintenance_if_due(&self, context: &str, force: bool) {
+        const LAST_RUN_KEY: &str = "usage_maintenance_last_run_at";
+        let now = chrono::Utc::now().timestamp();
+        let interval = i64::try_from(USAGE_MAINTENANCE_INTERVAL_SECS).unwrap_or(i64::MAX);
+        if !force {
+            if let Ok(Some(raw)) = self.get_setting(LAST_RUN_KEY) {
+                if let Ok(last_run) = raw.trim().parse::<i64>() {
+                    if now >= last_run && (now - last_run) < interval {
+                        return;
+                    }
+                }
+            }
+        }
+        self.run_usage_maintenance(context);
+        let _ = self.set_setting(LAST_RUN_KEY, &now.to_string());
+    }
+
     fn run_usage_maintenance(&self, context: &str) {
+        let now = chrono::Utc::now().timestamp();
         match self.backfill_missing_usage_costs() {
             Ok(updated) if updated > 0 => {
                 log::info!("Usage maintenance backfilled costs ({context}): updated={updated}");
@@ -884,6 +932,7 @@ impl Database {
                 log::warn!("Usage maintenance rollup_and_prune failed ({context}): {error}")
             }
         }
+        let _ = self.set_setting("usage_maintenance_last_run_at", &now.to_string());
     }
 }
 
@@ -977,6 +1026,7 @@ impl Database {
             conn: Mutex::new(conn),
             runtime_key: self.runtime_key.clone(),
             db_path: Some(db_path),
+            route_revisions: self.route_revisions.clone(),
         })
     }
 

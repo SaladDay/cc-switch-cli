@@ -448,7 +448,7 @@ fn is_tool_call_type(type_str: &str) -> bool {
     )
 }
 
-fn is_tool_output_type(type_str: &str) -> bool {
+pub(super) fn is_tool_output_type(type_str: &str) -> bool {
     matches!(
         type_str,
         "function_call_output" | "custom_tool_call_output" | "tool_search_output"

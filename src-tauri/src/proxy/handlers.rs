@@ -30,7 +30,7 @@ use super::{
     },
     response_handler::{proxy_error_response, ResponseHandler, SuccessSyncInfo},
     server::ProxyServerState,
-    sse::{strip_sse_field, take_sse_block},
+    sse::{iter_sse_blocks, strip_sse_field},
     types::RectifierConfig,
     usage::{log_error_request, RequestLogContext, UsageLogPolicy},
 };
@@ -216,6 +216,304 @@ pub async fn handle_gemini(
     handle_passthrough_request(state, headers, body, AppType::Gemini, endpoint).await
 }
 
+pub async fn handle_agy(
+    State(state): State<ProxyServerState>,
+    uri: Uri,
+    method: axum::http::Method,
+    mut headers: HeaderMap,
+    body_bytes: Bytes,
+) -> Response {
+    use crate::live::project::agy as agy_project;
+    use crate::proxy::providers::agy as agy_provider;
+
+    let body_bytes = match decode_codex_request_body(&mut headers, body_bytes) {
+        Ok(bytes) => bytes,
+        Err(err) => return err.into_response(),
+    };
+    let mut body: Value = if body_bytes.is_empty() {
+        Value::Null
+    } else {
+        match Json::<Value>::from_bytes(&body_bytes) {
+            Ok(Json(body)) => body,
+            Err(err) => return err.into_response(),
+        }
+    };
+
+    let mut path = uri
+        .path()
+        .strip_prefix(agy_project::PROXY_PREFIX)
+        .unwrap_or(uri.path())
+        .to_string();
+    let genai = path.starts_with("/v1beta/");
+    let expected_protocol = if genai {
+        agy_project::WIRE_GENAI
+    } else {
+        agy_project::WIRE_OPENAI
+    };
+
+    let client_model = agy_provider::request_model_id(&path, &body);
+    if let Some((rewritten, level)) = agy_provider::rewrite_effort_variant(&path, &mut body) {
+        log::debug!("[agy] effort variant {level}: {path} -> {rewritten}");
+        path = rewritten;
+    }
+    let outbound_model = agy_provider::request_model_id(&path, &body);
+    let endpoint = endpoint_with_query(&uri, &path);
+
+    if !body.is_null() {
+        state
+            .record_estimated_input_tokens(estimate_tokens_from_value(&body))
+            .await;
+    }
+    let mut context = match HandlerContext::load(&state, AppType::Agy, &headers, &body).await {
+        Ok(context) => context,
+        Err(error) => {
+            state.record_request_error(&error).await;
+            return proxy_error_response(error);
+        }
+    };
+    if let Some(model) = client_model {
+        context.request_model = model;
+    } else if let Some(model) = outbound_model.clone() {
+        context.request_model = model;
+    }
+
+    let providers: Vec<Provider> = context
+        .providers()
+        .iter()
+        .filter(|provider| {
+            agy_provider::is_proxy_eligible(provider).is_ok()
+                && agy_project::row_wire_protocol(&provider.settings_config) == expected_protocol
+        })
+        .cloned()
+        .collect();
+    if providers.is_empty() {
+        let error = ProxyError::ConfigError(format!(
+            "No eligible Antigravity '{expected_protocol}' provider configured for proxy routing"
+        ));
+        state.record_request_error(&error).await;
+        return proxy_error_response(error);
+    }
+
+    let forwarder = match RequestForwarder::new(context.provider_router.clone()) {
+        Ok(forwarder) => forwarder
+            .with_optimizer_config(context.optimizer_config.clone())
+            .with_copilot_optimizer_config(context.copilot_optimizer_config.clone())
+            .with_session(context.session_id.clone(), context.session_client_provided),
+        Err(error) => {
+            context.state.record_request_error(&error).await;
+            return proxy_error_response(error);
+        }
+    };
+    forwarder.prewarm_provider_clients(&context.app_type, &providers);
+
+    if genai && method == axum::http::Method::GET && path == "/v1beta/models" {
+        if let Some(list) = agy_project::genai_model_list(&providers[0].settings_config) {
+            state.record_request_success().await;
+            return Json(list).into_response();
+        }
+    }
+
+    if method == axum::http::Method::GET {
+        let options = ForwardOptions {
+            max_retries: context.app_proxy.max_retries,
+            request_timeout: context.non_streaming_timeout(),
+            bypass_circuit_breaker: !context.app_proxy.auto_failover_enabled,
+        };
+        let forward_result = match forwarder
+            .forward_get_response(&context.app_type, &endpoint, &headers, providers, options)
+            .await
+        {
+            Ok(response) => response,
+            Err(failure) => {
+                context.state.record_request_error(&failure.error).await;
+                return proxy_error_response(failure.error);
+            }
+        };
+        let response = forward_result.response;
+        let success_sync = response.status.is_success().then(|| SuccessSyncInfo {
+            app_type: context.app_type.clone(),
+            provider: forward_result.provider.clone(),
+            current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+            route_revision: Some(context.route_revision),
+        });
+        let status = response.status;
+        let response_result =
+            build_buffered_passthrough_response(status, &response.headers, response.body);
+        return ResponseHandler::finish_buffered(
+            &context.state,
+            response_result,
+            status,
+            success_sync,
+            None,
+        )
+        .await;
+    }
+
+    let usage_request_id = genai
+        .then(|| agy_provider::session_usage_id(&path, &body))
+        .flatten();
+    let skip_success_logging = !genai;
+    let is_stream = !matches!(
+        method,
+        axum::http::Method::DELETE | axum::http::Method::HEAD
+    ) && request_is_streaming(&context.app_type, &endpoint, &body);
+    let options = if is_stream {
+        ForwardOptions {
+            max_retries: context.app_proxy.max_retries,
+            request_timeout: context.streaming_first_byte_timeout(),
+            bypass_circuit_breaker: !context.app_proxy.auto_failover_enabled,
+        }
+    } else {
+        ForwardOptions {
+            max_retries: context.app_proxy.max_retries,
+            request_timeout: context.non_streaming_timeout(),
+            bypass_circuit_breaker: !context.app_proxy.auto_failover_enabled,
+        }
+    };
+
+    if is_stream {
+        let first_byte_timeout = context.streaming_first_byte_timeout();
+        let request_started_at = Instant::now();
+        let forward_result = match forwarder
+            .forward_response_detailed(
+                &context.app_type,
+                &endpoint,
+                body,
+                &headers,
+                providers,
+                options,
+                RectifierConfig::default(),
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(failure) => {
+                let super::forwarder::ForwardFailure { provider, error } = failure;
+                if let Some(provider) = provider.or_else(|| context.primary_provider().cloned()) {
+                    let request_log = RequestLogContext::from_handler(
+                        &context,
+                        provider,
+                        true,
+                        UsageLogPolicy::Passthrough,
+                    )
+                    .with_agy_usage(
+                        outbound_model.clone(),
+                        usage_request_id.clone(),
+                        skip_success_logging,
+                    );
+                    log_error_request(&context.state, &request_log, &error).await;
+                }
+                context.state.record_request_error(&error).await;
+                return proxy_error_response(error);
+            }
+        };
+
+        let response = forward_result.response;
+        let status = response.status();
+        let success_sync = status.is_success().then(|| SuccessSyncInfo {
+            app_type: context.app_type.clone(),
+            provider: forward_result.provider.clone(),
+            current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+            route_revision: Some(context.route_revision),
+        });
+        let response_result = match response {
+            super::forwarder::StreamingResponse::Live(response) => {
+                build_passthrough_response(
+                    response,
+                    remaining_timeout(first_byte_timeout, request_started_at),
+                    context.streaming_idle_timeout(),
+                )
+                .await
+            }
+            super::forwarder::StreamingResponse::Buffered(response) => {
+                build_buffered_passthrough_response(status, &response.headers, response.body)
+            }
+        };
+        let request_log = Some(
+            RequestLogContext::from_handler(
+                &context,
+                forward_result.provider.clone(),
+                true,
+                UsageLogPolicy::Passthrough,
+            )
+            .with_agy_usage(outbound_model, usage_request_id, skip_success_logging),
+        );
+        return ResponseHandler::finish_streaming(
+            &context.state,
+            response_result,
+            status,
+            success_sync,
+            request_log,
+        )
+        .await;
+    }
+
+    let upstream_method =
+        reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST);
+    let forward_result = match forwarder
+        .forward_buffered_method_detailed(
+            &context.app_type,
+            upstream_method,
+            &endpoint,
+            body,
+            &headers,
+            providers,
+            options,
+            RectifierConfig::default(),
+        )
+        .await
+    {
+        Ok(response) => response,
+        Err(failure) => {
+            let super::forwarder::ForwardFailure { provider, error } = failure;
+            if let Some(provider) = provider.or_else(|| context.primary_provider().cloned()) {
+                let request_log = RequestLogContext::from_handler(
+                    &context,
+                    provider,
+                    false,
+                    UsageLogPolicy::Passthrough,
+                )
+                .with_agy_usage(
+                    outbound_model.clone(),
+                    usage_request_id.clone(),
+                    skip_success_logging,
+                );
+                log_error_request(&context.state, &request_log, &error).await;
+            }
+            context.state.record_request_error(&error).await;
+            return proxy_error_response(error);
+        }
+    };
+
+    let response = forward_result.response;
+    let success_sync = response.status.is_success().then(|| SuccessSyncInfo {
+        app_type: context.app_type.clone(),
+        provider: forward_result.provider.clone(),
+        current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+        route_revision: Some(context.route_revision),
+    });
+    let status = response.status;
+    let request_log = Some(
+        RequestLogContext::from_handler(
+            &context,
+            forward_result.provider.clone(),
+            false,
+            UsageLogPolicy::Passthrough,
+        )
+        .with_agy_usage(outbound_model, usage_request_id, skip_success_logging),
+    );
+    let response_result =
+        build_buffered_passthrough_response(response.status, &response.headers, response.body);
+    ResponseHandler::finish_buffered(
+        &context.state,
+        response_result,
+        status,
+        success_sync,
+        request_log,
+    )
+    .await
+}
+
 async fn handle_claude_request(
     state: ProxyServerState,
     headers: HeaderMap,
@@ -308,6 +606,7 @@ async fn handle_claude_request(
             app_type: context.app_type.clone(),
             provider: forward_result.provider.clone(),
             current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+            route_revision: Some(context.route_revision),
         });
         let first_byte_timeout = remaining_timeout(first_byte_timeout, request_started_at);
         let idle_timeout = context.streaming_idle_timeout();
@@ -362,6 +661,13 @@ async fn handle_claude_request(
                 }
             }
         };
+        let force_response_model = super::model_mapper::force_response_model_for_request(
+            &context.app_type,
+            &context.request_model,
+        );
+        let response_result = response_result.map(|prepared| {
+            prepared.with_claude_response_model_rewrite(status, force_response_model)
+        });
 
         return ResponseHandler::finish_streaming(
             &context.state,
@@ -425,6 +731,7 @@ async fn handle_claude_request(
         app_type: context.app_type.clone(),
         provider: provider.clone(),
         current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+        route_revision: Some(context.route_revision),
     });
     let api_format = super::providers::get_claude_api_format(provider);
     let response_result = if adapter.needs_transform(provider) {
@@ -450,6 +757,12 @@ async fn handle_claude_request(
     } else {
         build_buffered_passthrough_response(status, &response.headers, response.body)
     };
+    let force_response_model = super::model_mapper::force_response_model_for_request(
+        &context.app_type,
+        &context.request_model,
+    );
+    let response_result = response_result
+        .map(|prepared| prepared.with_claude_response_model_rewrite(status, force_response_model));
 
     ResponseHandler::finish_buffered(
         &context.state,
@@ -472,6 +785,9 @@ where
     F: FnOnce(Value) -> Result<Value, ProxyError>,
 {
     if aggregate_codex_oauth_responses_sse {
+        if serde_json::from_slice::<Value>(&body).is_ok() {
+            return build_buffered_json_response(status, headers, body, transform);
+        }
         let body = responses_sse_to_response_value(&String::from_utf8_lossy(&body))?;
         let body = serde_json::to_vec(&body).map_err(|error| {
             ProxyError::RequestFailed(format!("serialize aggregated upstream SSE failed: {error}"))
@@ -483,52 +799,81 @@ where
 }
 
 fn responses_sse_to_response_value(body: &str) -> Result<Value, ProxyError> {
-    let mut buffer = body.to_string();
     let mut completed_response: Option<Value> = None;
     let mut output_items = Vec::new();
+    let mut data_lines = Vec::new();
 
-    while let Some(block) = take_sse_block(&mut buffer) {
+    for block in iter_sse_blocks(body) {
         let mut event_name = "";
-        let mut data_lines = Vec::new();
+        let mut first_data: Option<&str> = None;
+        data_lines.clear();
 
-        for line in block.lines() {
+        for line in block.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
             if let Some(event) = strip_sse_field(line, "event") {
                 event_name = event.trim();
             } else if let Some(data) = strip_sse_field(line, "data") {
-                data_lines.push(data);
-            }
-        }
-
-        if data_lines.is_empty() {
-            continue;
-        }
-
-        let data = data_lines.join("\n");
-        if data.trim() == "[DONE]" {
-            continue;
-        }
-
-        let data: Value = serde_json::from_str(&data).map_err(|error| {
-            ProxyError::TransformError(format!("Failed to parse upstream SSE event: {error}"))
-        })?;
-
-        match event_name {
-            "response.output_item.done" => {
-                if let Some(item) = data.get("item") {
-                    output_items.push(item.clone());
+                if first_data.is_none() {
+                    first_data = Some(data);
+                } else {
+                    if data_lines.is_empty() {
+                        data_lines.push(first_data.unwrap());
+                    }
+                    data_lines.push(data);
                 }
             }
-            "response.completed" | "response.incomplete" => {
-                completed_response = Some(data.get("response").cloned().unwrap_or(data));
+        }
+
+        let joined;
+        let data_str = if !data_lines.is_empty() {
+            joined = data_lines.join("\n");
+            joined.as_str()
+        } else if let Some(single) = first_data {
+            single
+        } else {
+            continue;
+        };
+
+        if data_str.trim() == "[DONE]" {
+            continue;
+        }
+
+        match event_name {
+            "response.output_item.done"
+            | "response.completed"
+            | "response.incomplete"
+            | "response.failed" => {
+                let data: Value = serde_json::from_str(data_str).map_err(|error| {
+                    ProxyError::TransformError(format!(
+                        "Failed to parse upstream SSE event: {error}"
+                    ))
+                })?;
+                match event_name {
+                    "response.output_item.done" => {
+                        if let Some(item) = data.get("item") {
+                            output_items.push(item.clone());
+                        }
+                    }
+                    "response.completed" | "response.incomplete" => {
+                        completed_response = Some(data.get("response").cloned().unwrap_or(data));
+                    }
+                    "response.failed" => {
+                        let message = data
+                            .pointer("/response/error/message")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("response.failed event received");
+                        return Err(ProxyError::TransformError(message.to_string()));
+                    }
+                    _ => {}
+                }
             }
-            "response.failed" => {
-                let message = data
-                    .pointer("/response/error/message")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("response.failed event received");
-                return Err(ProxyError::TransformError(message.to_string()));
+            _ => {
+                serde_json::from_str::<serde::de::IgnoredAny>(data_str).map_err(|error| {
+                    ProxyError::TransformError(format!(
+                        "Failed to parse upstream SSE event: {error}"
+                    ))
+                })?;
             }
-            _ => {}
         }
     }
 
@@ -665,6 +1010,7 @@ async fn handle_passthrough_request(
             app_type: context.app_type.clone(),
             provider: forward_result.provider.clone(),
             current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+            route_revision: Some(context.route_revision),
         });
         let response_result = match response {
             super::forwarder::StreamingResponse::Live(response)
@@ -846,6 +1192,7 @@ async fn handle_passthrough_request(
         app_type: context.app_type.clone(),
         provider: forward_result.provider.clone(),
         current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+        route_revision: Some(context.route_revision),
     });
     let status = response.status;
     let request_log = Some(RequestLogContext::from_handler(
@@ -1075,6 +1422,7 @@ async fn finish_codex_live_aware_response(
         app_type: context.app_type.clone(),
         provider: provider.clone(),
         current_provider_id_at_start: context.current_provider_id_at_start.clone(),
+        route_revision: Some(context.route_revision),
     });
 
     if super::providers::should_convert_codex_responses_to_anthropic(&provider, endpoint) {
@@ -1279,7 +1627,7 @@ fn request_is_streaming(app_type: &AppType, endpoint: &str, body: &Value) -> boo
         return true;
     }
 
-    matches!(app_type, AppType::Gemini)
+    matches!(app_type, AppType::Gemini | AppType::Agy)
         && (endpoint.contains("alt=sse") || endpoint.contains(":streamGenerateContent"))
 }
 
@@ -1345,6 +1693,7 @@ mod tests {
         handle_responses_compact, responses_sse_to_response_value,
         should_use_claude_transform_streaming,
     };
+    use crate::test_support::TestEnvGuard;
     use crate::{
         app_config::AppType,
         database::Database,
@@ -1369,57 +1718,23 @@ mod tests {
     use bytes::Bytes;
     use futures::StreamExt;
     use serde_json::{json, Value};
-    use std::{collections::HashMap, env, sync::Arc, time::Duration};
+    use std::{collections::HashMap, sync::Arc, time::Duration};
     use tempfile::TempDir;
     use tokio::sync::RwLock;
 
     struct TempHome {
-        #[allow(dead_code)]
-        dir: TempDir,
-        original_home: Option<String>,
-        original_userprofile: Option<String>,
-        original_config_dir: Option<String>,
+        _env: TestEnvGuard,
+        _dir: TempDir,
     }
 
     impl TempHome {
         fn new() -> Self {
             let dir = TempDir::new().expect("create temp home");
-            let original_home = env::var("HOME").ok();
-            let original_userprofile = env::var("USERPROFILE").ok();
-            let original_config_dir = env::var("CC_SWITCH_CONFIG_DIR").ok();
-
-            env::set_var("HOME", dir.path());
-            env::set_var("USERPROFILE", dir.path());
-            env::set_var("CC_SWITCH_CONFIG_DIR", dir.path().join(".cc-switch"));
-            crate::settings::reload_test_settings();
-
+            let env = TestEnvGuard::isolated(dir.path());
             Self {
-                dir,
-                original_home,
-                original_userprofile,
-                original_config_dir,
+                _env: env,
+                _dir: dir,
             }
-        }
-    }
-
-    impl Drop for TempHome {
-        fn drop(&mut self) {
-            match &self.original_home {
-                Some(value) => env::set_var("HOME", value),
-                None => env::remove_var("HOME"),
-            }
-
-            match &self.original_userprofile {
-                Some(value) => env::set_var("USERPROFILE", value),
-                None => env::remove_var("USERPROFILE"),
-            }
-
-            match &self.original_config_dir {
-                Some(value) => env::set_var("CC_SWITCH_CONFIG_DIR", value),
-                None => env::remove_var("CC_SWITCH_CONFIG_DIR"),
-            }
-
-            crate::settings::reload_test_settings();
         }
     }
 
@@ -1929,5 +2244,101 @@ data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_inc\",\"stat
             "max_output_tokens"
         );
         assert_eq!(response["output"][0]["content"][0]["text"], "partial");
+    }
+
+    #[tokio::test]
+    async fn buffered_claude_transform_accepts_mislabeled_json_with_sse_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/event-stream"),
+        );
+        let responses_json = br#"{"id":"resp-json","model":"gpt-5.4","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hi"}]}],"usage":{"input_tokens":7,"output_tokens":1}}"#;
+
+        let prepared = build_buffered_claude_transform_response(
+            reqwest::StatusCode::OK,
+            &headers,
+            Bytes::from_static(responses_json),
+            true,
+            |value| super::super::providers::transform_responses::responses_to_anthropic(value),
+        )
+        .expect("JSON body should succeed even with aggregate_codex_oauth_responses_sse");
+
+        let body_bytes = axum::body::to_bytes(prepared.response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let anthropic: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(anthropic["stop_reason"], "end_turn");
+        assert_eq!(anthropic["content"][0]["text"], "Hi");
+    }
+
+    #[test]
+    fn buffered_claude_transform_rejects_unterminated_and_failed_sse() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/event-stream"),
+        );
+
+        let err_unterminated = build_buffered_claude_transform_response(
+            reqwest::StatusCode::OK,
+            &headers,
+            Bytes::from_static(
+                b"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n\n",
+            ),
+            true,
+            Ok,
+        )
+        .err()
+        .expect("unterminated SSE should error");
+        assert!(err_unterminated
+            .to_string()
+            .contains("No response.completed or response.incomplete event"));
+
+        let err_failed = build_buffered_claude_transform_response(
+            reqwest::StatusCode::OK,
+            &headers,
+            Bytes::from_static(
+                b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"synthetic SSE failure\"}}}\n\n",
+            ),
+            true,
+            Ok,
+        )
+        .err()
+        .expect("response.failed SSE should error");
+        assert!(err_failed.to_string().contains("synthetic SSE failure"));
+    }
+
+    #[test]
+    #[ignore = "phase3 baseline benchmark; run explicitly in --release"]
+    fn perf_bench_sse_responses_aggregation() {
+        use std::fmt::Write;
+        let events = 8_000usize;
+        let mut body = String::with_capacity(events * 160);
+        body.push_str(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_bench\"}}\n\n",
+        );
+        for i in 0..events {
+            let _ = write!(
+                body,
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"chunk-{i:04} \"}}\n\n"
+            );
+        }
+        body.push_str(
+            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}}\n\n",
+        );
+        body.push_str(
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bench\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}}\n\n",
+        );
+
+        let started = std::time::Instant::now();
+        let value = responses_sse_to_response_value(&body).expect("aggregate SSE benchmark");
+        let elapsed = started.elapsed();
+        eprintln!(
+            "BENCH_SSE_AGG events={events} body_bytes={} elapsed_ms={:.3}",
+            body.len(),
+            elapsed.as_secs_f64() * 1_000.0
+        );
+        assert_eq!(value["status"], "completed");
     }
 }

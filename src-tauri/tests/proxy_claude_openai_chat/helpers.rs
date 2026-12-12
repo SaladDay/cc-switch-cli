@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 use axum::{
     extract::State,
@@ -10,6 +10,24 @@ use axum::{
 use cc_switch_lib::{Database, Provider, ProviderMeta, ProxyService};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
+
+pub(crate) struct IsolatedHome {
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl IsolatedHome {
+    pub(crate) fn new() -> Self {
+        let lock = crate::support::lock_test_mutex();
+        crate::support::reset_test_fs();
+        Self { _lock: lock }
+    }
+}
+
+pub(crate) fn memory_db() -> (IsolatedHome, Arc<Database>) {
+    let home = IsolatedHome::new();
+    let db = Arc::new(Database::memory().expect("create memory database"));
+    (home, db)
+}
 
 pub(crate) async fn bind_test_listener() -> tokio::net::TcpListener {
     let mut last_error = None;
@@ -318,7 +336,7 @@ pub(crate) async fn capture_openai_chat_upstream_body(
         let _ = axum::serve(upstream_listener, upstream_router).await;
     });
 
-    let db = Arc::new(Database::memory().expect("create memory database"));
+    let (_home, db) = memory_db();
     let provider = Provider {
         id: provider_id.to_string(),
         name: "Claude OpenAI Chat Cache Test".to_string(),

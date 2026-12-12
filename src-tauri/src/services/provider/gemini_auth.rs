@@ -54,19 +54,6 @@ impl ProviderService {
         GeminiAuthType::ApiKey
     }
 
-    pub(super) fn gemini_security_selected_type(auth_type: GeminiAuthType) -> &'static str {
-        match auth_type {
-            GeminiAuthType::GoogleOfficial => Self::GOOGLE_OAUTH_SECURITY_SELECTED_TYPE,
-            GeminiAuthType::ApiKey => Self::API_KEY_SECURITY_SELECTED_TYPE,
-        }
-    }
-
-    pub(super) fn ensure_gemini_app_security_flag(
-        auth_type: GeminiAuthType,
-    ) -> Result<(), AppError> {
-        settings::ensure_security_auth_selected_type(Self::gemini_security_selected_type(auth_type))
-    }
-
     ///
     /// Google 官方 Gemini 使用 OAuth 个人认证，不需要 API Key。
     ///

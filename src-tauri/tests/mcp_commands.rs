@@ -331,6 +331,7 @@ fn set_mcp_enabled_for_codex_writes_live_config() {
                 gemini: false,
                 opencode: false,
                 hermes: false,
+                agy: false,
             },
             description: None,
             homepage: None,
@@ -419,6 +420,7 @@ fn set_mcp_enabled_for_codex_writes_remote_headers_once_as_http_headers() {
                 gemini: false,
                 opencode: false,
                 hermes: false,
+                agy: false,
             },
             description: None,
             homepage: None,
@@ -554,6 +556,7 @@ fn upsert_server_skips_live_sync_when_gemini_uninitialized() {
             gemini: true,
             opencode: false,
             hermes: false,
+            agy: false,
         },
         description: None,
         homepage: None,
@@ -623,6 +626,7 @@ fn upsert_server_disables_app_removes_from_gemini_live() {
                 gemini: true,
                 opencode: false,
                 hermes: false,
+                agy: false,
             },
             description: None,
             homepage: None,
@@ -647,6 +651,7 @@ fn upsert_server_disables_app_removes_from_gemini_live() {
             gemini: false,
             opencode: false,
             hermes: false,
+            agy: false,
         },
         description: None,
         homepage: None,
@@ -710,6 +715,7 @@ fn sync_all_enabled_removes_disabled_gemini_server_from_live_config() {
                 gemini: false,
                 opencode: false,
                 hermes: false,
+                agy: false,
             },
             description: None,
             homepage: None,
@@ -886,5 +892,95 @@ fn set_apps_replaces_matrix_and_syncs_opencode_live_config() {
             .and_then(|mcp| mcp.as_object())
             .is_none_or(|mcp| !mcp.contains_key("matrix-server")),
         "disabling OpenCode should remove the live MCP config, got: {opencode_text}"
+    );
+}
+
+#[test]
+fn agy_sse_validation_rejects_before_mutating_state_or_db() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let _home = ensure_test_home();
+
+    let mut config = MultiAppConfig::default();
+    config.mcp.servers = Some(Default::default());
+    let state = state_from_config(config);
+
+    let sse_server = McpServer {
+        id: "sse-for-agy".to_string(),
+        name: "SSE For Agy".to_string(),
+        server: json!({
+            "type": "sse",
+            "url": "http://127.0.0.1:4321/sse"
+        }),
+        apps: McpApps {
+            agy: true,
+            ..Default::default()
+        },
+        description: None,
+        homepage: None,
+        docs: None,
+        tags: Vec::new(),
+    };
+    assert!(
+        McpService::upsert_server(&state, sse_server.clone()).is_err(),
+        "upsert_server must reject SSE enabled for agy"
+    );
+    assert!(
+        McpService::get_all_servers(&state)
+            .unwrap()
+            .get("sse-for-agy")
+            .is_none(),
+        "failed upsert must not leave server in config state"
+    );
+    assert!(
+        state
+            .db
+            .get_all_mcp_servers()
+            .unwrap()
+            .get("sse-for-agy")
+            .is_none(),
+        "failed upsert must not persist server to SQLite"
+    );
+
+    let mut claude_only_sse = sse_server;
+    claude_only_sse.apps.agy = false;
+    claude_only_sse.apps.claude = true;
+    McpService::upsert_server(&state, claude_only_sse).expect("claude allows sse");
+
+    assert!(
+        McpService::toggle_app(&state, "sse-for-agy", AppType::Agy, true).is_err(),
+        "toggle_app must reject enabling agy on SSE server"
+    );
+    assert!(
+        !state
+            .db
+            .get_all_mcp_servers()
+            .unwrap()
+            .get("sse-for-agy")
+            .unwrap()
+            .apps
+            .agy,
+        "failed toggle_app must not enable agy in SQLite"
+    );
+
+    let next_apps = McpApps {
+        agy: true,
+        claude: true,
+        ..Default::default()
+    };
+    assert!(
+        McpService::set_apps(&state, "sse-for-agy", next_apps).is_err(),
+        "set_apps must reject enabling agy on SSE server"
+    );
+    let stored = state
+        .db
+        .get_all_mcp_servers()
+        .unwrap()
+        .get("sse-for-agy")
+        .unwrap()
+        .clone();
+    assert!(
+        !stored.apps.agy,
+        "failed set_apps must not enable agy in SQLite"
     );
 }

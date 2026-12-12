@@ -967,6 +967,18 @@ impl App {
                     });
                     Action::None
                 }
+                Some(SettingsItem::AgyConfigDir) => {
+                    let buffer = crate::settings::get_settings()
+                        .agy_config_dir
+                        .unwrap_or_default();
+                    self.overlay = Overlay::TextInput(TextInputState {
+                        title: texts::tui_settings_agy_config_dir_label().to_string(),
+                        prompt: texts::tui_settings_agy_config_dir_prompt().to_string(),
+                        input: TextInput::new(buffer),
+                        submit: TextSubmit::SettingsAgyConfigDir,
+                    });
+                    Action::None
+                }
                 Some(SettingsItem::ManagedAccounts) => {
                     let action = self.push_route_and_switch(Route::SettingsManagedAccounts);
                     if self.managed_auth_status.is_none() {

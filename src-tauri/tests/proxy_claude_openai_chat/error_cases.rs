@@ -1,14 +1,12 @@
-use std::sync::Arc;
-
 use axum::{routing::post, Router};
-use cc_switch_lib::{Database, Provider, ProviderMeta, ProxyService};
+use cc_switch_lib::{Provider, ProviderMeta, ProxyService};
 use serde_json::{json, Value};
 
 use crate::helpers::{
     bind_test_listener, handle_chat_completions_error,
     handle_chat_completions_non_standard_json_error, handle_chat_completions_plain_error,
-    handle_invalid_chat_completions, parse_insert_values, set_claude_proxy_port_to_ephemeral,
-    wait_for_request_log_lines,
+    handle_invalid_chat_completions, memory_db, parse_insert_values,
+    set_claude_proxy_port_to_ephemeral, wait_for_request_log_lines,
 };
 
 #[tokio::test]
@@ -24,7 +22,7 @@ async fn proxy_claude_openai_chat_non_success_error_is_transformed_to_anthropic_
         let _ = axum::serve(upstream_listener, upstream_router).await;
     });
 
-    let db = Arc::new(Database::memory().expect("create memory database"));
+    let (_home, db) = memory_db();
     let provider = Provider {
         id: "claude-openai-chat-error".to_string(),
         name: "Claude OpenAI Chat Error".to_string(),
@@ -133,7 +131,7 @@ async fn proxy_claude_openai_chat_non_standard_json_error_preserves_upstream_sta
         let _ = axum::serve(upstream_listener, upstream_router).await;
     });
 
-    let db = Arc::new(Database::memory().expect("create memory database"));
+    let (_home, db) = memory_db();
     let provider = Provider {
         id: "claude-openai-chat-non-standard-error".to_string(),
         name: "Claude OpenAI Chat Non Standard Error".to_string(),
@@ -230,7 +228,7 @@ async fn proxy_claude_openai_chat_non_json_error_body_passthrough_preserves_stat
         let _ = axum::serve(upstream_listener, upstream_router).await;
     });
 
-    let db = Arc::new(Database::memory().expect("create memory database"));
+    let (_home, db) = memory_db();
     let provider = Provider {
         id: "claude-openai-chat-plain-error".to_string(),
         name: "Claude OpenAI Chat Plain Error".to_string(),
@@ -318,7 +316,7 @@ async fn proxy_claude_buffered_transform_error_does_not_sync_failover_state() {
         let _ = axum::serve(upstream_listener, upstream_router).await;
     });
 
-    let db = Arc::new(Database::memory().expect("create memory database"));
+    let (_home, db) = memory_db();
     let original_provider = Provider {
         id: "claude-openai-chat-current".to_string(),
         name: "Claude OpenAI Chat Current".to_string(),

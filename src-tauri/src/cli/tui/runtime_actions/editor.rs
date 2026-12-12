@@ -361,7 +361,9 @@ fn submit_pi_system_prompt(
     ctx.app.editor = None;
     ctx.app
         .push_toast(texts::tui_toast_prompt_edit_finished(), ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -381,7 +383,9 @@ fn submit_pi_prompt_template(
     ctx.app.editor = None;
     ctx.app
         .push_toast(texts::tui_toast_prompt_edit_finished(), ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     if let Some(index) = ctx
         .data
         .pi_prompts
@@ -405,7 +409,9 @@ fn submit_hermes_memory(
         texts::tui_hermes_memory_saved(super::config::hermes_memory_kind_label(kind)),
         ToastKind::Success,
     );
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -436,7 +442,9 @@ fn submit_prompt_create(
     ctx.app.form = None;
     ctx.app
         .push_toast(texts::tui_toast_prompt_created(), ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     select_prompt_by_id(ctx.app, ctx.data, &prompt.id);
     Ok(())
 }
@@ -504,7 +512,9 @@ fn submit_openclaw_env(
         texts::tui_toast_openclaw_config_saved(texts::tui_config_item_openclaw_env()),
         ToastKind::Success,
     );
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -534,7 +544,9 @@ fn submit_openclaw_tools(
 
     let previous_form = ctx.app.openclaw_tools_form.clone();
     ctx.app.editor = None;
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     let mut form = crate::cli::tui::app::OpenClawToolsFormState::from_snapshot(
         ctx.data.config.openclaw_tools.as_ref(),
     );
@@ -579,7 +591,9 @@ fn submit_openclaw_agents(
 
     let previous_form = ctx.app.openclaw_agents_form.clone();
     ctx.app.editor = None;
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     let mut form = crate::cli::tui::app::OpenClawAgentsFormState::from_snapshot(
         ctx.data.config.openclaw_agents_defaults.as_ref(),
     );
@@ -626,7 +640,9 @@ fn submit_prompt_edit(
     ctx.app.editor = None;
     ctx.app
         .push_toast(texts::tui_toast_prompt_edit_finished(), ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -1306,7 +1322,9 @@ fn submit_mcp_add(ctx: &mut RuntimeActionContext<'_>, content: String) -> Result
     ctx.app.form = None;
     ctx.app
         .push_toast(texts::tui_toast_mcp_upserted(), ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -1343,7 +1361,9 @@ fn submit_mcp_edit(
     ctx.app.form = None;
     ctx.app
         .push_toast(texts::tui_toast_mcp_upserted(), ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     Ok(())
 }
 
@@ -1427,7 +1447,9 @@ fn submit_config_common_snippet(
 
     ctx.app.editor = None;
     ctx.app.push_toast(toast, ToastKind::Success);
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     if matches!(source, CommonSnippetViewSource::ProviderForm) {
         if let Some(next_form) = reconciled_codex_form {
             if let Some(FormState::ProviderAdd(form)) = ctx.app.form.as_mut() {

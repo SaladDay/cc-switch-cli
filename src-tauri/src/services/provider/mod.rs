@@ -3,6 +3,7 @@ use crate::config::write_json_file;
 mod key_field_live;
 use std::collections::HashSet;
 
+pub(crate) mod agy;
 mod claude;
 pub(crate) mod claude_editor;
 mod claude_editor_service;
@@ -121,15 +122,27 @@ fn current_timestamp() -> i64 {
 }
 
 fn detect_coding_plan_provider_id(base_url: &str) -> Option<&'static str> {
-    let url = base_url.to_lowercase();
-    if url.contains("api.kimi.com/coding") {
-        Some("kimi")
-    } else if url.contains("bigmodel.cn") || url.contains("api.z.ai") {
-        Some("zhipu")
-    } else if url.contains("api.minimaxi.com")
-        || url.contains("api.minimax.com")
-        || url.contains("api.minimax.io")
+    let url = base_url.trim().to_ascii_lowercase();
+    let rest = crate::codex_config::url_after_scheme(&url);
+    let path = rest
+        .find(['/', '?', '#'])
+        .map_or("", |i| &rest[i..])
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    if crate::codex_config::codex_url_host_matches_any(base_url, &["api.kimi.com"])
+        && path.starts_with("/coding")
     {
+        Some("kimi")
+    } else if crate::codex_config::codex_url_host_matches_any(
+        base_url,
+        &["bigmodel.cn", "api.z.ai"],
+    ) {
+        Some("zhipu")
+    } else if crate::codex_config::codex_url_host_matches_any(
+        base_url,
+        &["api.minimaxi.com", "api.minimax.cn", "api.minimax.io"],
+    ) {
         Some("minimax")
     } else {
         None
@@ -249,6 +262,11 @@ fn sync_provider_to_live_respecting_takeover(
                         .proxy_service
                         .sync_gemini_live_from_provider_while_proxy_active(provider),
                 ),
+                AppType::Agy => futures::executor::block_on(
+                    state
+                        .proxy_service
+                        .sync_agy_live_from_provider_while_proxy_active(provider),
+                ),
                 AppType::Codex if ownership.live_taken_over => futures::executor::block_on(
                     state
                         .proxy_service
@@ -282,7 +300,9 @@ fn sync_provider_to_live_respecting_takeover(
             PreparedLiveWrite::Codex { plan, config } => {
                 codex_live::apply(plan, config.model_catalog.as_ref(), Some((&state.db, None)))?;
             }
-            PreparedLiveWrite::Claude { .. } | PreparedLiveWrite::Gemini { .. } => {
+            PreparedLiveWrite::Claude { .. }
+            | PreparedLiveWrite::Gemini { .. }
+            | PreparedLiveWrite::Agy { .. } => {
                 key_field_live::apply(&prepared, Some((&state.db, None)))?;
             }
             _ => ProviderService::apply_prepared_live_snapshot(&prepared)?,
@@ -319,9 +339,13 @@ impl PreparedPostCommitAction {
                 PreparedLiveWrite::Codex { .. }
                     | PreparedLiveWrite::Claude { .. }
                     | PreparedLiveWrite::Gemini { .. }
+                    | PreparedLiveWrite::Agy { .. }
             ),
             PreparedPostCommitEffect::ProxyLiveBackup { .. } => {
-                matches!(self.action.app_type, AppType::Claude | AppType::Gemini)
+                matches!(
+                    self.action.app_type,
+                    AppType::Claude | AppType::Gemini | AppType::Agy
+                )
             }
         }
     }
@@ -358,6 +382,9 @@ enum PreparedLiveWrite {
     Gemini {
         env: crate::live::patch::dotenv::DotenvPatch,
         settings: crate::live::patch::json::JsonPatch,
+    },
+    Agy {
+        patch: crate::live::patch::json::JsonPatch,
     },
     OpenCode {
         config: Value,
@@ -758,17 +785,26 @@ impl ProviderService {
             return Ok(None);
         }
 
+        let providers = crate::openclaw_config::get_providers()?;
+        Ok(Some(Self::valid_openclaw_live_provider_ids_from_map(
+            &providers,
+        )))
+    }
+
+    pub(crate) fn valid_openclaw_live_provider_ids_from_map(
+        providers: &serde_json::Map<String, Value>,
+    ) -> HashSet<String> {
         let mut valid_provider_ids = HashSet::new();
-        for (provider_id, live_provider) in crate::openclaw_config::get_providers()? {
+        for (provider_id, live_provider) in providers {
             if provider_id.trim().is_empty() {
                 continue;
             }
 
-            let Ok(config) = Self::parse_openclaw_provider_settings(&live_provider) else {
+            let Ok(config) = Self::parse_openclaw_provider_settings(live_provider) else {
                 continue;
             };
 
-            if Self::validate_openclaw_provider_models(&provider_id, &config).is_err() {
+            if Self::validate_openclaw_provider_models(provider_id, &config).is_err() {
                 continue;
             }
 
@@ -776,10 +812,10 @@ impl ProviderService {
                 continue;
             }
 
-            valid_provider_ids.insert(provider_id);
+            valid_provider_ids.insert(provider_id.clone());
         }
 
-        Ok(Some(valid_provider_ids))
+        valid_provider_ids
     }
 
     fn provider_live_config_managed(provider: &Provider) -> Option<bool> {
@@ -876,13 +912,19 @@ impl ProviderService {
                         PreparedLiveWrite::Codex { .. }
                             | PreparedLiveWrite::Claude { .. }
                             | PreparedLiveWrite::Gemini { .. }
+                            | PreparedLiveWrite::Agy { .. }
                     )
                 )
             }) =>
             {
                 state.save_config_snapshot_preserving_current_providers(
                     &candidate,
-                    &[AppType::Claude, AppType::Codex, AppType::Gemini],
+                    &[
+                        AppType::Claude,
+                        AppType::Codex,
+                        AppType::Gemini,
+                        AppType::Agy,
+                    ],
                 )
             }
             None => state.save_config_snapshot(&candidate),
@@ -1121,6 +1163,7 @@ impl ProviderService {
                 PreparedLiveWrite::Codex { .. }
                     | PreparedLiveWrite::Claude { .. }
                     | PreparedLiveWrite::Gemini { .. }
+                    | PreparedLiveWrite::Agy { .. }
             )
         ) {
             action.refresh_snapshot = false;
@@ -1142,7 +1185,9 @@ impl ProviderService {
                 );
                 if matches!(
                     live,
-                    PreparedLiveWrite::Claude { .. } | PreparedLiveWrite::Gemini { .. }
+                    PreparedLiveWrite::Claude { .. }
+                        | PreparedLiveWrite::Gemini { .. }
+                        | PreparedLiveWrite::Agy { .. }
                 ) {
                     key_field_live::edit_common(
                         live,
@@ -1199,7 +1244,9 @@ impl ProviderService {
                     )?;
                 } else if matches!(
                     live,
-                    PreparedLiveWrite::Claude { .. } | PreparedLiveWrite::Gemini { .. }
+                    PreparedLiveWrite::Claude { .. }
+                        | PreparedLiveWrite::Gemini { .. }
+                        | PreparedLiveWrite::Agy { .. }
                 ) {
                     let pointer = (state
                         .db
@@ -1250,6 +1297,13 @@ impl ProviderService {
                                     state
                                         .proxy_service
                                         .sync_gemini_live_from_provider_while_proxy_active(
+                                            &prepared.action.provider,
+                                        ),
+                                ),
+                                AppType::Agy => futures::executor::block_on(
+                                    state
+                                        .proxy_service
+                                        .sync_agy_live_from_provider_while_proxy_active(
                                             &prepared.action.provider,
                                         ),
                                 ),
@@ -1337,7 +1391,11 @@ impl ProviderService {
                 }
             }
 
-            if let Err(e) = crate::services::skill::SkillService::sync_all_enabled_best_effort() {
+            if let Err(e) =
+                crate::services::skill::SkillService::sync_all_enabled_best_effort_with_db(
+                    &state.db,
+                )
+            {
                 log::warn!("同步 Skills 失败: {e}");
             }
             Ok(())
@@ -1669,7 +1727,7 @@ impl ProviderService {
                 }
                 state.save()?;
             }
-            AppType::Pi => {}
+            AppType::Pi | AppType::Agy => {}
         }
         Ok(())
     }
@@ -1725,7 +1783,11 @@ impl ProviderService {
                 strict_current_provider_id,
                 old_snippet,
             ),
-            AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => Ok(()),
+            AppType::OpenCode
+            | AppType::Hermes
+            | AppType::OpenClaw
+            | AppType::Pi
+            | AppType::Agy => Ok(()),
         };
 
         match result {
@@ -1870,6 +1932,12 @@ impl ProviderService {
                     != provider_settings.get("config").and_then(Value::as_str)
             }
             AppType::Gemini => live_settings.get("env") != provider_settings.get("env"),
+            AppType::Agy => {
+                let expected =
+                    crate::live::project::agy::AgyProjection::of(provider_settings, false);
+                live_settings.get("gateway") != expected.top.get("gateway")
+                    || live_settings.get("models") != expected.top.get("models")
+            }
             AppType::Claude => live_settings != provider_settings,
             AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => false,
         }
@@ -2029,7 +2097,7 @@ impl ProviderService {
             AppType::OpenCode => Self::extract_opencode_common_config(settings_config),
             AppType::Hermes => Self::extract_opencode_common_config(settings_config),
             AppType::OpenClaw => Self::extract_openclaw_common_config(settings_config),
-            AppType::Pi => Ok(String::new()),
+            AppType::Pi | AppType::Agy => Ok(String::new()),
         }
     }
 
@@ -2210,11 +2278,14 @@ impl ProviderService {
         app_type: AppType,
         snippet: Option<String>,
     ) -> Result<(), AppError> {
-        if matches!(app_type, AppType::Claude) {
-            return Err(AppError::Message(crate::t!(
-                "Claude settings are edited in the provider configuration editor; common snippets are retained only for older clients.",
-                "请在供应商配置编辑器中修改 Claude 设置；通用片段仅保留供旧版本读取。"
-            ).to_string()));
+        if matches!(app_type, AppType::Claude | AppType::Agy) {
+            return Err(AppError::Message(
+                crate::t!(
+                    "Settings are edited directly in the provider configuration editor; common snippets are not used for this app.",
+                    "请在供应商配置编辑器中直接修改设置；该应用不使用通用配置片段。"
+                )
+                .to_string(),
+            ));
         }
         let normalized_snippet = snippet.and_then(|value| {
             let trimmed = value.trim();
@@ -2741,6 +2812,18 @@ impl ProviderService {
             AppType::Hermes => unreachable!("additive mode apps are handled earlier"),
             AppType::OpenClaw => unreachable!("additive mode apps are handled earlier"),
             AppType::Pi => unreachable!("Pi uses native provider import"),
+            AppType::Agy => {
+                let path = crate::agy_config::gateway_config_path();
+                if !path.exists() {
+                    return Err(AppError::localized(
+                        "agy.live.missing",
+                        "Antigravity 配置文件不存在",
+                        "Antigravity configuration file is missing",
+                    ));
+                }
+                let live = read_json_file::<Value>(&path)?;
+                agy::provider_settings_from_live_gateway(&live)
+            }
         };
 
         let mut provider = Provider::with_id(
@@ -2770,6 +2853,13 @@ impl ProviderService {
                 } else {
                     "custom"
                 }
+            } else if matches!(app_type, AppType::Agy)
+                && provider
+                    .settings_config
+                    .as_object()
+                    .is_some_and(|obj| obj.is_empty())
+            {
+                "official"
             } else {
                 "custom"
             }
@@ -2883,6 +2973,17 @@ impl ProviderService {
             AppType::Pi => Err(AppError::InvalidInput(
                 "Pi providers are read from models.json".to_string(),
             )),
+            AppType::Agy => {
+                let path = crate::agy_config::gateway_config_path();
+                if !path.exists() {
+                    return Err(AppError::localized(
+                        "agy.live.missing",
+                        "Antigravity 配置文件不存在",
+                        "Antigravity configuration file is missing",
+                    ));
+                }
+                read_json_file(&path)
+            }
         }
     }
 
@@ -3294,6 +3395,9 @@ impl ProviderService {
             AppType::Gemini => {
                 Self::prepare_switch_gemini(config, provider_id, effective_current_provider)?
             }
+            AppType::Agy => {
+                Self::prepare_switch_agy(config, provider_id, effective_current_provider)?
+            }
             AppType::OpenCode => unreachable!("additive mode handled above"),
             AppType::Hermes => unreachable!("additive mode handled above"),
             AppType::OpenClaw => unreachable!("additive mode handled above"),
@@ -3328,28 +3432,21 @@ impl ProviderService {
             return pi::enable(state, provider_id).map(|_| ());
         }
         if !app_type.is_additive_mode() {
-            let providers = state.db.get_all_providers(app_type.as_str())?;
-            providers.get(provider_id).ok_or_else(|| {
-                AppError::localized(
-                    "provider.not_found",
-                    format!("供应商不存在: {provider_id}"),
-                    format!("Provider not found: {provider_id}"),
-                )
-            })?;
+            state
+                .db
+                .get_provider_by_id(provider_id, app_type.as_str())?
+                .ok_or_else(|| {
+                    AppError::localized(
+                        "provider.not_found",
+                        format!("供应商不存在: {provider_id}"),
+                        format!("Provider not found: {provider_id}"),
+                    )
+                })?;
 
-            let is_app_taken_over =
-                futures::executor::block_on(state.db.get_live_backup(app_type.as_str()))
-                    .ok()
-                    .flatten()
-                    .is_some();
-            let running_takeover_active = state
+            let should_hot_switch = state
                 .proxy_service
-                .is_app_takeover_active_blocking(&app_type)
+                .is_app_takeover_active_sync(&app_type)
                 .map_err(AppError::Message)?;
-            let live_taken_over = state
-                .proxy_service
-                .detect_takeover_in_live_config_for_app(&app_type);
-            let should_hot_switch = is_app_taken_over || live_taken_over || running_takeover_active;
 
             if should_hot_switch {
                 futures::executor::block_on(
@@ -3528,6 +3625,7 @@ impl ProviderService {
                 Ok(PreparedLiveWrite::OpenClaw { models })
             }
             AppType::Pi => Ok(PreparedLiveWrite::Noop),
+            AppType::Agy => Self::prepare_agy_live_write(provider, previous_provider, false),
         }
     }
 
@@ -3537,6 +3635,7 @@ impl ProviderService {
             PreparedLiveWrite::Claude { .. } => Self::apply_claude_live_write(prepared),
             PreparedLiveWrite::Codex { .. } => Self::apply_codex_live_write(prepared),
             PreparedLiveWrite::Gemini { .. } => Self::apply_gemini_live_write(prepared),
+            PreparedLiveWrite::Agy { .. } => Self::apply_agy_live_write(prepared),
             PreparedLiveWrite::OpenCode { config } => {
                 crate::opencode_config::write_prepared_config(config)
             }
@@ -3767,6 +3866,24 @@ impl ProviderService {
             AppType::Pi => Err(AppError::Config(
                 "Pi does not support proxy takeover backups".into(),
             )),
+            AppType::Agy => {
+                use crate::live::project::agy::{direct_patch, AgyProjection};
+                let config_path = crate::agy_config::gateway_config_path();
+                let mut live = if config_path.exists() {
+                    read_json_file(&config_path)?
+                } else {
+                    json!({})
+                };
+                if !live.is_object() {
+                    live = json!({});
+                }
+                let target =
+                    AgyProjection::of(&provider.settings_config, agy::is_official_agy(provider));
+                direct_patch(None, &target)
+                    .apply_to(&config_path, &mut live)
+                    .map_err(AppError::from)?;
+                Ok(live)
+            }
         }
     }
 
@@ -3864,6 +3981,7 @@ impl ProviderService {
             AppType::Pi => {
                 crate::pi_config::validate_provider_node(&provider.id, &provider.settings_config)?
             }
+            AppType::Agy => agy::validate_agy_provider(provider)?,
         }
 
         // 🔧 验证并清理 UsageScript 配置（所有应用类型通用）
@@ -3882,7 +4000,7 @@ impl ProviderService {
         common_config_snippet: Option<&str>,
         apply_common_config: bool,
     ) -> Result<Value, AppError> {
-        if matches!(app_type, AppType::Claude | AppType::Gemini) {
+        if matches!(app_type, AppType::Claude | AppType::Gemini | AppType::Agy) {
             // Restore targets must describe the saved row, not fill omitted
             // provider fields from the currently active client configuration.
             return Ok(provider.settings_config.clone());
@@ -3895,50 +4013,44 @@ impl ProviderService {
         )
     }
 
-    pub(crate) fn build_effective_live_snapshot_from_state(
+    /// 读 live `settings.json` 并投影到 `provider`，返回（live，投影结果），不写盘。
+    fn project_claude_live_from_state(
         state: &AppState,
-        app_type: AppType,
         provider: &Provider,
-    ) -> Result<Value, AppError> {
-        if matches!(app_type, AppType::Claude) {
-            use crate::live::project::claude::{project_onto, ClaudeProjection};
-            let _guard = crate::live::engine::lock_app("claude");
-            let path = get_claude_settings_path();
-            let live = if path.exists() {
-                read_json_file(&path)?
-            } else {
-                json!({})
-            };
-            let previous = crate::settings::get_effective_current_provider(&state.db, &app_type)?
+    ) -> Result<(Value, Value), AppError> {
+        use crate::live::project::claude::{project_onto, ClaudeProjection};
+        let _guard = crate::live::engine::lock_app("claude");
+        let path = get_claude_settings_path();
+        let live = if path.exists() {
+            read_json_file(&path)?
+        } else {
+            json!({})
+        };
+        let previous =
+            crate::settings::get_effective_current_provider(&state.db, &AppType::Claude)?
                 .map(|id| state.db.get_provider_by_id(&id, "claude"))
                 .transpose()?
                 .flatten()
                 .map(|provider| ClaudeProjection::of(&provider.settings_config));
-            return project_onto(
-                &path,
-                &live,
-                previous.as_ref(),
-                &ClaudeProjection::of(&provider.settings_config),
-            )
-            .map_err(AppError::from);
-        }
-        let common_config_snippet = {
-            let config = state.config.read().map_err(AppError::from)?;
-            config.common_config_snippets.get(&app_type).cloned()
-        };
-
-        let apply_common_config = Self::resolve_live_apply_common_config(
-            &app_type,
-            provider,
-            common_config_snippet.as_deref(),
-            true,
-        );
-        Self::build_effective_live_snapshot(
-            &app_type,
-            provider,
-            common_config_snippet.as_deref(),
-            apply_common_config,
+        let projected = project_onto(
+            &path,
+            &live,
+            previous.as_ref(),
+            &ClaudeProjection::of(&provider.settings_config),
         )
+        .map_err(AppError::from)?;
+        Ok((live, projected))
+    }
+
+    /// `claude --settings <临时文件>` 的内容：在投影结果上屏蔽掉 live 里上一家留下、
+    /// 而 `provider` 没有的键，免得 Claude Code 叠加用户设置时回退到上一家的值。
+    pub(crate) fn build_claude_temp_launch_settings_from_state(
+        state: &AppState,
+        provider: &Provider,
+    ) -> Result<Value, AppError> {
+        let (live, mut projected) = Self::project_claude_live_from_state(state, provider)?;
+        crate::live::project::claude::mask_removed_for_overlay(&live, &mut projected);
+        Ok(projected)
     }
 
     pub(crate) fn get_provider(
@@ -4079,8 +4191,8 @@ impl ProviderService {
                 delete_file(&by_name)?;
                 delete_file(&by_id)?;
             }
-            AppType::Gemini => {
-                // Gemini 使用单一的 .env 文件，不需要删除单独的供应商配置文件
+            AppType::Gemini | AppType::Agy => {
+                // Gemini / Antigravity 使用单一的共享配置文件，不需要删除单独的供应商配置文件
             }
             AppType::OpenCode => {
                 let _ = provider_snapshot;

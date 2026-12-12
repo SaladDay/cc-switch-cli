@@ -66,9 +66,12 @@ impl Database {
             enabled_dsh BOOLEAN NOT NULL DEFAULT 0,
             enabled_copilot BOOLEAN NOT NULL DEFAULT 0,
             enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0,
+            enabled_codebuddy BOOLEAN NOT NULL DEFAULT 0,
             enabled_hermes BOOLEAN NOT NULL DEFAULT 0,
             enabled_pi BOOLEAN NOT NULL DEFAULT 0,
-            enabled_omp BOOLEAN NOT NULL DEFAULT 0
+            enabled_omp BOOLEAN NOT NULL DEFAULT 0,
+            enabled_zcode BOOLEAN NOT NULL DEFAULT 0,
+            enabled_qoder BOOLEAN NOT NULL DEFAULT 0
         )",
             [],
         )
@@ -103,10 +106,14 @@ impl Database {
             enabled_dsh BOOLEAN NOT NULL DEFAULT 0,
             enabled_copilot BOOLEAN NOT NULL DEFAULT 0,
             enabled_workbuddy BOOLEAN NOT NULL DEFAULT 0,
+            enabled_codebuddy BOOLEAN NOT NULL DEFAULT 0,
+            enabled_zcode BOOLEAN NOT NULL DEFAULT 0,
+            enabled_qoder BOOLEAN NOT NULL DEFAULT 0,
             enabled_hermes BOOLEAN NOT NULL DEFAULT 0,
             installed_at INTEGER NOT NULL DEFAULT 0,
             content_hash TEXT,
-            updated_at INTEGER NOT NULL DEFAULT 0
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            repo_host TEXT
         )",
             [],
         )
@@ -116,7 +123,8 @@ impl Database {
         conn.execute(
             "CREATE TABLE IF NOT EXISTS skill_repos (
             owner TEXT NOT NULL, name TEXT NOT NULL, branch TEXT NOT NULL DEFAULT 'main',
-            enabled BOOLEAN NOT NULL DEFAULT 1, PRIMARY KEY (owner, name)
+            enabled BOOLEAN NOT NULL DEFAULT 1, host TEXT NOT NULL DEFAULT 'github.com',
+            PRIMARY KEY (owner, name)
         )",
             [],
         )
@@ -131,7 +139,7 @@ impl Database {
 
         // 8. Proxy Config 表（每应用一行，app_type 主键）
         conn.execute("CREATE TABLE IF NOT EXISTS proxy_config (
-            app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild')),
+            app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild','agy')),
             proxy_enabled INTEGER NOT NULL DEFAULT 0, listen_address TEXT NOT NULL DEFAULT '127.0.0.1',
             listen_port INTEGER NOT NULL DEFAULT 15721, enable_logging INTEGER NOT NULL DEFAULT 1,
             enabled INTEGER NOT NULL DEFAULT 0, auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
@@ -184,6 +192,15 @@ impl Database {
                 circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
                 circuit_error_rate_threshold, circuit_min_requests)
                 VALUES ('grokbuild', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
+                [],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO proxy_config (app_type, max_retries,
+                streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
+                circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
+                circuit_error_rate_threshold, circuit_min_requests)
+                VALUES ('agy', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
                 [],
             )
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -676,6 +693,52 @@ impl Database {
                         }
                         Self::set_user_version(conn, 26)?;
                     }
+                    26 => {
+                        // 技能仓库支持 GitLab：仓库和已安装的技能各记一个主机。
+                        // 老行不用回填——skill_repos.host 靠列默认值就是 github.com，
+                        // skills.repo_host 为 NULL 也按 github.com 读。
+                        // CLI 本身不管理 GitLab 仓库，这里只对齐列并保证幂等。
+                        Self::add_skill_repo_host_columns(conn)?;
+                        Self::set_user_version(conn, 27)?;
+                    }
+                    27 => {
+                        log::info!("迁移数据库从 v27 到 v28（MCP/Skills 添加 CodeBuddy 支持）");
+                        Self::migrate_v27_to_v28(conn)?;
+                        Self::set_user_version(conn, 28)?;
+                    }
+                    28 => {
+                        log::info!("迁移数据库从 v28 到 v29（MCP/Skills 添加 ZCode 支持）");
+                        for table in ["mcp_servers", "skills"] {
+                            if Self::table_exists(conn, table)? {
+                                Self::add_column_if_missing(
+                                    conn,
+                                    table,
+                                    "enabled_zcode",
+                                    "BOOLEAN NOT NULL DEFAULT 0",
+                                )?;
+                            }
+                        }
+                        Self::set_user_version(conn, 29)?;
+                    }
+                    29 => {
+                        log::info!("迁移数据库从 v29 到 v30（添加 Antigravity 代理配置）");
+                        Self::migrate_v29_to_v30(conn)?;
+                        Self::set_user_version(conn, 30)?;
+                    }
+                    30 => {
+                        log::info!("迁移数据库从 v30 到 v31（MCP/Skills 添加 Qoder CLI 支持）");
+                        for table in ["mcp_servers", "skills"] {
+                            if Self::table_exists(conn, table)? {
+                                Self::add_column_if_missing(
+                                    conn,
+                                    table,
+                                    "enabled_qoder",
+                                    "BOOLEAN NOT NULL DEFAULT 0",
+                                )?;
+                            }
+                        }
+                        Self::set_user_version(conn, 31)?;
+                    }
                     _ => {
                         return Err(AppError::Database(format!(
                             "未知的数据库版本 {version}，无法迁移到 {SCHEMA_VERSION}"
@@ -705,130 +768,162 @@ impl Database {
         }
     }
 
+    /// v27 -> v28 迁移：CodeBuddy 的 MCP 与 Skills 开关。
+    ///
+    /// CodeBuddy 早期开发版曾把 `enabled_codebuddy` 作为 v23（无 `enabled_omp`）、
+    /// v24（无 `enabled_dsh`）、v25（无 `enabled_copilot`）、v26（无上游 v26 的
+    /// `enabled_workbuddy`）或 v27（无上游 v27 的 GitLab 列）发布，这些库会跳过上游
+    /// 对应的迁移步骤；这里各列都按“缺失才加”补齐，上游与任一开发版来源的库都能
+    /// 升到 v28，且不会改动已有开关。
+    fn migrate_v27_to_v28(conn: &Connection) -> Result<(), AppError> {
+        if Self::table_exists(conn, "mcp_servers")? {
+            Self::add_column_if_missing(
+                conn,
+                "mcp_servers",
+                "enabled_omp",
+                "BOOLEAN NOT NULL DEFAULT 0",
+            )?;
+        }
+        for table in ["mcp_servers", "skills"] {
+            if Self::table_exists(conn, table)? {
+                for column in [
+                    "enabled_dsh",
+                    "enabled_copilot",
+                    "enabled_workbuddy",
+                    "enabled_codebuddy",
+                ] {
+                    Self::add_column_if_missing(conn, table, column, "BOOLEAN NOT NULL DEFAULT 0")?;
+                }
+            }
+        }
+        Self::add_skill_repo_host_columns(conn)?;
+        Ok(())
+    }
+
+    /// v26→v27：技能仓库支持 GitLab（`skill_repos.host`、`skills.repo_host`），缺失才加
+    fn add_skill_repo_host_columns(conn: &Connection) -> Result<(), AppError> {
+        if Self::table_exists(conn, "skill_repos")? {
+            Self::add_column_if_missing(
+                conn,
+                "skill_repos",
+                "host",
+                "TEXT NOT NULL DEFAULT 'github.com'",
+            )?;
+        }
+        if Self::table_exists(conn, "skills")? {
+            Self::add_column_if_missing(conn, "skills", "repo_host", "TEXT")?;
+        }
+        Ok(())
+    }
+
     /// v0 -> v1 迁移：补齐所有缺失列
     fn migrate_v0_to_v1(conn: &Connection) -> Result<(), AppError> {
         // providers 表
-        Self::add_column_if_missing(conn, "providers", "category", "TEXT")?;
-        Self::add_column_if_missing(conn, "providers", "created_at", "INTEGER")?;
-        Self::add_column_if_missing(conn, "providers", "sort_index", "INTEGER")?;
-        Self::add_column_if_missing(conn, "providers", "notes", "TEXT")?;
-        Self::add_column_if_missing(conn, "providers", "icon", "TEXT")?;
-        Self::add_column_if_missing(conn, "providers", "icon_color", "TEXT")?;
-        Self::add_column_if_missing(conn, "providers", "meta", "TEXT NOT NULL DEFAULT '{}'")?;
-        Self::add_column_if_missing(
+        Self::ensure_columns(
             conn,
             "providers",
-            "is_current",
-            "BOOLEAN NOT NULL DEFAULT 0",
+            &[
+                ("category", "TEXT"),
+                ("created_at", "INTEGER"),
+                ("sort_index", "INTEGER"),
+                ("notes", "TEXT"),
+                ("icon", "TEXT"),
+                ("icon_color", "TEXT"),
+                ("meta", "TEXT NOT NULL DEFAULT '{}'"),
+                ("is_current", "BOOLEAN NOT NULL DEFAULT 0"),
+            ],
         )?;
 
         // provider_endpoints 表
         Self::add_column_if_missing(conn, "provider_endpoints", "added_at", "INTEGER")?;
 
         // mcp_servers 表
-        Self::add_column_if_missing(conn, "mcp_servers", "description", "TEXT")?;
-        Self::add_column_if_missing(conn, "mcp_servers", "homepage", "TEXT")?;
-        Self::add_column_if_missing(conn, "mcp_servers", "docs", "TEXT")?;
-        Self::add_column_if_missing(conn, "mcp_servers", "tags", "TEXT NOT NULL DEFAULT '[]'")?;
-        Self::add_column_if_missing(
+        Self::ensure_columns(
             conn,
             "mcp_servers",
-            "enabled_codex",
-            "BOOLEAN NOT NULL DEFAULT 0",
-        )?;
-        Self::add_column_if_missing(
-            conn,
-            "mcp_servers",
-            "enabled_gemini",
-            "BOOLEAN NOT NULL DEFAULT 0",
+            &[
+                ("description", "TEXT"),
+                ("homepage", "TEXT"),
+                ("docs", "TEXT"),
+                ("tags", "TEXT NOT NULL DEFAULT '[]'"),
+                ("enabled_codex", "BOOLEAN NOT NULL DEFAULT 0"),
+                ("enabled_gemini", "BOOLEAN NOT NULL DEFAULT 0"),
+            ],
         )?;
 
         // prompts 表
-        Self::add_column_if_missing(conn, "prompts", "description", "TEXT")?;
-        Self::add_column_if_missing(conn, "prompts", "enabled", "BOOLEAN NOT NULL DEFAULT 1")?;
-        Self::add_column_if_missing(conn, "prompts", "created_at", "INTEGER")?;
-        Self::add_column_if_missing(conn, "prompts", "updated_at", "INTEGER")?;
+        Self::ensure_columns(
+            conn,
+            "prompts",
+            &[
+                ("description", "TEXT"),
+                ("enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+                ("created_at", "INTEGER"),
+                ("updated_at", "INTEGER"),
+            ],
+        )?;
 
         // skills 表
         Self::add_column_if_missing(conn, "skills", "installed_at", "INTEGER NOT NULL DEFAULT 0")?;
 
         // skill_repos 表
-        Self::add_column_if_missing(
+        Self::ensure_columns(
             conn,
             "skill_repos",
-            "branch",
-            "TEXT NOT NULL DEFAULT 'main'",
+            &[
+                ("branch", "TEXT NOT NULL DEFAULT 'main'"),
+                ("enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+            ],
         )?;
-        Self::add_column_if_missing(conn, "skill_repos", "enabled", "BOOLEAN NOT NULL DEFAULT 1")?;
         // 注意: skills_path 字段已被移除，因为现在支持全仓库递归扫描
 
+        Ok(())
+    }
+
+    fn ensure_columns(
+        conn: &Connection,
+        table: &str,
+        columns: &[(&str, &str)],
+    ) -> Result<(), AppError> {
+        for (column, col_type) in columns {
+            Self::add_column_if_missing(conn, table, column, col_type)?;
+        }
         Ok(())
     }
 
     /// v1 -> v2 迁移：添加使用统计表和完整字段，重构 skills 表
     fn migrate_v1_to_v2(conn: &Connection) -> Result<(), AppError> {
         // providers 表字段
-        Self::add_column_if_missing(
+        Self::ensure_columns(
             conn,
             "providers",
-            "cost_multiplier",
-            "TEXT NOT NULL DEFAULT '1.0'",
-        )?;
-        Self::add_column_if_missing(conn, "providers", "limit_daily_usd", "TEXT")?;
-        Self::add_column_if_missing(conn, "providers", "limit_monthly_usd", "TEXT")?;
-        Self::add_column_if_missing(conn, "providers", "provider_type", "TEXT")?;
-        Self::add_column_if_missing(
-            conn,
-            "providers",
-            "in_failover_queue",
-            "BOOLEAN NOT NULL DEFAULT 0",
+            &[
+                ("cost_multiplier", "TEXT NOT NULL DEFAULT '1.0'"),
+                ("limit_daily_usd", "TEXT"),
+                ("limit_monthly_usd", "TEXT"),
+                ("provider_type", "TEXT"),
+                ("in_failover_queue", "BOOLEAN NOT NULL DEFAULT 0"),
+            ],
         )?;
 
         // 添加代理超时配置字段
         if Self::table_exists(conn, "proxy_config")? {
             // 兼容旧版本缺失的基础字段
-            Self::add_column_if_missing(
+            Self::ensure_columns(
                 conn,
                 "proxy_config",
-                "proxy_enabled",
-                "INTEGER NOT NULL DEFAULT 0",
-            )?;
-            Self::add_column_if_missing(
-                conn,
-                "proxy_config",
-                "listen_address",
-                "TEXT NOT NULL DEFAULT '127.0.0.1'",
-            )?;
-            Self::add_column_if_missing(
-                conn,
-                "proxy_config",
-                "listen_port",
-                "INTEGER NOT NULL DEFAULT 15721",
-            )?;
-            Self::add_column_if_missing(
-                conn,
-                "proxy_config",
-                "enable_logging",
-                "INTEGER NOT NULL DEFAULT 1",
-            )?;
-
-            Self::add_column_if_missing(
-                conn,
-                "proxy_config",
-                "streaming_first_byte_timeout",
-                "INTEGER NOT NULL DEFAULT 60",
-            )?;
-            Self::add_column_if_missing(
-                conn,
-                "proxy_config",
-                "streaming_idle_timeout",
-                "INTEGER NOT NULL DEFAULT 120",
-            )?;
-            Self::add_column_if_missing(
-                conn,
-                "proxy_config",
-                "non_streaming_timeout",
-                "INTEGER NOT NULL DEFAULT 600",
+                &[
+                    ("proxy_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                    ("listen_address", "TEXT NOT NULL DEFAULT '127.0.0.1'"),
+                    ("listen_port", "INTEGER NOT NULL DEFAULT 15721"),
+                    ("enable_logging", "INTEGER NOT NULL DEFAULT 1"),
+                    (
+                        "streaming_first_byte_timeout",
+                        "INTEGER NOT NULL DEFAULT 60",
+                    ),
+                    ("streaming_idle_timeout", "INTEGER NOT NULL DEFAULT 120"),
+                    ("non_streaming_timeout", "INTEGER NOT NULL DEFAULT 600"),
+                ],
             )?;
         }
 
@@ -894,6 +989,7 @@ impl Database {
         conn.execute("DELETE FROM model_pricing", [])
             .map_err(|e| AppError::Database(format!("清空模型定价失败: {e}")))?;
         Self::seed_model_pricing(conn)?;
+        crate::services::usage_stats::invalidate_model_pricing_cache();
 
         // 重构 skills 表（添加 app_type 字段）
         Self::migrate_skills_table(conn)?;
@@ -1012,7 +1108,7 @@ impl Database {
         // 创建新表
         conn.execute("DROP TABLE IF EXISTS proxy_config_new", [])?;
         conn.execute("CREATE TABLE proxy_config_new (
-            app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild')),
+            app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild','agy')),
             proxy_enabled INTEGER NOT NULL DEFAULT 0, listen_address TEXT NOT NULL DEFAULT '127.0.0.1',
             listen_port INTEGER NOT NULL DEFAULT 15721, enable_logging INTEGER NOT NULL DEFAULT 1,
             enabled INTEGER NOT NULL DEFAULT 0, auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
@@ -1511,6 +1607,7 @@ impl Database {
         conn.execute("DELETE FROM model_pricing", [])
             .map_err(|e| AppError::Database(format!("清空模型定价失败: {e}")))?;
         Self::seed_model_pricing(conn)?;
+        crate::services::usage_stats::invalidate_model_pricing_cache();
         log::info!("v8 -> v9 迁移完成：已刷新全部模型定价数据");
         Ok(())
     }
@@ -1658,6 +1755,18 @@ impl Database {
 
     /// v13 -> v14: allow Grok Build to own an independent proxy configuration row.
     fn migrate_v13_to_v14(conn: &Connection) -> Result<(), AppError> {
+        Self::rebuild_proxy_config_with_app(conn, "grokbuild")
+    }
+
+    /// v29 -> v30: Antigravity 的路由模式有了故障转移，要一行自己的代理配置。
+    fn migrate_v29_to_v30(conn: &Connection) -> Result<(), AppError> {
+        Self::rebuild_proxy_config_with_app(conn, "agy")
+    }
+
+    /// 按最新的 CHECK（允许的应用清单）重建 `proxy_config`，保留已有的行，再补上 `app` 这一行
+    /// （取列默认值）。SQLite 改不了 CHECK，只能重建。新库也会在最新结构上把整条迁移链跑一遍，
+    /// 表里已经有后来才加的应用行，所以每次重建都用最新的清单，否则拷贝时会被旧 CHECK 拒掉。
+    fn rebuild_proxy_config_with_app(conn: &Connection, app: &str) -> Result<(), AppError> {
         if !Self::table_exists(conn, "proxy_config")? {
             return Ok(());
         }
@@ -1666,7 +1775,7 @@ impl Database {
             .map_err(|e| AppError::Database(e.to_string()))?;
         conn.execute(
             "CREATE TABLE proxy_config_v14 (
-                app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild')),
+                app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild','agy')),
                 proxy_enabled INTEGER NOT NULL DEFAULT 0,
                 listen_address TEXT NOT NULL DEFAULT '127.0.0.1',
                 listen_port INTEGER NOT NULL DEFAULT 15721,
@@ -1748,8 +1857,8 @@ impl Database {
         conn.execute("ALTER TABLE proxy_config_v14 RENAME TO proxy_config", [])
             .map_err(|e| AppError::Database(e.to_string()))?;
         conn.execute(
-            "INSERT OR IGNORE INTO proxy_config (app_type) VALUES ('grokbuild')",
-            [],
+            "INSERT OR IGNORE INTO proxy_config (app_type) VALUES (?1)",
+            [app],
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -1817,1076 +1926,272 @@ impl Database {
         Ok(())
     }
 
-    /// 插入默认模型定价数据
     /// 格式: (model_id, display_name, input, output, cache_read, cache_creation)
     /// 注意: model_id 使用短横线格式（如 claude-haiku-4-5），与 API 返回的模型名称标准化后一致
+    const DEFAULT_MODEL_PRICING_DATA: &'static [(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    )] = {
+        macro_rules! rows {
+            ($($id:expr, $name:expr, $in:expr, $out:expr, $cr:expr, $cc:expr;)*) => {
+                &[$(($id, $name, $in, $out, $cr, $cc)),*]
+            };
+        }
+        rows! {
+            "claude-fable-5-2", "Claude Fable 5.2", "8", "40", "0.20", "10";
+            "claude-fable-5-1", "Claude Fable 5.1", "10", "50", "0.25", "12.50";
+            "claude-mythos-5-1", "Claude Mythos 5.1", "10", "50", "0.25", "12.50";
+            "claude-fable-5", "Claude Fable 5", "10", "50", "1.00", "12.50";
+            "claude-mythos-5", "Claude Mythos 5", "10", "50", "1.00", "12.50";
+            "claude-opus-5-5", "Claude Opus 5.5", "4", "20", "0.20", "5";
+            "claude-opus-5", "Claude Opus 5", "5", "25", "0.50", "6.25";
+            "claude-opus-4-8", "Claude Opus 4.8", "5", "25", "0.50", "6.25";
+            "claude-sonnet-5-5", "Claude Sonnet 5.5", "2", "10", "0.10", "2.50";
+            "claude-haiku-5-5", "Claude Haiku 5.5", "0.10", "0.50", "0.01", "0.125";
+            "claude-sonnet-5", "Claude Sonnet 5", "2", "10", "0.20", "2.50";
+            "claude-opus-4-7", "Claude Opus 4.7", "5", "25", "0.50", "6.25";
+            "claude-opus-4-6", "Claude Opus 4.6", "5", "25", "0.50", "6.25";
+            "claude-sonnet-4-6", "Claude Sonnet 4.6", "3", "15", "0.30", "3.75";
+            "claude-opus-4-6-20260206", "Claude Opus 4.6", "5", "25", "0.50", "6.25";
+            "claude-sonnet-4-6-20260217", "Claude Sonnet 4.6", "3", "15", "0.30", "3.75";
+            "claude-opus-4-5-20251101", "Claude Opus 4.5", "5", "25", "0.50", "6.25";
+            "claude-sonnet-4-5-20250929", "Claude Sonnet 4.5", "3", "15", "0.30", "3.75";
+            "claude-haiku-4-5-20251001", "Claude Haiku 4.5", "1", "5", "0.10", "1.25";
+            "claude-opus-4-20250514", "Claude Opus 4", "15", "75", "1.50", "18.75";
+            "claude-opus-4-1-20250805", "Claude Opus 4.1", "15", "75", "1.50", "18.75";
+            "claude-sonnet-4-20250514", "Claude Sonnet 4", "3", "15", "0.30", "3.75";
+            "claude-3-5-haiku-20241022", "Claude 3.5 Haiku", "0.80", "4", "0.08", "1";
+            "claude-3-5-sonnet-20241022", "Claude 3.5 Sonnet", "3", "15", "0.30", "3.75";
+            "gpt-6-astra", "GPT-6 Astra", "10", "50", "1", "12.5";
+            "gpt-6.2-sol", "GPT-6.2 Sol", "2", "10", "0.10", "2.50";
+            "gpt-6.2-astra", "GPT-6.2 Astra", "8", "40", "0.40", "10";
+            "gpt-6.1-sol", "GPT-6.1 Sol", "2", "10", "0.10", "2.50";
+            "gpt-6.1-terra", "GPT-6.1 Terra", "1", "5", "0.05", "1.25";
+            "gpt-6-sol", "GPT-6 Sol", "2", "10", "0.20", "2.50";
+            "gpt-6-luna", "GPT-6 Luna", "0.10", "0.50", "0.01", "0.125";
+            "gpt-5.6-sol", "GPT-5.6 Sol", "5", "30", "0.50", "6.25";
+            "gpt-5.6-terra", "GPT-5.6 Terra", "2", "12", "0.20", "2.50";
+            "gpt-5.6-luna", "GPT-5.6 Luna", "0.20", "1.20", "0.02", "0.25";
+            "gpt-5.6-cyber", "GPT-5.6 Cyber", "12.50", "75", "1.25", "15.625";
+            "gpt-5.6", "GPT-5.6 Sol", "5", "30", "0.50", "6.25";
+            "gpt-5.6-low", "GPT-5.6 Sol", "5", "30", "0.50", "6.25";
+            "gpt-5.6-medium", "GPT-5.6 Sol", "5", "30", "0.50", "6.25";
+            "gpt-5.6-high", "GPT-5.6 Sol", "5", "30", "0.50", "6.25";
+            "gpt-5.6-xhigh", "GPT-5.6 Sol", "5", "30", "0.50", "6.25";
+            "gpt-5.6-minimal", "GPT-5.6 Sol", "5", "30", "0.50", "6.25";
+            "gpt-5.5", "GPT-5.5", "5", "30", "0.50", "0";
+            "gpt-5.5-low", "GPT-5.5", "5", "30", "0.50", "0";
+            "gpt-5.5-medium", "GPT-5.5", "5", "30", "0.50", "0";
+            "gpt-5.5-high", "GPT-5.5", "5", "30", "0.50", "0";
+            "gpt-5.5-xhigh", "GPT-5.5", "5", "30", "0.50", "0";
+            "gpt-5.5-minimal", "GPT-5.5", "5", "30", "0.50", "0";
+            "gpt-5.4", "GPT-5.4", "2.50", "15", "0.25", "0";
+            "gpt-5.4-mini", "GPT-5.4 Mini", "0.75", "4.50", "0.075", "0";
+            "gpt-5.4-nano", "GPT-5.4 Nano", "0.20", "1.25", "0.02", "0";
+            "gpt-5.2", "GPT-5.2", "1.75", "14", "0.175", "0";
+            "gpt-5.2-low", "GPT-5.2", "1.75", "14", "0.175", "0";
+            "gpt-5.2-medium", "GPT-5.2", "1.75", "14", "0.175", "0";
+            "gpt-5.2-high", "GPT-5.2", "1.75", "14", "0.175", "0";
+            "gpt-5.2-xhigh", "GPT-5.2", "1.75", "14", "0.175", "0";
+            "gpt-5.2-codex", "GPT-5.2 Codex", "1.75", "14", "0.175", "0";
+            "gpt-5.2-codex-low", "GPT-5.2 Codex", "1.75", "14", "0.175", "0";
+            "gpt-5.2-codex-medium", "GPT-5.2 Codex", "1.75", "14", "0.175", "0";
+            "gpt-5.2-codex-high", "GPT-5.2 Codex", "1.75", "14", "0.175", "0";
+            "gpt-5.2-codex-xhigh", "GPT-5.2 Codex", "1.75", "14", "0.175", "0";
+            "gpt-5.3-codex", "GPT-5.3 Codex", "1.75", "14", "0.175", "0";
+            "gpt-5.3-codex-spark", "GPT-5.3 Codex Spark", "1.75", "14", "0.175", "0";
+            "gpt-5.3-codex-low", "GPT-5.3 Codex", "1.75", "14", "0.175", "0";
+            "gpt-5.3-codex-medium", "GPT-5.3 Codex", "1.75", "14", "0.175", "0";
+            "gpt-5.3-codex-high", "GPT-5.3 Codex", "1.75", "14", "0.175", "0";
+            "gpt-5.3-codex-xhigh", "GPT-5.3 Codex", "1.75", "14", "0.175", "0";
+            "gpt-5.1", "GPT-5.1", "1.25", "10", "0.125", "0";
+            "gpt-5.1-low", "GPT-5.1", "1.25", "10", "0.125", "0";
+            "gpt-5.1-medium", "GPT-5.1", "1.25", "10", "0.125", "0";
+            "gpt-5.1-high", "GPT-5.1", "1.25", "10", "0.125", "0";
+            "gpt-5.1-minimal", "GPT-5.1", "1.25", "10", "0.125", "0";
+            "gpt-5.1-codex", "GPT-5.1 Codex", "1.25", "10", "0.125", "0";
+            "gpt-5.1-codex-mini", "GPT-5.1 Codex", "1.25", "10", "0.125", "0";
+            "gpt-5.1-codex-max", "GPT-5.1 Codex", "1.25", "10", "0.125", "0";
+            "gpt-5.1-codex-max-high", "GPT-5.1 Codex", "1.25", "10", "0.125", "0";
+            "gpt-5.1-codex-max-xhigh", "GPT-5.1 Codex", "1.25", "10", "0.125", "0";
+            "gpt-5", "GPT-5", "1.25", "10", "0.125", "0";
+            "gpt-5-low", "GPT-5", "1.25", "10", "0.125", "0";
+            "gpt-5-medium", "GPT-5", "1.25", "10", "0.125", "0";
+            "gpt-5-high", "GPT-5", "1.25", "10", "0.125", "0";
+            "gpt-5-minimal", "GPT-5", "1.25", "10", "0.125", "0";
+            "gpt-5-codex", "GPT-5 Codex", "1.25", "10", "0.125", "0";
+            "gpt-5-codex-low", "GPT-5 Codex", "1.25", "10", "0.125", "0";
+            "gpt-5-codex-medium", "GPT-5 Codex", "1.25", "10", "0.125", "0";
+            "gpt-5-codex-high", "GPT-5 Codex", "1.25", "10", "0.125", "0";
+            "gpt-5-codex-mini", "GPT-5 Codex", "1.25", "10", "0.125", "0";
+            "gpt-5-codex-mini-medium", "GPT-5 Codex", "1.25", "10", "0.125", "0";
+            "gpt-5-codex-mini-high", "GPT-5 Codex", "1.25", "10", "0.125", "0";
+            "o3", "OpenAI o3", "2", "8", "0.50", "0";
+            "o4-mini", "OpenAI o4-mini", "1.10", "4.40", "0.275", "0";
+            "gpt-4.1", "GPT-4.1", "2", "8", "0.50", "0";
+            "gpt-4.1-mini", "GPT-4.1 Mini", "0.40", "1.60", "0.10", "0";
+            "gpt-4.1-nano", "GPT-4.1 Nano", "0.10", "0.40", "0.025", "0";
+            "gpt-5.5-pro", "GPT-5.5 Pro", "30", "180", "0", "0";
+            "gpt-5.4-pro", "GPT-5.4 Pro", "30", "180", "0", "0";
+            "gpt-5.2-pro", "GPT-5.2 Pro", "21", "168", "0", "0";
+            "gpt-4o", "GPT-4o", "2.50", "10", "1.25", "0";
+            "gpt-4o-mini", "GPT-4o Mini", "0.15", "0.60", "0.075", "0";
+            "gemini-4-neon", "Gemini 4 Neon", "3.00", "15.00", "0.15", "0";
+            "gemini-4-argon", "Gemini 4 Argon", "4.00", "20.00", "0.20", "0";
+            "gemini-4-carbon", "Gemini 4 Carbon", "4.00", "20.00", "0.20", "0";
+            "gemini-4-hydrogen", "Gemini 4 Hydrogen", "1.50", "7.50", "0.075", "0";
+            "gemini-3.8-flash", "Gemini 3.8 Flash", "0.75", "3.75", "0.075", "0";
+            "gemini-3.7-flash", "Gemini 3.7 Flash", "0.75", "3.75", "0.075", "0";
+            "gemini-3.6-flash", "Gemini 3.6 Flash", "0.75", "3.75", "0.075", "0";
+            "gemini-3.5-flash", "Gemini 3.5 Flash", "1.50", "9.00", "0.15", "0";
+            "gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", "0.30", "2.50", "0.03", "0";
+            "gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview", "2", "12", "0.20", "0";
+            "gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", "0.25", "1.50", "0.025", "0";
+            "gemini-3.1-flash-lite-preview", "Gemini 3.1 Flash Lite Preview", "0.25", "1.50", "0.025", "0";
+            "gemini-3-pro-preview", "Gemini 3 Pro Preview", "2", "12", "0.2", "0";
+            "gemini-3-flash-preview", "Gemini 3 Flash Preview", "0.5", "3", "0.05", "0";
+            "gemini-2.5-pro", "Gemini 2.5 Pro", "0.75", "3.75", "0.075", "0";
+            "gemini-2.5-flash", "Gemini 2.5 Flash", "0.3", "2.5", "0.03", "0";
+            "gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite", "0.10", "0.40", "0.01", "0";
+            "gemini-2.0-flash", "Gemini 2.0 Flash", "0.10", "0.40", "0.025", "0";
+            "step-5-preview", "Step 5 Preview", "0.98", "2.80", "0.10", "0";
+            "step-3.7-flash", "Step 3.7 Flash", "0.19", "1.13", "0.04", "0";
+            "step-3.5-flash", "Step 3.5 Flash", "0.10", "0.30", "0.02", "0";
+            "step-3.5-flash-2603", "Step 3.5 Flash 2603", "0.10", "0.30", "0.02", "0";
+            "doubao-seed-2-1-pro", "Doubao Seed 2.1 Pro", "0.84", "4.2", "0.17", "0";
+            "doubao-seed-2-1-turbo", "Doubao Seed 2.1 Turbo", "0.42", "2.1", "0.08", "0";
+            "doubao-seed-code", "Doubao Seed Code", "0.17", "1.11", "0.02", "0";
+            "doubao-seed-2-0-pro", "Doubao Seed 2.0 Pro", "0.47", "2.37", "0.09", "0";
+            "doubao-seed-2-0-code", "Doubao Seed 2.0 Code", "0.47", "2.37", "0.09", "0";
+            "doubao-seed-2-0-code-preview-latest", "Doubao Seed 2.0 Code Preview", "0.47", "2.37", "0.09", "0";
+            "doubao-seed-2-0-lite", "Doubao Seed 2.0 Lite", "0.08", "0.50", "0.017", "0";
+            "doubao-seed-2-0-mini", "Doubao Seed 2.0 Mini", "0.03", "0.31", "0.0056", "0";
+            "deepseek-v3.2", "DeepSeek V3.2", "0.28", "0.42", "0.028", "0";
+            "deepseek-v3.1", "DeepSeek V3.1", "0.55", "1.67", "0.055", "0";
+            "deepseek-v3", "DeepSeek V3", "0.28", "1.11", "0.028", "0";
+            "deepseek-chat", "DeepSeek Chat", "0.44", "1.32", "0.014", "0";
+            "deepseek-reasoner", "DeepSeek Reasoner", "0.44", "1.32", "0.014", "0";
+            "deepseek-flash", "DeepSeek V4.1 Flash", "0.3", "1.2", "0.006", "0";
+            "deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "0.3", "1.2", "0.006", "0";
+            "deepseek-v4-flash", "DeepSeek V4 Flash", "0.3", "1.2", "0.006", "0";
+            "deepseek-v4-flash-0731", "DeepSeek V4 Flash", "0.3", "1.2", "0.006", "0";
+            "deepseek-v4-flash-vision-exp", "DeepSeek V4 Flash Vision Exp", "0.3", "1.2", "0.006", "0";
+            "deepseek-v4-pro", "DeepSeek V4 Pro", "1.32", "3.96", "0.044", "0";
+            "kimi-k2-thinking", "Kimi K2 Thinking", "0.55", "2.20", "0.10", "0";
+            "kimi-k2-0905", "Kimi K2", "0.55", "2.20", "0.10", "0";
+            "kimi-k2-turbo", "Kimi K2 Turbo", "1.11", "8.06", "0.14", "0";
+            "kimi-k2.5", "Kimi K2.5", "0.60", "3.00", "0.10", "0";
+            "kimi-k2.6", "Kimi K2.6", "0.95", "4.00", "0.16", "0";
+            "kimi-k2.7-code", "Kimi K2.7 Code", "0.95", "4.00", "0.19", "0";
+            "kimi-k2.7-code-highspeed", "Kimi K2.7 Code HighSpeed", "1.90", "8.00", "0.38", "0";
+            "kimi-k3", "Kimi K3", "3.00", "15.00", "0.30", "3.00";
+            "k3", "Kimi K3", "3.00", "15.00", "0.30", "3.00";
+            "kimi-k3.1-pro", "Kimi K3.1 Pro", "2.00", "10.00", "0.20", "2.00";
+            "kimi-k3.1-pro-highspeed", "Kimi K3.1 Pro HighSpeed", "4.00", "20.00", "0.20", "4.00";
+            "k3.1-pro", "Kimi K3.1 Pro", "2.00", "10.00", "0.20", "2.00";
+            "k3.1-pro-highspeed", "Kimi K3.1 Pro HighSpeed", "4.00", "20.00", "0.20", "4.00";
+            "hunyuan-hy3", "Hunyuan Hy3", "0.14", "0.56", "0.035", "0";
+            "hy3", "Hunyuan Hy3", "0.14", "0.56", "0.035", "0";
+            "hy4-preview", "Hunyuan Hy4 Preview", "0.84", "2.52", "0.042", "0";
+            "minimax-m2.1", "MiniMax M2.1", "0.30", "1.20", "0.03", "0.375";
+            "minimax-m2.1-lightning", "MiniMax M2.1 Lightning", "0.27", "2.33", "0.03", "0";
+            "minimax-m2", "MiniMax M2", "0.30", "1.20", "0.03", "0.375";
+            "minimax-m2.5", "MiniMax M2.5", "0.30", "1.20", "0.03", "0.375";
+            "minimax-m2.5-lightning", "MiniMax M2.5 Lightning", "0.30", "2.40", "0.03", "0";
+            "minimax-m2.7", "MiniMax M2.7", "0.30", "1.20", "0.06", "0.375";
+            "minimax-m2.7-highspeed", "MiniMax M2.7 Highspeed", "0.60", "2.40", "0.06", "0.375";
+            "minimax-m3", "MiniMax M3", "0.30", "1.20", "0.06", "0";
+            "minimax-m3.1-flash", "MiniMax M3.1 Flash", "0.15", "0.60", "0.015", "0";
+            "minimax-m4", "MiniMax M4", "0.80", "3.10", "0.05", "0";
+            "glm-4.7", "GLM-4.7", "0.6", "2.2", "0.11", "0";
+            "glm-4.6", "GLM-4.6", "0.6", "2.2", "0.11", "0";
+            "glm-5", "GLM-5", "1", "3.2", "0.2", "0";
+            "glm-5.1", "GLM-5.1", "1.4", "4.4", "0.26", "0";
+            "glm-5.2", "GLM-5.2", "1.4", "4.4", "0.26", "0";
+            "glm-5.3", "GLM-5.3", "1.4", "4.4", "0.26", "0";
+            "glm-5.4", "GLM-5.4", "1.4", "4.4", "0.26", "0";
+            "glm-5.3-flash", "GLM-5.3-Flash", "0.15", "0.50", "0.03", "0";
+            "glm-5.3-flashx", "GLM-5.3-FlashX", "0.37", "1.25", "0.075", "0";
+            "glm-5-turbo", "GLM-5-Turbo", "1.2", "4", "0.24", "0";
+            "glm-5v-turbo", "GLM-5V-Turbo", "1.2", "4", "0.24", "0";
+            "mimo-v2-flash", "MiMo V2 Flash", "0.09", "0.29", "0.009", "0";
+            "mimo-v2-pro", "MiMo V2 Pro", "0.435", "0.87", "0.0036", "0";
+            "mimo-v2.5", "MiMo V2.5", "0.14", "0.28", "0.0028", "0";
+            "mimo-v2.5-pro", "MiMo V2.5 Pro", "0.435", "0.87", "0.0036", "0";
+            "qwen4-max", "Qwen4 Max", "1.50", "4.50", "0.075", "1.875";
+            "qwen3.8-max", "Qwen3.8 Max", "2", "6", "0.25", "2.50";
+            "qwen3.8-flash", "Qwen3.8 Flash", "0.15", "0.47", "0.016", "0.20";
+            "qwen3.8-2.4t-a95b", "Qwen3.8 2.4T A95B", "2", "6", "0.25", "2.50";
+            "qwen3.8-27b", "Qwen3.8 27B", "0.50", "3", "0.10", "0.625";
+            "qwen3.7-max", "Qwen3.7 Max", "2.50", "7.50", "0.25", "0";
+            "qwen3.7-plus", "Qwen3.7 Plus", "0.40", "1.60", "0.08", "0";
+            "qwen3.7-flash", "Qwen3.7 Flash", "0.03", "0.13", "0.006", "0.0375";
+            "qwen3.6-27b", "Qwen3.6 27B", "0.60", "3.60", "0", "0";
+            "qwen3.8-omni-flash", "Qwen3.8 Omni Flash", "0.15", "0.47", "0.016", "0";
+            "qwen3.6-plus", "Qwen3.6 Plus", "0.325", "1.95", "0.065", "0";
+            "qwen3.6-flash", "Qwen3.6 Flash", "0.1875", "1.125", "0.0375", "0";
+            "qwen3.5-plus", "Qwen3.5 Plus", "0.26", "1.56", "0.052", "0";
+            "qwen3-max", "Qwen3 Max", "0.78", "3.90", "0", "0";
+            "qwen3-235b-a22b", "Qwen3 235B-A22B", "0.70", "8.40", "0", "0";
+            "qwen3-coder-plus", "Qwen3 Coder Plus", "0.65", "3.25", "0.13", "0";
+            "qwen3-coder-480b", "Qwen3 Coder 480B", "0.65", "3.25", "0", "0";
+            "qwen3-coder-480b-a35b-instruct", "Qwen3 Coder 480B-A35B Instruct", "0.65", "3.25", "0", "0";
+            "qwen3-coder-flash", "Qwen3 Coder Flash", "0.195", "0.975", "0.039", "0";
+            "qwen3-coder-next", "Qwen3 Coder Next", "0.12", "0.75", "0", "0";
+            "qwq-plus", "QwQ Plus", "0.80", "2.40", "0", "0";
+            "qwq-32b", "QwQ 32B", "0.20", "0.60", "0", "0";
+            "qwen3-32b", "Qwen3 32B", "0.16", "0.64", "0", "0";
+            "grok-4.7", "Grok 4.7", "2", "6", "0.50", "0";
+            "grok-4.6", "Grok 4.6", "2", "6", "0.50", "0";
+            "grok-4.5", "Grok 4.5", "2", "6", "0.30", "0";
+            "grok-4.5-build", "Grok 4.5 Build", "2", "6", "0.30", "0";
+            "grok-4.6-build", "Grok 4.6 Build", "2", "6", "0.50", "0";
+            "grok-4.7-build", "Grok 4.7 Build", "2", "6", "0.50", "0";
+            "grok-4.7-build-fast", "Grok 4.7 Build Fast", "4", "12", "1", "0";
+            "grok-4.3", "Grok 4.3", "1.25", "2.50", "0.20", "0";
+            "grok-4.20-0309-reasoning", "Grok 4.20 Reasoning", "1.25", "2.50", "0.20", "0";
+            "grok-4.20-0309-non-reasoning", "Grok 4.20", "1.25", "2.50", "0.20", "0";
+            "grok-4-1-fast-reasoning", "Grok 4.1 Fast Reasoning", "0.20", "0.50", "0.05", "0";
+            "grok-4-1-fast-non-reasoning", "Grok 4.1 Fast", "0.20", "0.50", "0.05", "0";
+            "grok-4", "Grok 4", "3", "15", "0.75", "0";
+            "grok-code-fast-1", "Grok Build 0.1 (Code Fast Alias)", "1", "2", "0.20", "0";
+            "grok-build-0.1", "Grok Build 0.1", "1", "2", "0.20", "0";
+            "grok-3", "Grok 3", "3", "15", "0.75", "0";
+            "grok-3-mini", "Grok 3 Mini", "0.25", "0.50", "0.075", "0";
+            "mistral-medium-3.5", "Mistral Medium 3.5", "1.50", "7.50", "0", "0";
+            "mistral-small-4", "Mistral Small 4", "0.10", "0.30", "0.01", "0";
+            "devstral-small-2-2512", "Devstral Small 2", "0.10", "0.30", "0.01", "0";
+            "magistral-small", "Magistral Small", "0.50", "1.50", "0", "0";
+            "codestral-2508", "Codestral", "0.30", "0.90", "0.03", "0";
+            "devstral-small-1.1", "Devstral Small 1.1", "0.07", "0.28", "0.01", "0";
+            "devstral-2-2512", "Devstral 2", "0.40", "2", "0.04", "0";
+            "devstral-medium", "Devstral Medium", "0.40", "2", "0.04", "0";
+            "mistral-large-3-2512", "Mistral Large 3", "0.50", "1.50", "0.05", "0";
+            "mistral-medium-3.1", "Mistral Medium 3.1", "0.40", "2", "0.04", "0";
+            "mistral-small-3.2-24b", "Mistral Small 3.2", "0.075", "0.20", "0.01", "0";
+            "magistral-medium", "Magistral Medium", "2", "5", "0", "0";
+            "command-a", "Cohere Command A", "2.50", "10", "0", "0";
+            "command-r-plus", "Cohere Command R+", "2.50", "10", "0", "0";
+            "command-r", "Cohere Command R", "0.15", "0.60", "0", "0";
+            "o3-pro", "OpenAI o3-pro", "20", "80", "0", "0";
+            "o3-mini", "OpenAI o3-mini", "1.10", "4.40", "0.55", "0";
+            "o1", "OpenAI o1", "15", "60", "7.50", "0";
+            "o1-mini", "OpenAI o1-mini", "0.55", "2.20", "0.55", "0";
+            "codex-mini", "Codex Mini", "0.75", "3", "0.025", "0";
+            "gpt-5-mini", "GPT-5 Mini", "0.25", "2", "0.025", "0";
+            "gpt-5-nano", "GPT-5 Nano", "0.05", "0.40", "0.005", "0";
+            "mimo-v2.6-pro", "MiMo V2.6 Pro", "0.435", "0.87", "0.0036", "0";
+            "mimo-v2.6-flash", "MiMo V2.6 Flash", "0.14", "0.28", "0.0028", "0";
+            "mimo-v2.6-pro-ultraspeed", "MiMo V2.6 Pro UltraSpeed", "4.35", "8.7", "0.036", "0";
+        }
+    };
+
     fn seed_model_pricing(conn: &Connection) -> Result<(), AppError> {
-        let pricing_data = [
-            (
-                "claude-fable-5-1",
-                "Claude Fable 5.1",
-                "10",
-                "50",
-                "0.25",
-                "12.50",
-            ),
-            // Claude Fable 5（Opus 之上的新档）
-            (
-                "claude-fable-5",
-                "Claude Fable 5",
-                "10",
-                "50",
-                "1.00",
-                "12.50",
-            ),
-            (
-                "claude-mythos-5",
-                "Claude Mythos 5",
-                "10",
-                "50",
-                "1.00",
-                "12.50",
-            ),
-            // Claude Opus 5.5（2026-09-23 发布；缓存读为 0.05x = $0.20，非常规 0.1x）
-            ("claude-opus-5-5", "Claude Opus 5.5", "4", "20", "0.20", "5"),
-            // Claude Opus 5（与 Opus 4.8 同价位；fast mode $10/$50 不入表）
-            ("claude-opus-5", "Claude Opus 5", "5", "25", "0.50", "6.25"),
-            // Claude Sonnet 5.5（缓存读 0.05x = $0.10，非 Sonnet 5 的 $0.20）
-            (
-                "claude-sonnet-5-5",
-                "Claude Sonnet 5.5",
-                "2",
-                "10",
-                "0.10",
-                "2.50",
-            ),
-            // Claude 4.8 系列
-            (
-                "claude-opus-4-8",
-                "Claude Opus 4.8",
-                "5",
-                "25",
-                "0.50",
-                "6.25",
-            ),
-            // Claude Sonnet 5（list 价，与 Sonnet 4.6 一致；促销 $2/$10 至 2026-08-31 不入表）
-            (
-                "claude-sonnet-5",
-                "Claude Sonnet 5",
-                "3",
-                "15",
-                "0.30",
-                "3.75",
-            ),
-            // Claude 4.7 系列
-            (
-                "claude-opus-4-7",
-                "Claude Opus 4.7",
-                "5",
-                "25",
-                "0.50",
-                "6.25",
-            ),
-            // Claude 4.6 系列（裸 id 行覆盖无日期后缀的日志变体，与 dated 行同价）
-            (
-                "claude-opus-4-6",
-                "Claude Opus 4.6",
-                "5",
-                "25",
-                "0.50",
-                "6.25",
-            ),
-            (
-                "claude-sonnet-4-6",
-                "Claude Sonnet 4.6",
-                "3",
-                "15",
-                "0.30",
-                "3.75",
-            ),
-            (
-                "claude-opus-4-6-20260206",
-                "Claude Opus 4.6",
-                "5",
-                "25",
-                "0.50",
-                "6.25",
-            ),
-            (
-                "claude-sonnet-4-6-20260217",
-                "Claude Sonnet 4.6",
-                "3",
-                "15",
-                "0.30",
-                "3.75",
-            ),
-            // Claude 4.5 系列 (Latest Models)
-            (
-                "claude-opus-4-5-20251101",
-                "Claude Opus 4.5",
-                "5",
-                "25",
-                "0.50",
-                "6.25",
-            ),
-            (
-                "claude-sonnet-4-5-20250929",
-                "Claude Sonnet 4.5",
-                "3",
-                "15",
-                "0.30",
-                "3.75",
-            ),
-            (
-                "claude-haiku-4-5-20251001",
-                "Claude Haiku 4.5",
-                "1",
-                "5",
-                "0.10",
-                "1.25",
-            ),
-            // Claude Haiku 5.5（2026-10-07 发布；按提示词长度分档，表内只存
-            // 10 万 token 以内的标准档）
-            (
-                "claude-haiku-5-5",
-                "Claude Haiku 5.5",
-                "0.10",
-                "0.50",
-                "0.01",
-                "0.125",
-            ),
-            // Claude 4 系列 (Legacy Models)
-            (
-                "claude-opus-4-20250514",
-                "Claude Opus 4",
-                "15",
-                "75",
-                "1.50",
-                "18.75",
-            ),
-            (
-                "claude-opus-4-1-20250805",
-                "Claude Opus 4.1",
-                "15",
-                "75",
-                "1.50",
-                "18.75",
-            ),
-            (
-                "claude-sonnet-4-20250514",
-                "Claude Sonnet 4",
-                "3",
-                "15",
-                "0.30",
-                "3.75",
-            ),
-            // Claude 3.5 系列
-            (
-                "claude-3-5-haiku-20241022",
-                "Claude 3.5 Haiku",
-                "0.80",
-                "4",
-                "0.08",
-                "1",
-            ),
-            (
-                "claude-3-5-sonnet-20241022",
-                "Claude 3.5 Sonnet",
-                "3",
-                "15",
-                "0.30",
-                "3.75",
-            ),
-            // GPT-6 Astra 标准价（USD / 1M tokens），与上游一致；不含长上下文和服务档位倍率。
-            // https://developers.openai.com/api/docs/models/gpt-6-astra
-            ("gpt-6-astra", "GPT-6 Astra", "10", "50", "1", "12.5"),
-            // GPT-6.1 Sol（2026-09 发布）：Standard 短上下文价，cached input 0.05×。
-            // https://developers.openai.com/api/docs/models/gpt-6.1-sol
-            ("gpt-6.1-sol", "GPT-6.1 Sol", "2", "10", "0.10", "2.50"),
-            // GPT-6.1 Terra（2026-10-26 发布）：Standard 短上下文价，cache write 取
-            // 30 分钟档（12 小时档为 2 倍）。
-            // https://developers.openai.com/api/docs/models/gpt-6.1-terra
-            ("gpt-6.1-terra", "GPT-6.1 Terra", "1", "5", "0.05", "1.25"),
-            ("gpt-6-sol", "GPT-6 Sol", "2", "10", "0.20", "2.50"),
-            ("gpt-6-luna", "GPT-6 Luna", "0.10", "0.50", "0.01", "0.125"),
-            // GPT-5.6 系列（Sol / Terra / Luna，2026-06 发布）
-            // 5.6 家族起 cache write 收 1.25× 输入价（此前 GPT 模型写缓存免费，勿回填旧系列）
-            // 2026-09-06 审计：Sol 改促销价 4/20/0.40/5（OpenAI 价页原文"至少持续到
-            // 2026-11-21"），挂牌价 5/30/0.50/6.25。
-            ("gpt-5.6-sol", "GPT-5.6 Sol", "4", "20", "0.40", "5"),
-            // 2026-07-30 OpenAI 降价：luna -80%、terra -20%，sol 不变。
-            ("gpt-5.6-terra", "GPT-5.6 Terra", "2", "12", "0.20", "2.50"),
-            (
-                "gpt-5.6-luna",
-                "GPT-5.6 Luna",
-                "0.20",
-                "1.20",
-                "0.02",
-                "0.25",
-            ),
-            // 裸名 gpt-5.6 是 Sol 的官方别名；effort 后缀与现有 GPT 系列保持一致，
-            // 必须与 sol 同步改价，否则旧价会压过基础行。
-            ("gpt-5.6", "GPT-5.6 Sol", "4", "20", "0.40", "5"),
-            ("gpt-5.6-low", "GPT-5.6 Sol", "4", "20", "0.40", "5"),
-            ("gpt-5.6-medium", "GPT-5.6 Sol", "4", "20", "0.40", "5"),
-            ("gpt-5.6-high", "GPT-5.6 Sol", "4", "20", "0.40", "5"),
-            ("gpt-5.6-xhigh", "GPT-5.6 Sol", "4", "20", "0.40", "5"),
-            ("gpt-5.6-minimal", "GPT-5.6 Sol", "4", "20", "0.40", "5"),
-            // GPT-5.5 系列
-            ("gpt-5.5", "GPT-5.5", "5", "30", "0.50", "0"),
-            ("gpt-5.5-low", "GPT-5.5", "5", "30", "0.50", "0"),
-            ("gpt-5.5-medium", "GPT-5.5", "5", "30", "0.50", "0"),
-            ("gpt-5.5-high", "GPT-5.5", "5", "30", "0.50", "0"),
-            ("gpt-5.5-xhigh", "GPT-5.5", "5", "30", "0.50", "0"),
-            ("gpt-5.5-minimal", "GPT-5.5", "5", "30", "0.50", "0"),
-            // GPT-5.4 系列
-            ("gpt-5.4", "GPT-5.4", "2.50", "15", "0.25", "0"),
-            ("gpt-5.4-mini", "GPT-5.4 Mini", "0.75", "4.50", "0.075", "0"),
-            ("gpt-5.4-nano", "GPT-5.4 Nano", "0.20", "1.25", "0.02", "0"),
-            // GPT-5.2 系列
-            ("gpt-5.2", "GPT-5.2", "1.75", "14", "0.175", "0"),
-            ("gpt-5.2-low", "GPT-5.2", "1.75", "14", "0.175", "0"),
-            ("gpt-5.2-medium", "GPT-5.2", "1.75", "14", "0.175", "0"),
-            ("gpt-5.2-high", "GPT-5.2", "1.75", "14", "0.175", "0"),
-            ("gpt-5.2-xhigh", "GPT-5.2", "1.75", "14", "0.175", "0"),
-            ("gpt-5.2-codex", "GPT-5.2 Codex", "1.75", "14", "0.175", "0"),
-            (
-                "gpt-5.2-codex-low",
-                "GPT-5.2 Codex",
-                "1.75",
-                "14",
-                "0.175",
-                "0",
-            ),
-            (
-                "gpt-5.2-codex-medium",
-                "GPT-5.2 Codex",
-                "1.75",
-                "14",
-                "0.175",
-                "0",
-            ),
-            (
-                "gpt-5.2-codex-high",
-                "GPT-5.2 Codex",
-                "1.75",
-                "14",
-                "0.175",
-                "0",
-            ),
-            (
-                "gpt-5.2-codex-xhigh",
-                "GPT-5.2 Codex",
-                "1.75",
-                "14",
-                "0.175",
-                "0",
-            ),
-            // GPT-5.3 Codex 系列
-            ("gpt-5.3-codex", "GPT-5.3 Codex", "1.75", "14", "0.175", "0"),
-            (
-                "gpt-5.3-codex-spark",
-                "GPT-5.3 Codex Spark",
-                "1.75",
-                "14",
-                "0.175",
-                "0",
-            ),
-            (
-                "gpt-5.3-codex-low",
-                "GPT-5.3 Codex",
-                "1.75",
-                "14",
-                "0.175",
-                "0",
-            ),
-            (
-                "gpt-5.3-codex-medium",
-                "GPT-5.3 Codex",
-                "1.75",
-                "14",
-                "0.175",
-                "0",
-            ),
-            (
-                "gpt-5.3-codex-high",
-                "GPT-5.3 Codex",
-                "1.75",
-                "14",
-                "0.175",
-                "0",
-            ),
-            (
-                "gpt-5.3-codex-xhigh",
-                "GPT-5.3 Codex",
-                "1.75",
-                "14",
-                "0.175",
-                "0",
-            ),
-            // GPT-5.1 系列
-            ("gpt-5.1", "GPT-5.1", "1.25", "10", "0.125", "0"),
-            ("gpt-5.1-low", "GPT-5.1", "1.25", "10", "0.125", "0"),
-            ("gpt-5.1-medium", "GPT-5.1", "1.25", "10", "0.125", "0"),
-            ("gpt-5.1-high", "GPT-5.1", "1.25", "10", "0.125", "0"),
-            ("gpt-5.1-minimal", "GPT-5.1", "1.25", "10", "0.125", "0"),
-            ("gpt-5.1-codex", "GPT-5.1 Codex", "1.25", "10", "0.125", "0"),
-            (
-                "gpt-5.1-codex-mini",
-                "GPT-5.1 Codex",
-                "1.25",
-                "10",
-                "0.125",
-                "0",
-            ),
-            (
-                "gpt-5.1-codex-max",
-                "GPT-5.1 Codex",
-                "1.25",
-                "10",
-                "0.125",
-                "0",
-            ),
-            (
-                "gpt-5.1-codex-max-high",
-                "GPT-5.1 Codex",
-                "1.25",
-                "10",
-                "0.125",
-                "0",
-            ),
-            (
-                "gpt-5.1-codex-max-xhigh",
-                "GPT-5.1 Codex",
-                "1.25",
-                "10",
-                "0.125",
-                "0",
-            ),
-            // GPT-5 系列
-            ("gpt-5", "GPT-5", "1.25", "10", "0.125", "0"),
-            ("gpt-5-low", "GPT-5", "1.25", "10", "0.125", "0"),
-            ("gpt-5-medium", "GPT-5", "1.25", "10", "0.125", "0"),
-            ("gpt-5-high", "GPT-5", "1.25", "10", "0.125", "0"),
-            ("gpt-5-minimal", "GPT-5", "1.25", "10", "0.125", "0"),
-            ("gpt-5-codex", "GPT-5 Codex", "1.25", "10", "0.125", "0"),
-            ("gpt-5-codex-low", "GPT-5 Codex", "1.25", "10", "0.125", "0"),
-            (
-                "gpt-5-codex-medium",
-                "GPT-5 Codex",
-                "1.25",
-                "10",
-                "0.125",
-                "0",
-            ),
-            (
-                "gpt-5-codex-high",
-                "GPT-5 Codex",
-                "1.25",
-                "10",
-                "0.125",
-                "0",
-            ),
-            (
-                "gpt-5-codex-mini",
-                "GPT-5 Codex",
-                "1.25",
-                "10",
-                "0.125",
-                "0",
-            ),
-            (
-                "gpt-5-codex-mini-medium",
-                "GPT-5 Codex",
-                "1.25",
-                "10",
-                "0.125",
-                "0",
-            ),
-            (
-                "gpt-5-codex-mini-high",
-                "GPT-5 Codex",
-                "1.25",
-                "10",
-                "0.125",
-                "0",
-            ),
-            // OpenAI Reasoning 系列
-            ("o3", "OpenAI o3", "2", "8", "0.50", "0"),
-            ("o4-mini", "OpenAI o4-mini", "1.10", "4.40", "0.275", "0"),
-            // GPT-4.1 系列
-            ("gpt-4.1", "GPT-4.1", "2", "8", "0.50", "0"),
-            ("gpt-4.1-mini", "GPT-4.1 Mini", "0.40", "1.60", "0.10", "0"),
-            ("gpt-4.1-nano", "GPT-4.1 Nano", "0.10", "0.40", "0.025", "0"),
-            // Gemini 3.8 Flash introduction pricing, valid through 2026-12-31;
-            // list price from 2027-01-01 is 1.50/7.50/0.15.
-            (
-                "gemini-3.8-flash",
-                "Gemini 3.8 Flash",
-                "0.75",
-                "3.75",
-                "0.075",
-                "0",
-            ),
-            // Gemini 3.7 Flash introduction pricing, valid through 2026-12-31.
-            (
-                "gemini-3.7-flash",
-                "Gemini 3.7 Flash",
-                "0.75",
-                "3.75",
-                "0.075",
-                "0",
-            ),
-            // Gemini 3.6 系列
-            (
-                "gemini-3.6-flash",
-                "Gemini 3.6 Flash",
-                "1.50",
-                "7.50",
-                "0.15",
-                "0",
-            ),
-            // Gemini 3.5 系列
-            (
-                "gemini-3.5-flash",
-                "Gemini 3.5 Flash",
-                "1.50",
-                "9.00",
-                "0.15",
-                "0",
-            ),
-            (
-                "gemini-3.5-flash-lite",
-                "Gemini 3.5 Flash Lite",
-                "0.30",
-                "2.50",
-                "0.03",
-                "0",
-            ),
-            // Gemini 3.1 系列
-            (
-                "gemini-3.1-pro-preview",
-                "Gemini 3.1 Pro Preview",
-                "2",
-                "12",
-                "0.20",
-                "0",
-            ),
-            (
-                "gemini-3.1-flash-lite",
-                "Gemini 3.1 Flash Lite",
-                "0.25",
-                "1.50",
-                "0.025",
-                "0",
-            ),
-            (
-                "gemini-3.1-flash-lite-preview",
-                "Gemini 3.1 Flash Lite Preview",
-                "0.25",
-                "1.50",
-                "0.025",
-                "0",
-            ),
-            // Gemini 3 系列
-            (
-                "gemini-3-pro-preview",
-                "Gemini 3 Pro Preview",
-                "2",
-                "12",
-                "0.2",
-                "0",
-            ),
-            (
-                "gemini-3-flash-preview",
-                "Gemini 3 Flash Preview",
-                "0.5",
-                "3",
-                "0.05",
-                "0",
-            ),
-            // Gemini 2.5 系列
-            (
-                "gemini-2.5-pro",
-                "Gemini 2.5 Pro",
-                "1.25",
-                "10",
-                "0.125",
-                "0",
-            ),
-            (
-                "gemini-2.5-flash",
-                "Gemini 2.5 Flash",
-                "0.3",
-                "2.5",
-                "0.03",
-                "0",
-            ),
-            (
-                "gemini-2.5-flash-lite",
-                "Gemini 2.5 Flash Lite",
-                "0.10",
-                "0.40",
-                "0.01",
-                "0",
-            ),
-            // Gemini 2.0 系列
-            (
-                "gemini-2.0-flash",
-                "Gemini 2.0 Flash",
-                "0.10",
-                "0.40",
-                "0.025",
-                "0",
-            ),
-            // StepFun 系列
-            (
-                "step-3.7-flash",
-                "Step 3.7 Flash",
-                "0.19",
-                "1.13",
-                "0.04",
-                "0",
-            ),
-            (
-                "step-3.5-flash",
-                "Step 3.5 Flash",
-                "0.10",
-                "0.30",
-                "0.02",
-                "0",
-            ),
-            (
-                "step-3.5-flash-2603",
-                "Step 3.5 Flash 2603",
-                "0.10",
-                "0.30",
-                "0.02",
-                "0",
-            ),
-            // ====== 国产模型 (USD/1M tokens) ======
-            // Doubao (字节跳动)
-            // Seed 2.1 系列（2026-06 火山引擎官方 list 价，CNY 按 ~7.14 折算）：
-            //   pro   输入 6 元 / 输出 30 元 / 命中 1.2 元
-            //   turbo 输入 3 元 / 输出 15 元 / 命中 0.6 元
-            // 「缓存存储 0.017 元/M/小时」是按时长计费的存储费，与本表 cache_creation（按 token 写入价）口径不同，置 0。
-            (
-                "doubao-seed-2-1-pro",
-                "Doubao Seed 2.1 Pro",
-                "0.84",
-                "4.2",
-                "0.17",
-                "0",
-            ),
-            (
-                "doubao-seed-2-1-turbo",
-                "Doubao Seed 2.1 Turbo",
-                "0.42",
-                "2.1",
-                "0.08",
-                "0",
-            ),
-            (
-                "doubao-seed-code",
-                "Doubao Seed Code",
-                "0.17",
-                "1.11",
-                "0.02",
-                "0",
-            ),
-            (
-                "doubao-seed-2-0-pro",
-                "Doubao Seed 2.0 Pro",
-                "0.47",
-                "2.37",
-                "0.09",
-                "0",
-            ),
-            (
-                "doubao-seed-2-0-code",
-                "Doubao Seed 2.0 Code",
-                "0.47",
-                "2.37",
-                "0.09",
-                "0",
-            ),
-            (
-                "doubao-seed-2-0-code-preview-latest",
-                "Doubao Seed 2.0 Code Preview",
-                "0.47",
-                "2.37",
-                "0.09",
-                "0",
-            ),
-            (
-                "doubao-seed-2-0-lite",
-                "Doubao Seed 2.0 Lite",
-                "0.08",
-                "0.50",
-                "0.017",
-                "0",
-            ),
-            (
-                "doubao-seed-2-0-mini",
-                "Doubao Seed 2.0 Mini",
-                "0.03",
-                "0.31",
-                "0.0056",
-                "0",
-            ),
-            (
-                "deepseek-flash",
-                "DeepSeek V4.1 Flash",
-                "0.3",
-                "1.2",
-                "0.006",
-                "0",
-            ),
-            (
-                "deepseek-v4.1-flash",
-                "DeepSeek V4.1 Flash",
-                "0.3",
-                "1.2",
-                "0.006",
-                "0",
-            ),
-            // DeepSeek 系列
-            (
-                "deepseek-v3.2",
-                "DeepSeek V3.2",
-                "0.28",
-                "0.42",
-                "0.028",
-                "0",
-            ),
-            (
-                "deepseek-v3.1",
-                "DeepSeek V3.1",
-                "0.55",
-                "1.67",
-                "0.055",
-                "0",
-            ),
-            ("deepseek-v3", "DeepSeek V3", "0.28", "1.11", "0.028", "0"),
-            // DeepSeek V4 peak-tier pricing. deepseek-chat and
-            // deepseek-reasoner are legacy aliases of V4 Flash.
-            (
-                "deepseek-chat",
-                "DeepSeek Chat",
-                "0.44",
-                "1.32",
-                "0.014",
-                "0",
-            ),
-            (
-                "deepseek-reasoner",
-                "DeepSeek Reasoner",
-                "0.44",
-                "1.32",
-                "0.014",
-                "0",
-            ),
-            (
-                "deepseek-v4-flash",
-                "DeepSeek V4 Flash",
-                "0.44",
-                "1.32",
-                "0.014",
-                "0",
-            ),
-            (
-                "deepseek-v4-flash-0731",
-                "DeepSeek V4 Flash",
-                "0.44",
-                "1.32",
-                "0.014",
-                "0",
-            ),
-            (
-                "deepseek-v4-pro",
-                "DeepSeek V4 Pro",
-                "1.32",
-                "3.96",
-                "0.044",
-                "0",
-            ),
-            // Kimi (月之暗面)
-            (
-                "kimi-k2-thinking",
-                "Kimi K2 Thinking",
-                "0.55",
-                "2.20",
-                "0.10",
-                "0",
-            ),
-            ("kimi-k2-0905", "Kimi K2", "0.55", "2.20", "0.10", "0"),
-            (
-                "kimi-k2-turbo",
-                "Kimi K2 Turbo",
-                "1.11",
-                "8.06",
-                "0.14",
-                "0",
-            ),
-            ("kimi-k2.5", "Kimi K2.5", "0.60", "3.00", "0.10", "0"),
-            ("kimi-k2.6", "Kimi K2.6", "0.95", "4.00", "0.16", "0"),
-            (
-                "kimi-k2.7-code",
-                "Kimi K2.7 Code",
-                "0.95",
-                "4.00",
-                "0.19",
-                "0",
-            ),
-            (
-                "kimi-k2.7-code-highspeed",
-                "Kimi K2.7 Code HighSpeed",
-                "1.90",
-                "8.00",
-                "0.38",
-                "0",
-            ),
-            ("kimi-k3", "Kimi K3", "3.00", "15.00", "0.30", "0"),
-            (
-                "kimi-k3.1-pro",
-                "Kimi K3.1 Pro",
-                "2.00",
-                "10.00",
-                "0.20",
-                "2.00",
-            ),
-            // Kimi For Coding 套餐里 K3 的裸名（无 kimi- 前缀），同标准 list 价
-            ("k3", "Kimi K3", "3.00", "15.00", "0.30", "0"),
-            // 腾讯混元 (Tencent Hunyuan)（官方 CNY 1/4/0.25 按 1 USD ≈ 7.14 折算；Hy3 阶梯计价取最低档）
-            ("hunyuan-hy3", "Hunyuan Hy3", "0.14", "0.56", "0.035", "0"),
-            ("hy3", "Hunyuan Hy3", "0.14", "0.56", "0.035", "0"),
-            // MiniMax 系列
-            ("minimax-m2.1", "MiniMax M2.1", "0.27", "0.95", "0.03", "0"),
-            (
-                "minimax-m2.1-lightning",
-                "MiniMax M2.1 Lightning",
-                "0.27",
-                "2.33",
-                "0.03",
-                "0",
-            ),
-            ("minimax-m2", "MiniMax M2", "0.27", "0.95", "0.03", "0"),
-            ("minimax-m2.5", "MiniMax M2.5", "0.15", "0.95", "0.03", "0"),
-            (
-                "minimax-m2.5-lightning",
-                "MiniMax M2.5 Lightning",
-                "0.30",
-                "2.40",
-                "0.03",
-                "0",
-            ),
-            (
-                "minimax-m2.7",
-                "MiniMax M2.7",
-                "0.30",
-                "1.20",
-                "0.06",
-                "0.375",
-            ),
-            (
-                "minimax-m2.7-highspeed",
-                "MiniMax M2.7 Highspeed",
-                "0.60",
-                "2.40",
-                "0.06",
-                "0.375",
-            ),
-            // MiniMax 官方 PAYG 标准档（≤512K）；长上下文阶梯价格暂不由静态目录表达。
-            ("minimax-m3", "MiniMax M3", "0.30", "1.20", "0.06", "0"),
-            (
-                "minimax-m3.1-flash",
-                "MiniMax M3.1 Flash",
-                "0.15",
-                "0.60",
-                "0.015",
-                "0",
-            ),
-            // GLM (智谱)
-            ("glm-4.7", "GLM-4.7", "0.6", "2.2", "0.11", "0"),
-            ("glm-4.6", "GLM-4.6", "0.6", "2.2", "0.11", "0"),
-            ("glm-5", "GLM-5", "1", "3.2", "0.2", "0"),
-            ("glm-5.1", "GLM-5.1", "1.4", "4.4", "0.26", "0"),
-            ("glm-5.2", "GLM-5.2", "1.4", "4.4", "0.26", "0"),
-            ("glm-5-turbo", "GLM-5-Turbo", "1.2", "4", "0.24", "0"),
-            ("glm-5v-turbo", "GLM-5V-Turbo", "1.2", "4", "0.24", "0"),
-            ("glm-5.3", "GLM-5.3", "1.4", "4.4", "0.26", "0"),
-            (
-                "glm-5.3-flash",
-                "GLM-5.3-Flash",
-                "0.15",
-                "0.50",
-                "0.03",
-                "0",
-            ),
-            // MiMo (小米)
-            (
-                "mimo-v2-flash",
-                "MiMo V2 Flash",
-                "0.09",
-                "0.29",
-                "0.009",
-                "0",
-            ),
-            ("mimo-v2-pro", "MiMo V2 Pro", "0.435", "0.87", "0.0036", "0"),
-            ("mimo-v2.5", "MiMo V2.5", "0.14", "0.29", "0.0028", "0"),
-            (
-                "mimo-v2.5-pro",
-                "MiMo V2.5 Pro",
-                "0.435",
-                "0.87",
-                "0.0036",
-                "0",
-            ),
-            (
-                "mimo-v2.6-pro",
-                "MiMo V2.6 Pro",
-                "0.435",
-                "0.87",
-                "0.0036",
-                "0",
-            ),
-            (
-                "mimo-v2.6-flash",
-                "MiMo V2.6 Flash",
-                "0.14",
-                "0.28",
-                "0.0028",
-                "0",
-            ),
-            (
-                "mimo-v2.6-pro-ultraspeed",
-                "MiMo V2.6 Pro UltraSpeed",
-                "4.35",
-                "8.7",
-                "0.036",
-                "0",
-            ),
-            // Qwen 系列 (阿里巴巴)
-            ("qwen3.8-max", "Qwen3.8 Max", "2", "6", "0.25", "2.50"),
-            ("qwen3.7-max", "Qwen3.7 Max", "2.50", "7.50", "0.25", "0"),
-            ("qwen3.7-plus", "Qwen3.7 Plus", "0.40", "1.60", "0.08", "0"),
-            (
-                "qwen3.6-plus",
-                "Qwen3.6 Plus",
-                "0.325",
-                "1.95",
-                "0.065",
-                "0",
-            ),
-            (
-                "qwen3.6-flash",
-                "Qwen3.6 Flash",
-                "0.1875",
-                "1.125",
-                "0.0375",
-                "0",
-            ),
-            ("qwen3.5-plus", "Qwen3.5 Plus", "0.26", "1.56", "0.052", "0"),
-            ("qwen3-max", "Qwen3 Max", "0.78", "3.90", "0", "0"),
-            (
-                "qwen3-235b-a22b",
-                "Qwen3 235B-A22B",
-                "0.70",
-                "8.40",
-                "0",
-                "0",
-            ),
-            (
-                "qwen3-coder-plus",
-                "Qwen3 Coder Plus",
-                "0.65",
-                "3.25",
-                "0.13",
-                "0",
-            ),
-            (
-                "qwen3-coder-480b",
-                "Qwen3 Coder 480B",
-                "0.65",
-                "3.25",
-                "0",
-                "0",
-            ),
-            (
-                "qwen3-coder-480b-a35b-instruct",
-                "Qwen3 Coder 480B-A35B Instruct",
-                "0.65",
-                "3.25",
-                "0",
-                "0",
-            ),
-            (
-                "qwen3-coder-flash",
-                "Qwen3 Coder Flash",
-                "0.195",
-                "0.975",
-                "0.039",
-                "0",
-            ),
-            (
-                "qwen3-coder-next",
-                "Qwen3 Coder Next",
-                "0.12",
-                "0.75",
-                "0",
-                "0",
-            ),
-            ("qwq-plus", "QwQ Plus", "0.80", "2.40", "0", "0"),
-            ("qwq-32b", "QwQ 32B", "0.20", "0.60", "0", "0"),
-            ("qwen3-32b", "Qwen3 32B", "0.16", "0.64", "0", "0"),
-            // Grok 系列 (xAI). 4.5/4.6 use the base tier below 200K prompt tokens.
-            ("grok-4.6", "Grok 4.6", "2", "6", "0.50", "0"),
-            ("grok-4.5", "Grok 4.5", "2", "6", "0.30", "0"),
-            // Grok CLI 官方 OAuth 态 modelUsage 上报的内部别名。定价由
-            // costUsdTicks（1 tick = 1e-10 USD）双轮实测反推：input/output 与
-            // grok-4.5 同为 2/6，cache read 同为 0.30
-            ("grok-4.5-build", "Grok 4.5 Build", "2", "6", "0.30", "0"),
-            ("grok-4.3", "Grok 4.3", "1.25", "2.50", "0.20", "0"),
-            (
-                "grok-4.20-0309-reasoning",
-                "Grok 4.20 Reasoning",
-                "1.25",
-                "2.50",
-                "0.20",
-                "0",
-            ),
-            (
-                "grok-4.20-0309-non-reasoning",
-                "Grok 4.20",
-                "1.25",
-                "2.50",
-                "0.20",
-                "0",
-            ),
-            (
-                "grok-4-1-fast-reasoning",
-                "Grok 4.1 Fast Reasoning",
-                "0.20",
-                "0.50",
-                "0.05",
-                "0",
-            ),
-            (
-                "grok-4-1-fast-non-reasoning",
-                "Grok 4.1 Fast",
-                "0.20",
-                "0.50",
-                "0.05",
-                "0",
-            ),
-            ("grok-4", "Grok 4", "3", "15", "0.75", "0"),
-            (
-                "grok-code-fast-1",
-                "Grok Build 0.1 (Code Fast Alias)",
-                "1",
-                "2",
-                "0.20",
-                "0",
-            ),
-            ("grok-build-0.1", "Grok Build 0.1", "1", "2", "0.20", "0"),
-            ("grok-3", "Grok 3", "3", "15", "0.75", "0"),
-            ("grok-3-mini", "Grok 3 Mini", "0.25", "0.50", "0.075", "0"),
-            // Mistral 系列
-            (
-                "mistral-medium-3.5",
-                "Mistral Medium 3.5",
-                "1.50",
-                "7.50",
-                "0",
-                "0",
-            ),
-            (
-                "mistral-small-4",
-                "Mistral Small 4",
-                "0.10",
-                "0.30",
-                "0.01",
-                "0",
-            ),
-            (
-                "devstral-small-2-2512",
-                "Devstral Small 2",
-                "0.10",
-                "0.30",
-                "0.01",
-                "0",
-            ),
-            (
-                "magistral-small",
-                "Magistral Small",
-                "0.50",
-                "1.50",
-                "0",
-                "0",
-            ),
-            ("codestral-2508", "Codestral", "0.30", "0.90", "0.03", "0"),
-            (
-                "devstral-small-1.1",
-                "Devstral Small 1.1",
-                "0.07",
-                "0.28",
-                "0.01",
-                "0",
-            ),
-            ("devstral-2-2512", "Devstral 2", "0.40", "2", "0.04", "0"),
-            (
-                "devstral-medium",
-                "Devstral Medium",
-                "0.40",
-                "2",
-                "0.04",
-                "0",
-            ),
-            (
-                "mistral-large-3-2512",
-                "Mistral Large 3",
-                "0.50",
-                "1.50",
-                "0.05",
-                "0",
-            ),
-            (
-                "mistral-medium-3.1",
-                "Mistral Medium 3.1",
-                "0.40",
-                "2",
-                "0.04",
-                "0",
-            ),
-            (
-                "mistral-small-3.2-24b",
-                "Mistral Small 3.2",
-                "0.075",
-                "0.20",
-                "0.01",
-                "0",
-            ),
-            ("magistral-medium", "Magistral Medium", "2", "5", "0", "0"),
-            // Cohere 系列
-            ("command-a", "Cohere Command A", "2.50", "10", "0", "0"),
-            (
-                "command-r-plus",
-                "Cohere Command R+",
-                "2.50",
-                "10",
-                "0",
-                "0",
-            ),
-            ("command-r", "Cohere Command R", "0.15", "0.60", "0", "0"),
-            // OpenAI 补充
-            ("o3-pro", "OpenAI o3-pro", "20", "80", "0", "0"),
-            ("o3-mini", "OpenAI o3-mini", "0.55", "2.20", "0.55", "0"),
-            ("o1", "OpenAI o1", "15", "60", "7.50", "0"),
-            ("o1-mini", "OpenAI o1-mini", "0.55", "2.20", "0.55", "0"),
-            ("codex-mini", "Codex Mini", "0.75", "3", "0.025", "0"),
-            ("gpt-5-mini", "GPT-5 Mini", "0.25", "2", "0.025", "0"),
-            ("gpt-5-nano", "GPT-5 Nano", "0.05", "0.40", "0.005", "0"),
-        ];
+        let pricing_data = Self::DEFAULT_MODEL_PRICING_DATA;
 
         let mut stmt = conn
             .prepare(
@@ -2912,553 +2217,108 @@ impl Database {
         Ok(())
     }
 
-    fn repair_current_model_pricing(conn: &Connection) -> Result<(), AppError> {
-        let pricing_fixes = [
-            // Correct the former Grok 4.5 cached-input seed without replacing
-            // user-customized prices.
-            (
-                "grok-4.5", "Grok 4.5", "2", "6", "0.30", "0", "2", "6", "0.50", "0",
-            ),
-            // 2026-07-30 OpenAI GPT-5.6 降价：luna -80%、terra -20%（sol 不变）。
-            // 每档两条守卫：一条匹配已补 cache-write 的旧内置值，
-            // 另一条匹配跨版直升时 cache-write 仍为 0 的旧内置值。
-            (
-                "gpt-5.6-luna",
-                "GPT-5.6 Luna",
-                "0.20",
-                "1.20",
-                "0.02",
-                "0.25",
-                "1",
-                "6",
-                "0.10",
-                "1.25",
-            ),
-            (
-                "gpt-5.6-luna",
-                "GPT-5.6 Luna",
-                "0.20",
-                "1.20",
-                "0.02",
-                "0.25",
-                "1",
-                "6",
-                "0.10",
-                "0",
-            ),
-            (
-                "gpt-5.6-terra",
-                "GPT-5.6 Terra",
-                "2",
-                "12",
-                "0.20",
-                "2.50",
-                "2.50",
-                "15",
-                "0.25",
-                "3.125",
-            ),
-            (
-                "gpt-5.6-terra",
-                "GPT-5.6 Terra",
-                "2",
-                "12",
-                "0.20",
-                "2.50",
-                "2.50",
-                "15",
-                "0.25",
-                "0",
-            ),
-            // 上游曾短暂以 0 写入 GPT-5.6 cache-write 价格。共享数据库可能保留该种子；
-            // 仅匹配完整旧内置值，避免覆盖用户自定义定价。
-            (
-                "gpt-5.6-sol",
-                "GPT-5.6 Sol",
-                "5",
-                "30",
-                "0.50",
-                "6.25",
-                "5",
-                "30",
-                "0.50",
-                "0",
-            ),
-            // GPT-5.6 Sol 促销价 4/20/0.40/5（至少到 2026-11-21）；裸名与 effort
-            // 后缀行同步，否则旧价会压过基础行。
-            (
-                "gpt-5.6-sol",
-                "GPT-5.6 Sol",
-                "4",
-                "20",
-                "0.40",
-                "5",
-                "5",
-                "30",
-                "0.50",
-                "6.25",
-            ),
-            (
-                "gpt-5.6",
-                "GPT-5.6 Sol",
-                "4",
-                "20",
-                "0.40",
-                "5",
-                "5",
-                "30",
-                "0.50",
-                "6.25",
-            ),
-            (
-                "gpt-5.6-low",
-                "GPT-5.6 Sol",
-                "4",
-                "20",
-                "0.40",
-                "5",
-                "5",
-                "30",
-                "0.50",
-                "6.25",
-            ),
-            (
-                "gpt-5.6-medium",
-                "GPT-5.6 Sol",
-                "4",
-                "20",
-                "0.40",
-                "5",
-                "5",
-                "30",
-                "0.50",
-                "6.25",
-            ),
-            (
-                "gpt-5.6-high",
-                "GPT-5.6 Sol",
-                "4",
-                "20",
-                "0.40",
-                "5",
-                "5",
-                "30",
-                "0.50",
-                "6.25",
-            ),
-            (
-                "gpt-5.6-xhigh",
-                "GPT-5.6 Sol",
-                "4",
-                "20",
-                "0.40",
-                "5",
-                "5",
-                "30",
-                "0.50",
-                "6.25",
-            ),
-            (
-                "gpt-5.6-minimal",
-                "GPT-5.6 Sol",
-                "4",
-                "20",
-                "0.40",
-                "5",
-                "5",
-                "30",
-                "0.50",
-                "6.25",
-            ),
-            (
-                "gpt-5.6-terra",
-                "GPT-5.6 Terra",
-                "2.50",
-                "15",
-                "0.25",
-                "3.125",
-                "2.50",
-                "15",
-                "0.25",
-                "0",
-            ),
-            (
-                "gpt-5.6-luna",
-                "GPT-5.6 Luna",
-                "1",
-                "6",
-                "0.10",
-                "1.25",
-                "1",
-                "6",
-                "0.10",
-                "0",
-            ),
-            // 2026-06-10 上游全量核价（厂商官方 list 价；CNY 按约 7.14 折算）。
-            // GLM 4.6/4.7 的旧值是中转/OpenRouter 折扣价，统一到 Z.ai 官方价格。
-            (
-                "glm-4.7", "GLM-4.7", "0.6", "2.2", "0.11", "0", "0.39", "1.75", "0.04", "0",
-            ),
-            (
-                "glm-4.6", "GLM-4.6", "0.6", "2.2", "0.11", "0", "0.28", "1.11", "0.03", "0",
-            ),
-            // Grok 4.20：xAI 已降价 2/6 → 1.25/2.50。
-            (
-                "grok-4.20-0309-reasoning",
-                "Grok 4.20 Reasoning",
-                "1.25",
-                "2.50",
-                "0.20",
-                "0",
-                "2",
-                "6",
-                "0.20",
-                "0",
-            ),
-            (
-                "grok-4.20-0309-non-reasoning",
-                "Grok 4.20",
-                "1.25",
-                "2.50",
-                "0.20",
-                "0",
-                "2",
-                "6",
-                "0.20",
-                "0",
-            ),
-            // Kimi K2.5 官方 output 为 3.00。
-            (
-                "kimi-k2.5",
-                "Kimi K2.5",
-                "0.60",
-                "3.00",
-                "0.10",
-                "0",
-                "0.60",
-                "2.50",
-                "0.10",
-                "0",
-            ),
-            // MiniMax M2.5 官方 input 为 0.15。
-            (
-                "minimax-m2.5",
-                "MiniMax M2.5",
-                "0.15",
-                "0.95",
-                "0.03",
-                "0",
-                "0.12",
-                "0.95",
-                "0.03",
-                "0",
-            ),
-            // MiniMax M3 的标准档已永久 5 折；共享数据库可能仍保存上游旧种子。
-            (
-                "minimax-m3",
-                "MiniMax M3",
-                "0.30",
-                "1.20",
-                "0.06",
-                "0",
-                "0.60",
-                "2.40",
-                "0.12",
-                "0",
-            ),
-            // Mistral Devstral 2 output 0.90 → 2。
-            (
-                "devstral-2-2512",
-                "Devstral 2",
-                "0.40",
-                "2",
-                "0.04",
-                "0",
-                "0.40",
-                "0.90",
-                "0.04",
-                "0",
-            ),
-            // Doubao Seed 2.0：修正 lite 价格并补全缓存命中价。
-            (
-                "doubao-seed-2-0-lite",
-                "Doubao Seed 2.0 Lite",
-                "0.08",
-                "0.50",
-                "0.017",
-                "0",
-                "0.25",
-                "2",
-                "0",
-                "0",
-            ),
-            (
-                "doubao-seed-2-0-pro",
-                "Doubao Seed 2.0 Pro",
-                "0.47",
-                "2.37",
-                "0.09",
-                "0",
-                "0.47",
-                "2.37",
-                "0",
-                "0",
-            ),
-            (
-                "doubao-seed-2-0-code",
-                "Doubao Seed 2.0 Code",
-                "0.47",
-                "2.37",
-                "0.09",
-                "0",
-                "0.47",
-                "2.37",
-                "0",
-                "0",
-            ),
-            (
-                "doubao-seed-2-0-code-preview-latest",
-                "Doubao Seed 2.0 Code Preview",
-                "0.47",
-                "2.37",
-                "0.09",
-                "0",
-                "0.47",
-                "2.37",
-                "0",
-                "0",
-            ),
-            (
-                "doubao-seed-2-0-mini",
-                "Doubao Seed 2.0 Mini",
-                "0.03",
-                "0.31",
-                "0.0056",
-                "0",
-                "0.03",
-                "0.31",
-                "0",
-                "0",
-            ),
-            // MiMo：5 月 27 日永久降价，旧值是降价前价格。
-            (
-                "mimo-v2-pro",
-                "MiMo V2 Pro",
-                "0.435",
-                "0.87",
-                "0.0036",
-                "0",
-                "1",
-                "3",
-                "0",
-                "0",
-            ),
-            (
-                "mimo-v2.5",
-                "MiMo V2.5",
-                "0.14",
-                "0.29",
-                "0.0028",
-                "0",
-                "0.09",
-                "0.29",
-                "0.009",
-                "0",
-            ),
-            (
-                "mimo-v2.5-pro",
-                "MiMo V2.5 Pro",
-                "0.435",
-                "0.87",
-                "0.0036",
-                "0",
-                "1",
-                "3",
-                "0",
-                "0",
-            ),
-            // Qwen：官方隐式缓存价格为输入价格的 20%。
-            (
-                "qwen3.6-plus",
-                "Qwen3.6 Plus",
-                "0.325",
-                "1.95",
-                "0.065",
-                "0",
-                "0.325",
-                "1.95",
-                "0",
-                "0",
-            ),
-            (
-                "qwen3.5-plus",
-                "Qwen3.5 Plus",
-                "0.26",
-                "1.56",
-                "0.052",
-                "0",
-                "0.26",
-                "1.56",
-                "0",
-                "0",
-            ),
-            (
-                "qwen3-coder-plus",
-                "Qwen3 Coder Plus",
-                "0.65",
-                "3.25",
-                "0.13",
-                "0",
-                "0.65",
-                "3.25",
-                "0",
-                "0",
-            ),
-            (
-                "qwen3-coder-flash",
-                "Qwen3 Coder Flash",
-                "0.195",
-                "0.975",
-                "0.039",
-                "0",
-                "0.195",
-                "0.975",
-                "0",
-                "0",
-            ),
-            (
-                "deepseek-v4-flash",
-                "DeepSeek V4 Flash",
-                "0.14",
-                "0.28",
-                "0.0028",
-                "0",
-                "0.14",
-                "0.28",
-                "0.028",
-                "0",
-            ),
-            (
-                "deepseek-v4-pro",
-                "DeepSeek V4 Pro",
-                "0.435",
-                "0.87",
-                "0.003625",
-                "0",
-                "1.68",
-                "3.36",
-                "0.14",
-                "0",
-            ),
-            (
-                "glm-5", "GLM-5", "1", "3.2", "0.2", "0", "0.72", "2.30", "0", "0",
-            ),
-            (
-                "glm-5.1", "GLM-5.1", "1.4", "4.4", "0.26", "0", "0.95", "3.15", "0", "0",
-            ),
-            (
-                "grok-code-fast-1",
-                "Grok Build 0.1 (Code Fast Alias)",
-                "1",
-                "2",
-                "0.20",
-                "0",
-                "0.20",
-                "1.50",
-                "0.02",
-                "0",
-            ),
-            // First converge legacy aliases to the former V4 Flash price.
-            // The peak-tier repairs below intentionally run afterwards.
-            (
-                "deepseek-chat",
-                "DeepSeek Chat",
-                "0.14",
-                "0.28",
-                "0.0028",
-                "0",
-                "0.27",
-                "1.10",
-                "0.07",
-                "0",
-            ),
-            (
-                "deepseek-reasoner",
-                "DeepSeek Reasoner",
-                "0.14",
-                "0.28",
-                "0.0028",
-                "0",
-                "0.55",
-                "2.19",
-                "0.14",
-                "0",
-            ),
-            // Keep these after the older DeepSeek repairs above: historical
-            // built-in values first converge to the former V4 prices, then to
-            // the current peak tier. Ordering is part of the migration path.
-            (
-                "deepseek-chat",
-                "DeepSeek Chat",
-                "0.44",
-                "1.32",
-                "0.014",
-                "0",
-                "0.14",
-                "0.28",
-                "0.0028",
-                "0",
-            ),
-            (
-                "deepseek-reasoner",
-                "DeepSeek Reasoner",
-                "0.44",
-                "1.32",
-                "0.014",
-                "0",
-                "0.14",
-                "0.28",
-                "0.0028",
-                "0",
-            ),
-            (
-                "deepseek-v4-flash",
-                "DeepSeek V4 Flash",
-                "0.44",
-                "1.32",
-                "0.014",
-                "0",
-                "0.14",
-                "0.28",
-                "0.0028",
-                "0",
-            ),
-            (
-                "deepseek-v4-flash-0731",
-                "DeepSeek V4 Flash",
-                "0.44",
-                "1.32",
-                "0.014",
-                "0",
-                "0.14",
-                "0.28",
-                "0.0028",
-                "0",
-            ),
-            (
-                "deepseek-v4-pro",
-                "DeepSeek V4 Pro",
-                "1.32",
-                "3.96",
-                "0.044",
-                "0",
-                "0.435",
-                "0.87",
-                "0.003625",
-                "0",
-            ),
-        ];
+    const DEFAULT_MODEL_PRICING_FIXES: &'static [(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    )] = {
+        macro_rules! fixes {
+            ($($id:expr, $name:expr, $in:expr, $out:expr, $cr:expr, $cc:expr => $oin:expr, $oout:expr, $ocr:expr, $occ:expr;)*) => {
+                &[$(($id, $name, $in, $out, $cr, $cc, $oin, $oout, $ocr, $occ)),*]
+            };
+        }
+        fixes! {
+            "kimi-k3", "Kimi K3", "3.00", "15.00", "0.30", "3.00" => "3.00", "15.00", "0.30", "0";
+            "k3", "Kimi K3", "3.00", "15.00", "0.30", "3.00" => "3.00", "15.00", "0.30", "0";
+            "step-5-preview", "Step 5 Preview", "0.98", "2.80", "0.10", "0" => "0.98", "2.80", "0.05", "0";
+            "claude-sonnet-5", "Claude Sonnet 5", "2", "10", "0.20", "2.50" => "3", "15", "0.30", "3.75";
+            "grok-4.5", "Grok 4.5", "2", "6", "0.30", "0" => "2", "6", "0.50", "0";
+            "gpt-5.6-luna", "GPT-5.6 Luna", "0.20", "1.20", "0.02", "0.25" => "1", "6", "0.10", "1.25";
+            "gpt-5.6-luna", "GPT-5.6 Luna", "0.20", "1.20", "0.02", "0.25" => "1", "6", "0.10", "0";
+            "gpt-5.6-terra", "GPT-5.6 Terra", "2", "12", "0.20", "2.50" => "2.50", "15", "0.25", "3.125";
+            "gpt-5.6-terra", "GPT-5.6 Terra", "2", "12", "0.20", "2.50" => "2.50", "15", "0.25", "0";
+            "deepseek-chat", "DeepSeek Chat", "0.14", "0.28", "0.0028", "0" => "0.27", "1.10", "0.07", "0";
+            "deepseek-reasoner", "DeepSeek Reasoner", "0.14", "0.28", "0.0028", "0" => "0.55", "2.19", "0.14", "0";
+            "minimax-m3", "MiniMax M3", "0.30", "1.20", "0.06", "0" => "0.60", "2.40", "0.12", "0";
+            "gpt-5.6-sol", "GPT-5.6 Sol", "5", "30", "0.50", "6.25" => "5", "30", "0.50", "0";
+            "gpt-5.6-terra", "GPT-5.6 Terra", "2.50", "15", "0.25", "3.125" => "2.50", "15", "0.25", "0";
+            "gpt-5.6-luna", "GPT-5.6 Luna", "1", "6", "0.10", "1.25" => "1", "6", "0.10", "0";
+            "glm-4.7", "GLM-4.7", "0.6", "2.2", "0.11", "0" => "0.39", "1.75", "0.04", "0";
+            "glm-4.6", "GLM-4.6", "0.6", "2.2", "0.11", "0" => "0.28", "1.11", "0.03", "0";
+            "grok-4.20-0309-reasoning", "Grok 4.20 Reasoning", "1.25", "2.50", "0.20", "0" => "2", "6", "0.20", "0";
+            "grok-4.20-0309-non-reasoning", "Grok 4.20", "1.25", "2.50", "0.20", "0" => "2", "6", "0.20", "0";
+            "kimi-k2.5", "Kimi K2.5", "0.60", "3.00", "0.10", "0" => "0.60", "2.50", "0.10", "0";
+            "minimax-m2.5", "MiniMax M2.5", "0.15", "0.95", "0.03", "0" => "0.12", "0.95", "0.03", "0";
+            "devstral-2-2512", "Devstral 2", "0.40", "2", "0.04", "0" => "0.40", "0.90", "0.04", "0";
+            "doubao-seed-2-0-lite", "Doubao Seed 2.0 Lite", "0.08", "0.50", "0.017", "0" => "0.25", "2", "0", "0";
+            "doubao-seed-2-0-pro", "Doubao Seed 2.0 Pro", "0.47", "2.37", "0.09", "0" => "0.47", "2.37", "0", "0";
+            "doubao-seed-2-0-code", "Doubao Seed 2.0 Code", "0.47", "2.37", "0.09", "0" => "0.47", "2.37", "0", "0";
+            "doubao-seed-2-0-code-preview-latest", "Doubao Seed 2.0 Code Preview", "0.47", "2.37", "0.09", "0" => "0.47", "2.37", "0", "0";
+            "doubao-seed-2-0-mini", "Doubao Seed 2.0 Mini", "0.03", "0.31", "0.0056", "0" => "0.03", "0.31", "0", "0";
+            "mimo-v2-pro", "MiMo V2 Pro", "0.435", "0.87", "0.0036", "0" => "1", "3", "0", "0";
+            "mimo-v2.5", "MiMo V2.5", "0.14", "0.29", "0.0028", "0" => "0.09", "0.29", "0.009", "0";
+            "mimo-v2.5-pro", "MiMo V2.5 Pro", "0.435", "0.87", "0.0036", "0" => "1", "3", "0", "0";
+            "qwen3.6-plus", "Qwen3.6 Plus", "0.325", "1.95", "0.065", "0" => "0.325", "1.95", "0", "0";
+            "qwen3.5-plus", "Qwen3.5 Plus", "0.26", "1.56", "0.052", "0" => "0.26", "1.56", "0", "0";
+            "qwen3-coder-plus", "Qwen3 Coder Plus", "0.65", "3.25", "0.13", "0" => "0.65", "3.25", "0", "0";
+            "qwen3-coder-flash", "Qwen3 Coder Flash", "0.195", "0.975", "0.039", "0" => "0.195", "0.975", "0", "0";
+            "deepseek-v4-flash", "DeepSeek V4 Flash", "0.14", "0.28", "0.0028", "0" => "0.14", "0.28", "0.028", "0";
+            "deepseek-v4-pro", "DeepSeek V4 Pro", "0.435", "0.87", "0.003625", "0" => "1.68", "3.36", "0.14", "0";
+            "glm-5", "GLM-5", "1", "3.2", "0.2", "0" => "0.72", "2.30", "0", "0";
+            "glm-5.1", "GLM-5.1", "1.4", "4.4", "0.26", "0" => "0.95", "3.15", "0", "0";
+            "grok-code-fast-1", "Grok Build 0.1 (Code Fast Alias)", "1", "2", "0.20", "0" => "0.20", "1.50", "0.02", "0";
+            "deepseek-chat", "DeepSeek Chat", "0.44", "1.32", "0.014", "0" => "0.14", "0.28", "0.0028", "0";
+            "deepseek-reasoner", "DeepSeek Reasoner", "0.44", "1.32", "0.014", "0" => "0.14", "0.28", "0.0028", "0";
+            "deepseek-v4-flash", "DeepSeek V4 Flash", "0.44", "1.32", "0.014", "0" => "0.14", "0.28", "0.0028", "0";
+            "deepseek-v4-flash-0731", "DeepSeek V4 Flash", "0.44", "1.32", "0.014", "0" => "0.14", "0.28", "0.0028", "0";
+            "deepseek-v4-pro", "DeepSeek V4 Pro", "1.32", "3.96", "0.044", "0" => "0.435", "0.87", "0.003625", "0";
+            "gemini-3.6-flash", "Gemini 3.6 Flash", "0.75", "3.75", "0.075", "0" => "1.50", "7.50", "0.15", "0";
+            "gpt-5.6-sol", "GPT-5.6 Sol", "5", "30", "0.50", "6.25" => "4", "20", "0.40", "5";
+            "gpt-5.6", "GPT-5.6 Sol", "5", "30", "0.50", "6.25" => "4", "20", "0.40", "5";
+            "gpt-5.6-low", "GPT-5.6 Sol", "5", "30", "0.50", "6.25" => "4", "20", "0.40", "5";
+            "gpt-5.6-medium", "GPT-5.6 Sol", "5", "30", "0.50", "6.25" => "4", "20", "0.40", "5";
+            "gpt-5.6-high", "GPT-5.6 Sol", "5", "30", "0.50", "6.25" => "4", "20", "0.40", "5";
+            "gpt-5.6-xhigh", "GPT-5.6 Sol", "5", "30", "0.50", "6.25" => "4", "20", "0.40", "5";
+            "gpt-5.6-minimal", "GPT-5.6 Sol", "5", "30", "0.50", "6.25" => "4", "20", "0.40", "5";
+            "gemini-4-argon", "Gemini 4 Argon", "4.00", "20.00", "0.20", "0" => "2.00", "10.00", "0.10", "0";
+            "gemini-4-carbon", "Gemini 4 Carbon", "4.00", "20.00", "0.20", "0" => "2.00", "10.00", "0.10", "0";
+            "gemini-2.5-pro", "Gemini 2.5 Pro", "0.75", "3.75", "0.075", "0" => "1.25", "10", "0.125", "0";
+            "minimax-m2", "MiniMax M2", "0.30", "1.20", "0.03", "0.375" => "0.27", "0.95", "0.03", "0";
+            "minimax-m2.1", "MiniMax M2.1", "0.30", "1.20", "0.03", "0.375" => "0.27", "0.95", "0.03", "0";
+            "minimax-m2.5", "MiniMax M2.5", "0.30", "1.20", "0.03", "0.375" => "0.15", "0.95", "0.03", "0";
+            "deepseek-v4-flash", "DeepSeek V4 Flash", "0.3", "1.2", "0.006", "0" => "0.44", "1.32", "0.014", "0";
+            "deepseek-v4-flash-0731", "DeepSeek V4 Flash", "0.3", "1.2", "0.006", "0" => "0.44", "1.32", "0.014", "0";
+            "deepseek-v4-pro", "DeepSeek V4 Pro", "1.32", "3.96", "0.044", "0" => "0.3", "1.2", "0.006", "0";
+            "mimo-v2.5", "MiMo V2.5", "0.14", "0.28", "0.0028", "0" => "0.14", "0.29", "0.0028", "0";
+            "o3-mini", "OpenAI o3-mini", "1.10", "4.40", "0.55", "0" => "0.55", "2.20", "0.55", "0";
+        }
+    };
 
+    fn repair_current_model_pricing(conn: &Connection) -> Result<(), AppError> {
+        let pricing_fixes = Self::DEFAULT_MODEL_PRICING_FIXES;
+
+        let mut stmt = conn
+            .prepare(
+                "UPDATE model_pricing SET
+                    display_name = ?2,
+                    input_cost_per_million = ?3,
+                    output_cost_per_million = ?4,
+                    cache_read_cost_per_million = ?5,
+                    cache_creation_cost_per_million = ?6
+                 WHERE model_id = ?1
+                   AND input_cost_per_million = ?7
+                   AND output_cost_per_million = ?8
+                   AND cache_read_cost_per_million = ?9
+                   AND cache_creation_cost_per_million = ?10",
+            )
+            .map_err(|e| AppError::Database(format!("准备修复模型定价语句失败: {e}")))?;
         for (
             model_id,
             display_name,
@@ -3472,35 +2332,86 @@ impl Database {
             old_cache_creation,
         ) in pricing_fixes
         {
-            conn.execute(
-                "UPDATE model_pricing SET
-                    display_name = ?2,
-                    input_cost_per_million = ?3,
-                    output_cost_per_million = ?4,
-                    cache_read_cost_per_million = ?5,
-                    cache_creation_cost_per_million = ?6
-                 WHERE model_id = ?1
-                   AND input_cost_per_million = ?7
-                   AND output_cost_per_million = ?8
-                   AND cache_read_cost_per_million = ?9
-                   AND cache_creation_cost_per_million = ?10",
-                rusqlite::params![
-                    model_id,
-                    display_name,
-                    input,
-                    output,
-                    cache_read,
-                    cache_creation,
-                    old_input,
-                    old_output,
-                    old_cache_read,
-                    old_cache_creation
-                ],
-            )
+            stmt.execute(rusqlite::params![
+                model_id,
+                display_name,
+                input,
+                output,
+                cache_read,
+                cache_creation,
+                old_input,
+                old_output,
+                old_cache_read,
+                old_cache_creation
+            ])
             .map_err(|e| AppError::Database(format!("修复模型 {model_id} 定价失败: {e}")))?;
         }
 
         Ok(())
+    }
+
+    fn model_pricing_catalog_fingerprint() -> String {
+        let mut hash = 0xcbf29ce484222325_u64;
+        let mix = |hash: &mut u64, bytes: &[u8]| {
+            for &byte in bytes {
+                *hash ^= u64::from(byte);
+                *hash = hash.wrapping_mul(0x100000001b3);
+            }
+            *hash ^= 0xff;
+            *hash = hash.wrapping_mul(0x100000001b3);
+        };
+        for (id, name, i, o, cr, cc) in Self::DEFAULT_MODEL_PRICING_DATA {
+            mix(&mut hash, id.as_bytes());
+            mix(&mut hash, name.as_bytes());
+            mix(&mut hash, i.as_bytes());
+            mix(&mut hash, o.as_bytes());
+            mix(&mut hash, cr.as_bytes());
+            mix(&mut hash, cc.as_bytes());
+        }
+        for (id, name, i, o, cr, cc, oi, oo, ocr, occ) in Self::DEFAULT_MODEL_PRICING_FIXES {
+            mix(&mut hash, id.as_bytes());
+            mix(&mut hash, name.as_bytes());
+            mix(&mut hash, i.as_bytes());
+            mix(&mut hash, o.as_bytes());
+            mix(&mut hash, cr.as_bytes());
+            mix(&mut hash, cc.as_bytes());
+            mix(&mut hash, oi.as_bytes());
+            mix(&mut hash, oo.as_bytes());
+            mix(&mut hash, ocr.as_bytes());
+            mix(&mut hash, occ.as_bytes());
+        }
+        format!("v1:{hash:016x}")
+    }
+
+    pub(crate) fn ensure_model_pricing_seeded_if_needed(&self) -> Result<bool, AppError> {
+        const SEED_FINGERPRINT_KEY: &str = "model_pricing_seed_fingerprint";
+        let conn = lock_conn!(self.conn);
+        let expected = Self::model_pricing_catalog_fingerprint();
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [SEED_FINGERPRINT_KEY],
+                |row| row.get(0),
+            )
+            .ok();
+        let has_rows = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM model_pricing LIMIT 1)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        if has_rows && stored.as_deref() == Some(expected.as_str()) {
+            return Ok(false);
+        }
+        Self::ensure_model_pricing_seeded_on_conn(&conn)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            rusqlite::params![SEED_FINGERPRINT_KEY, expected],
+        )
+        .map_err(|e| AppError::Database(format!("写入模型定价种子指纹失败: {e}")))?;
+        Ok(true)
     }
 
     /// 确保模型定价表具备默认数据
@@ -3511,9 +2422,30 @@ impl Database {
 
     fn ensure_model_pricing_seeded_on_conn(conn: &Connection) -> Result<(), AppError> {
         // 每次启动都执行 INSERT OR IGNORE，增量追加新模型；仅修复仍等于旧内置值的定价。
-        Self::seed_model_pricing(conn)?;
-        Self::repair_current_model_pricing(conn)?;
-        Self::prune_deleted_model_pricing_on_conn(conn)
+        // 统一包在 SAVEPOINT 中，冷库首次播种 245+ 行时只触发一次事务提交。
+        conn.execute("SAVEPOINT model_pricing_seed;", [])
+            .map_err(|e| AppError::Database(format!("开启模型定价 savepoint 失败: {e}")))?;
+
+        let result = (|| {
+            Self::seed_model_pricing(conn)?;
+            Self::repair_current_model_pricing(conn)?;
+            Self::prune_deleted_model_pricing_on_conn(conn)?;
+            Ok(())
+        })();
+
+        match result {
+            Ok(()) => {
+                conn.execute("RELEASE model_pricing_seed;", [])
+                    .map_err(|e| AppError::Database(format!("提交模型定价 savepoint 失败: {e}")))?;
+                crate::services::usage_stats::invalidate_model_pricing_cache();
+                Ok(())
+            }
+            Err(e) => {
+                conn.execute("ROLLBACK TO model_pricing_seed;", []).ok();
+                conn.execute("RELEASE model_pricing_seed;", []).ok();
+                Err(e)
+            }
+        }
     }
 
     // --- 辅助方法 ---

@@ -67,14 +67,48 @@ impl SkillsBackup {
     }
 
     pub fn restore(self) -> Result<(), AppError> {
-        if self.ssot_dir.exists() {
-            fs::remove_dir_all(&self.ssot_dir).map_err(|e| AppError::io(&self.ssot_dir, e))?;
+        self.restore_with(|backup_path, ssot_dir| {
+            if ssot_dir.exists() {
+                fs::remove_dir_all(ssot_dir).map_err(|e| AppError::io(ssot_dir, e))?;
+            }
+            if backup_path.exists() {
+                create_managed_config_dir_all(ssot_dir)?;
+                copy_dir_recursive(backup_path, ssot_dir)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn restore_with(
+        self,
+        restore_fn: impl FnOnce(&Path, &Path) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let SkillsBackup {
+            _tmp,
+            backup_path,
+            ssot_dir,
+        } = self;
+        match restore_fn(&backup_path, &ssot_dir) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if backup_path.exists() {
+                    let _ = _tmp.keep();
+                    Err(localized(
+                        "webdav.sync.skills_restore_failed_backup_kept",
+                        format!(
+                            "恢复本地 Skills 失败: {err}；原始快照已保留在: {}",
+                            backup_path.display()
+                        ),
+                        format!(
+                            "Failed to restore local Skills: {err}; pre-import snapshot preserved at: {}",
+                            backup_path.display()
+                        ),
+                    ))
+                } else {
+                    Err(err)
+                }
+            }
         }
-        if self.backup_path.exists() {
-            create_managed_config_dir_all(&self.ssot_dir)?;
-            copy_dir_recursive(&self.backup_path, &self.ssot_dir)?;
-        }
-        Ok(())
     }
 }
 
@@ -117,6 +151,45 @@ fn ensure_unified_ssot_is_fully_managed(ssot: &Path) -> Result<(), AppError> {
         SkillService::validate_managed_skill_tree(&entry.path())?;
     }
     Ok(())
+}
+
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+#[cfg(any(unix, test))]
+fn sanitize_regular_file_unix_mode(raw_mode: u32) -> u32 {
+    let perms = raw_mode & 0o777;
+    if perms == 0 {
+        0o644
+    } else if perms & 0o111 != 0 {
+        (perms | 0o700) & 0o777
+    } else {
+        (perms | 0o600) & 0o666
+    }
+}
+
+#[cfg(unix)]
+fn regular_file_zip_options(
+    path: &Path,
+    options: SimpleFileOptions,
+) -> Result<SimpleFileOptions, AppError> {
+    use std::os::unix::fs::PermissionsExt;
+    let raw_mode = fs::metadata(path)
+        .map_err(|e| AppError::io(path, e))?
+        .permissions()
+        .mode();
+    Ok(options.unix_permissions(sanitize_regular_file_unix_mode(raw_mode)))
+}
+
+#[cfg(not(unix))]
+fn regular_file_zip_options(
+    _path: &Path,
+    options: SimpleFileOptions,
+) -> Result<SimpleFileOptions, AppError> {
+    Ok(options)
 }
 
 // ---------------------------------------------------------------------------
@@ -192,12 +265,19 @@ pub fn zip_dir_recursive(
             continue;
         }
 
-        // 解析符号链接，确保目标在 root 内
+        // 解析符号链接，确保目标在 root 内；无法解析的断链直接跳过，避免拖垮整次同步。
         let real_path = match fs::canonicalize(&path) {
             Ok(p) if p.starts_with(root) => p,
             Ok(_) => {
                 log::warn!(
                     "[WebDAV] Skipping symlink outside skills root: {}",
+                    path.display()
+                );
+                continue;
+            }
+            Err(error) if is_link(&path) => {
+                log::warn!(
+                    "[WebDAV] Skipping unresolvable link in skills: {}: {error}",
                     path.display()
                 );
                 continue;
@@ -238,7 +318,8 @@ pub fn zip_dir_recursive(
                 })?;
             zip_dir_recursive(root, &real_path, writer, options, visited)?;
         } else {
-            writer.start_file(&rel_str, options).map_err(|e| {
+            let file_options = regular_file_zip_options(&real_path, options)?;
+            writer.start_file(&rel_str, file_options).map_err(|e| {
                 localized(
                     "webdav.sync.zip_start_file_failed",
                     format!("写入 ZIP 文件头失败: {e}"),
@@ -320,9 +401,33 @@ pub fn restore_skills_zip(raw: &[u8]) -> Result<(), AppError> {
             fs::create_dir_all(&out_path).map_err(|e| AppError::io(&out_path, e))?;
             continue;
         }
+        #[cfg(unix)]
+        let restored_mode = if entry.is_symlink() {
+            0o644
+        } else {
+            entry
+                .unix_mode()
+                .map(sanitize_regular_file_unix_mode)
+                .unwrap_or(0o644)
+        };
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
         }
+        #[cfg(unix)]
+        let mut out = {
+            use std::os::unix::fs::OpenOptionsExt;
+            if out_path.is_file() {
+                fs::remove_file(&out_path).map_err(|e| AppError::io(&out_path, e))?;
+            }
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(restored_mode)
+                .open(&out_path)
+                .map_err(|e| AppError::io(&out_path, e))?
+        };
+        #[cfg(not(unix))]
         let mut out = fs::File::create(&out_path).map_err(|e| AppError::io(&out_path, e))?;
         let _written = copy_entry_with_total_limit(
             &mut entry,
@@ -361,7 +466,19 @@ pub fn restore_skills_zip(raw: &[u8]) -> Result<(), AppError> {
     {
         if bak.exists() {
             let _ = fs::remove_dir_all(&ssot);
-            let _ = fs::rename(&bak, &ssot);
+            if let Err(rollback_err) = fs::rename(&bak, &ssot) {
+                return Err(localized(
+                    "webdav.sync.skills_zip_restore_rollback_failed",
+                    format!(
+                        "解压恢复 Skills 失败: {e}；回滚失败（{rollback_err}），原始备份仍保留在: {}",
+                        bak.display()
+                    ),
+                    format!(
+                        "Failed to install extracted Skills: {e}; rollback failed ({rollback_err}), pre-import backup preserved at: {}",
+                        bak.display()
+                    ),
+                ));
+            }
         }
         return Err(e);
     }
@@ -435,6 +552,15 @@ fn copy_dir_recursive_inner(
         let entry = entry.map_err(|e| AppError::io(src, e))?;
         let path = entry.path();
         let dest_path = dest.join(entry.file_name());
+        if is_link(&path) {
+            if let Err(error) = fs::canonicalize(&path) {
+                log::warn!(
+                    "[WebDAV] Skipping unresolvable link in skills: {}: {error}",
+                    path.display()
+                );
+                continue;
+            }
+        }
         if path.is_dir() {
             copy_dir_recursive_inner(&path, &dest_path, visited)?;
         } else {
@@ -706,5 +832,91 @@ mod tests {
         let _listener = UnixListener::bind(&socket_path).expect("create special file fixture");
         zip_skills_ssot(&snapshot).expect_err("archive must reject special files");
         assert!(socket_path.exists());
+    }
+
+    #[test]
+    fn sanitize_regular_file_unix_mode_strips_special_bits_and_preserves_exec() {
+        assert_eq!(sanitize_regular_file_unix_mode(0), 0o644);
+        assert_eq!(sanitize_regular_file_unix_mode(0o100000), 0o644);
+        assert_eq!(sanitize_regular_file_unix_mode(0o100644), 0o644);
+        assert_eq!(sanitize_regular_file_unix_mode(0o100444), 0o644);
+        assert_eq!(sanitize_regular_file_unix_mode(0o100755), 0o755);
+        assert_eq!(sanitize_regular_file_unix_mode(0o100750), 0o750);
+        assert_eq!(sanitize_regular_file_unix_mode(0o100111), 0o711);
+        assert_eq!(sanitize_regular_file_unix_mode(0o104755), 0o755);
+        assert_eq!(sanitize_regular_file_unix_mode(0o106755), 0o755);
+        assert_eq!(sanitize_regular_file_unix_mode(0o101755), 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_and_copy_skip_links_that_do_not_resolve() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("skills");
+        let skill = source.join("example");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), "kept").unwrap();
+        symlink("../missing-skill", source.join("broken")).unwrap();
+        symlink("missing.md", skill.join("gone.md")).unwrap();
+
+        let archive = zip_test_dir(&source, &temp.path().join("skills.zip"));
+        assert_eq!(archive.len(), 2);
+
+        let backup = temp.path().join("backup");
+        copy_dir_recursive(&source, &backup).unwrap();
+        assert_eq!(
+            fs::read_to_string(backup.join("example/SKILL.md")).unwrap(),
+            "kept"
+        );
+        assert!(fs::symlink_metadata(backup.join("broken")).is_err());
+        assert!(fs::symlink_metadata(backup.join("example/gone.md")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_preserves_safe_unix_executable_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("skills");
+        fs::create_dir_all(&source).unwrap();
+        let script = source.join("run.sh");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut archive = zip_test_dir(&source, &temp.path().join("exec.zip"));
+        let entry = archive.by_name("run.sh").unwrap();
+        let mode = entry.unix_mode().expect("unix mode stored in zip");
+        assert_eq!(sanitize_regular_file_unix_mode(mode), 0o755);
+    }
+
+    #[test]
+    fn skills_backup_restore_failure_preserves_backup_directory() {
+        let temp = tempdir().unwrap();
+        let backup_root = tempdir().unwrap();
+        let backup_path = backup_root.path().join("skills-backup");
+        fs::create_dir_all(&backup_path).unwrap();
+        fs::write(backup_path.join("SKILL.md"), "original").unwrap();
+
+        let backup = SkillsBackup {
+            _tmp: backup_root,
+            backup_path: backup_path.clone(),
+            ssot_dir: temp.path().join("ssot"),
+        };
+        let err = backup
+            .restore_with(|_, _| Err(AppError::Message("injected restore error".into())))
+            .expect_err("restore error expected");
+        assert!(
+            err.to_string().contains("pre-import snapshot"),
+            "unexpected err: {err}"
+        );
+        assert!(backup_path.exists());
+        assert_eq!(
+            fs::read_to_string(backup_path.join("SKILL.md")).unwrap(),
+            "original"
+        );
+        let _ = fs::remove_dir_all(backup_path.parent().unwrap());
     }
 }

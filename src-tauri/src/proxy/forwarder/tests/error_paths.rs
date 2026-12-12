@@ -8,7 +8,7 @@ use super::{
     claude_provider, claude_request_body, closed_base_url, spawn_delayed_body_upstream,
     spawn_delayed_scripted_streaming_upstream, spawn_delayed_scripted_upstream,
     spawn_failing_body_upstream, spawn_mock_upstream, spawn_scripted_streaming_upstream,
-    test_router, ScriptedStreamingBody,
+    spawn_scripted_upstream, test_router, ScriptedStreamingBody,
 };
 use crate::{
     app_config::AppType,
@@ -638,4 +638,162 @@ async fn claude_streaming_success_path_does_not_trigger_rectifier_retry() {
     );
 
     server.abort();
+}
+
+#[tokio::test]
+async fn thinking_disabled_rejection_retries_without_thinking() {
+    let disabled_error = json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "invalid params, model \"MiniMax-M3.1-Flash\" requires adaptive thinking; thinking.type=\"disabled\" (including reasoning.effort=none) is not allowed (2013)"
+        }
+    });
+    let (base_url, hits, bodies, server) = spawn_scripted_upstream(vec![
+        (StatusCode::BAD_REQUEST, disabled_error),
+        (StatusCode::OK, json!({ "id": "msg_ok", "type": "message" })),
+    ])
+    .await;
+    let provider = claude_provider("p1", &base_url, None);
+    let (db, router) = test_router().await;
+    db.save_provider("claude", &provider)
+        .expect("save provider");
+    let forwarder = RequestForwarder::new(router).expect("create forwarder");
+
+    let body = json!({
+        "model": "MiniMax-M3.1-Flash",
+        "max_tokens": 64,
+        "thinking": { "type": "disabled" },
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+
+    let result = forwarder
+        .forward_buffered_response(
+            &AppType::Claude,
+            "/v1/messages",
+            body,
+            &HeaderMap::new(),
+            vec![provider],
+            ForwardOptions {
+                max_retries: 0,
+                request_timeout: Some(Duration::from_secs(2)),
+                bypass_circuit_breaker: true,
+            },
+            RectifierConfig::default(),
+        )
+        .await
+        .expect("thinking disabled rejection should retry once without thinking");
+
+    assert_eq!(result.response.status, StatusCode::OK);
+    assert_eq!(hits.count.load(Ordering::SeqCst), 2);
+    let sent_bodies = bodies.lock().await;
+    assert_eq!(sent_bodies[0]["thinking"]["type"], "disabled");
+    assert!(sent_bodies[1].get("thinking").is_none());
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn retries_once_without_a_rejected_optional_sampling_param() {
+    let unsupported_param = json!({
+        "error": {
+            "type": "invalid_request_error",
+            "param": "temperature",
+            "message": "Unsupported parameter: temperature"
+        }
+    });
+    let (base_url, hits, bodies, server) = spawn_scripted_upstream(vec![
+        (StatusCode::BAD_REQUEST, unsupported_param),
+        (
+            StatusCode::OK,
+            json!({ "id": "resp_1", "object": "response", "output": [] }),
+        ),
+    ])
+    .await;
+    let mut provider = claude_provider("p-responses", &base_url, None);
+    provider.meta = Some(crate::provider::ProviderMeta {
+        api_format: Some("openai_responses".to_string()),
+        ..Default::default()
+    });
+    let (db, router) = test_router().await;
+    db.save_provider("claude", &provider)
+        .expect("save provider");
+    let forwarder = RequestForwarder::new(router).expect("create forwarder");
+
+    let body = json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 16,
+        "temperature": 0.2,
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+
+    let result = forwarder
+        .forward_buffered_response(
+            &AppType::Claude,
+            "/v1/messages",
+            body,
+            &HeaderMap::new(),
+            vec![provider],
+            ForwardOptions {
+                max_retries: 0,
+                request_timeout: Some(Duration::from_secs(2)),
+                bypass_circuit_breaker: true,
+            },
+            RectifierConfig::default(),
+        )
+        .await
+        .expect("unsupported optional temperature param should retry once");
+
+    assert_eq!(result.response.status, StatusCode::OK);
+    assert_eq!(hits.count.load(Ordering::SeqCst), 2);
+    let sent_bodies = bodies.lock().await;
+    assert_eq!(
+        sent_bodies[0].get("temperature").and_then(Value::as_f64),
+        Some(0.2)
+    );
+    assert!(sent_bodies[1].get("temperature").is_none());
+
+    server.abort();
+}
+
+#[test]
+fn rejected_optional_sampling_param_rejects_value_errors_and_other_fields() {
+    use crate::proxy::forwarder::rejected_optional_sampling_param;
+
+    assert_eq!(
+        rejected_optional_sampling_param(
+            400,
+            Some(
+                r#"{"error":{"code":"unsupported_parameter","param":"top_p","message":"top_p is not supported"}}"#
+            )
+        ),
+        Some("top_p")
+    );
+    assert_eq!(
+        rejected_optional_sampling_param(
+            400,
+            Some(
+                r#"{"error":{"code":"unsupported_value","param":"temperature","message":"Unsupported value for temperature"}}"#
+            )
+        ),
+        None
+    );
+    assert_eq!(
+        rejected_optional_sampling_param(
+            422,
+            Some(
+                r#"{"error":{"type":"invalid_request_error","param":"temperature","message":"temperature must be 1"}}"#
+            )
+        ),
+        None
+    );
+    assert_eq!(
+        rejected_optional_sampling_param(
+            400,
+            Some(
+                r#"{"error":{"code":"unsupported_parameter","param":"seed","message":"Unsupported parameter: seed"}}"#
+            )
+        ),
+        None
+    );
 }

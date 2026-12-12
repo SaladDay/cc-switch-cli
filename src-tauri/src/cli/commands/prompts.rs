@@ -129,31 +129,46 @@ pub enum PiPromptTemplatesCommand {
 }
 
 pub fn execute(cmd: PromptsCommand, app: Option<AppType>) -> Result<(), AppError> {
+    execute_with_state(cmd, app, None)
+}
+
+pub fn execute_with_state(
+    cmd: PromptsCommand,
+    app: Option<AppType>,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     let app_type = app.unwrap_or(AppType::Claude);
 
     match cmd {
-        PromptsCommand::List => list_prompts(app_type),
-        PromptsCommand::Current => show_current(app_type),
+        PromptsCommand::List => list_prompts(app_type, initial_state),
+        PromptsCommand::Current => show_current(app_type, initial_state),
         PromptsCommand::Live => show_live_prompt(app_type),
-        PromptsCommand::Import => import_prompt(app_type),
-        PromptsCommand::Activate { id } => activate_prompt(app_type, &id),
-        PromptsCommand::Deactivate => deactivate_prompt(app_type),
+        PromptsCommand::Import => import_prompt(app_type, initial_state),
+        PromptsCommand::Activate { id } => activate_prompt(app_type, &id, initial_state),
+        PromptsCommand::Deactivate => deactivate_prompt(app_type, initial_state),
         PromptsCommand::Create {
             id,
             named,
             name,
             description,
-        } => create_prompt(app_type, id, named.or(name), description),
-        PromptsCommand::Edit { id } => edit_prompt(app_type, &id),
+        } => create_prompt(app_type, id, named.or(name), description, initial_state),
+        PromptsCommand::Edit { id } => edit_prompt(app_type, &id, initial_state),
         PromptsCommand::Rename {
             id,
             new_id,
             named,
             description,
             name,
-        } => rename_prompt(app_type, &id, new_id, named.or(name), description),
-        PromptsCommand::Delete { id } => delete_prompt(app_type, &id),
-        PromptsCommand::Show { id } => show_prompt(app_type, &id),
+        } => rename_prompt(
+            app_type,
+            &id,
+            new_id,
+            named.or(name),
+            description,
+            initial_state,
+        ),
+        PromptsCommand::Delete { id } => delete_prompt(app_type, &id, initial_state),
+        PromptsCommand::Show { id } => show_prompt(app_type, &id, initial_state),
         PromptsCommand::System { command } => manage_pi_system_prompt(app_type, command),
         PromptsCommand::Templates { command } => manage_pi_prompt_templates(app_type, command),
     }
@@ -337,12 +352,15 @@ fn manage_pi_prompt_templates(
     Ok(())
 }
 
-fn get_state() -> Result<AppState, AppError> {
-    AppState::try_new()
+fn resolve_state(initial_state: Option<AppState>) -> Result<AppState, AppError> {
+    match initial_state {
+        Some(state) => Ok(state),
+        None => AppState::try_new(),
+    }
 }
 
-fn list_prompts(app_type: AppType) -> Result<(), AppError> {
-    let state = get_state()?;
+fn list_prompts(app_type: AppType, initial_state: Option<AppState>) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let prompts = PromptService::get_prompts(&state, app_type.clone())?;
 
     if prompts.is_empty() {
@@ -402,8 +420,8 @@ fn list_prompts(app_type: AppType) -> Result<(), AppError> {
     Ok(())
 }
 
-fn show_current(app_type: AppType) -> Result<(), AppError> {
-    let state = get_state()?;
+fn show_current(app_type: AppType, initial_state: Option<AppState>) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let prompts = PromptService::get_prompts(&state, app_type.clone())?;
 
     // 找到当前激活的 prompt
@@ -487,8 +505,8 @@ fn show_live_prompt(app_type: AppType) -> Result<(), AppError> {
     Ok(())
 }
 
-fn import_prompt(app_type: AppType) -> Result<(), AppError> {
-    let state = get_state()?;
+fn import_prompt(app_type: AppType, initial_state: Option<AppState>) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let id = PromptService::import_from_file(&state, app_type.clone())?;
     let prompts = PromptService::get_prompts(&state, app_type.clone())?;
     let name = prompts
@@ -513,8 +531,12 @@ fn import_prompt(app_type: AppType) -> Result<(), AppError> {
     Ok(())
 }
 
-fn activate_prompt(app_type: AppType, id: &str) -> Result<(), AppError> {
-    let state = get_state()?;
+fn activate_prompt(
+    app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let app_str = app_type.as_str().to_string();
 
     // 检查 prompt 是否存在
@@ -543,8 +565,12 @@ fn activate_prompt(app_type: AppType, id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn delete_prompt(app_type: AppType, id: &str) -> Result<(), AppError> {
-    let state = get_state()?;
+fn delete_prompt(
+    app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
 
     // 检查 prompt 是否存在
     let prompts = PromptService::get_prompts(&state, app_type.clone())?;
@@ -591,8 +617,12 @@ fn delete_prompt(app_type: AppType, id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn show_prompt(app_type: AppType, id: &str) -> Result<(), AppError> {
-    let state = get_state()?;
+fn show_prompt(
+    app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let prompts = PromptService::get_prompts(&state, app_type)?;
 
     let prompt = prompts
@@ -640,8 +670,9 @@ fn create_prompt(
     id: Option<String>,
     name: Option<String>,
     description: Option<String>,
+    initial_state: Option<AppState>,
 ) -> Result<(), AppError> {
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let default_name = format!("Prompt {}", chrono::Local::now().format("%Y-%m-%d %H:%M"));
     let name = match name {
         Some(name) => name,
@@ -685,8 +716,8 @@ fn create_prompt(
     Ok(())
 }
 
-fn deactivate_prompt(app_type: AppType) -> Result<(), AppError> {
-    let state = get_state()?;
+fn deactivate_prompt(app_type: AppType, initial_state: Option<AppState>) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let prompts = PromptService::get_prompts(&state, app_type.clone())?;
 
     // Find currently enabled prompt
@@ -720,8 +751,12 @@ fn deactivate_prompt(app_type: AppType) -> Result<(), AppError> {
     Ok(())
 }
 
-fn edit_prompt(_app_type: AppType, id: &str) -> Result<(), AppError> {
-    let state = get_state()?;
+fn edit_prompt(
+    _app_type: AppType,
+    id: &str,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let prompts = PromptService::get_prompts(&state, _app_type.clone())?;
     let Some(mut prompt) = prompts.get(id).cloned() else {
         return Err(AppError::InvalidInput(format!(
@@ -758,8 +793,9 @@ fn rename_prompt(
     new_id: Option<String>,
     name: Option<String>,
     description: Option<String>,
+    initial_state: Option<AppState>,
 ) -> Result<(), AppError> {
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let prompts = PromptService::get_prompts(&state, app_type.clone())?;
     let Some(prompt) = prompts.get(id) else {
         return Err(AppError::InvalidInput(format!(

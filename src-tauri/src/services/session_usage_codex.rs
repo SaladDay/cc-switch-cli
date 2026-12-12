@@ -18,8 +18,10 @@ use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::proxy::usage::calculator::CostCalculator;
 use crate::proxy::usage::parser::TokenUsage;
+#[cfg(test)]
+use crate::services::session_usage::get_sync_state;
 use crate::services::session_usage::{
-    cached_model_pricing, get_sync_state, metadata_modified_nanos, update_sync_state,
+    cached_model_pricing, get_all_sync_states, metadata_modified_nanos, update_sync_state,
     update_sync_state_conn, PricingCache, SessionSyncResult, SESSION_LOG_COMMIT_BATCH,
 };
 use crate::services::session_usage_driver::{
@@ -452,9 +454,62 @@ fn parse_token_signature(info: &serde_json::Value) -> Option<TokenUsageSignature
     (total.is_some() || last.is_some()).then_some(TokenUsageSignature { total, last })
 }
 
-fn get_codex_sync_state(db: &Database, file_path: &Path) -> Result<(i64, i64), AppError> {
+fn sync_state_basename(path: &str) -> Option<&str> {
+    path.rsplit_once(['/', '\\']).map(|(_, name)| name)
+}
+
+#[derive(Debug, Default)]
+struct CodexSyncStateCache {
+    states: HashMap<String, (i64, i64)>,
+    // Top 2 entries per basename ordered by `(last_line_offset, last_modified)` descending
+    // so archived-session inheritance can skip `file_path == self` without table scans.
+    archived_by_basename: HashMap<String, Vec<(String, (i64, i64))>>,
+}
+
+impl CodexSyncStateCache {
+    fn from_states(states: HashMap<String, (i64, i64)>) -> Self {
+        let mut archived_by_basename: HashMap<String, Vec<(String, (i64, i64))>> = HashMap::new();
+        for (path, &state) in &states {
+            let Some(name) = sync_state_basename(path) else {
+                continue;
+            };
+            let top = archived_by_basename.entry(name.to_string()).or_default();
+            top.push((path.clone(), state));
+            top.sort_unstable_by(|a, b| (b.1 .1, b.1 .0).cmp(&(a.1 .1, a.1 .0)));
+            if top.len() > 2 {
+                top.truncate(2);
+            }
+        }
+        Self {
+            states,
+            archived_by_basename,
+        }
+    }
+
+    fn load(db: &Database) -> Result<Self, AppError> {
+        Ok(Self::from_states(get_all_sync_states(db)?))
+    }
+
+    fn lookup_archived_inheritance(
+        &self,
+        file_path_str: &str,
+        file_name: &str,
+    ) -> Option<(i64, i64)> {
+        self.archived_by_basename
+            .get(file_name)?
+            .iter()
+            .find(|(candidate_path, _)| candidate_path != file_path_str)
+            .map(|(_, state)| *state)
+    }
+}
+
+fn resolve_codex_sync_state(
+    db: &Database,
+    file_path: &Path,
+    cache: &mut CodexSyncStateCache,
+) -> Result<(i64, i64), AppError> {
     let file_path_str = file_path.to_string_lossy().to_string();
-    let state = get_sync_state(db, &file_path_str)?;
+    let state = cache.states.get(&file_path_str).copied().unwrap_or((0, 0));
     if state != (0, 0)
         || file_path
             .parent()
@@ -468,32 +523,13 @@ fn get_codex_sync_state(db: &Database, file_path: &Path) -> Result<(i64, i64), A
     let Some(file_name) = file_path.file_name().and_then(|name| name.to_str()) else {
         return Ok(state);
     };
-    let slash_suffix = format!("/{file_name}");
-    let backslash_suffix = format!("\\{file_name}");
-    let conn = lock_conn!(db.conn);
-    let inherited = conn.query_row(
-        "SELECT last_modified, last_line_offset
-         FROM session_log_sync
-         WHERE file_path <> ?1
-           AND (substr(file_path, -length(?2)) = ?2
-                OR substr(file_path, -length(?3)) = ?3)
-         ORDER BY last_line_offset DESC, last_modified DESC
-         LIMIT 1",
-        rusqlite::params![file_path_str, slash_suffix, backslash_suffix],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-    );
-    drop(conn);
+    let Some(inherited) = cache.lookup_archived_inheritance(&file_path_str, file_name) else {
+        return Ok(state);
+    };
 
-    match inherited {
-        Ok(inherited) => {
-            update_sync_state(db, &file_path_str, inherited.0, inherited.1)?;
-            Ok(inherited)
-        }
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(state),
-        Err(error) => Err(AppError::Database(format!(
-            "查询 Codex 归档文件同步状态失败: {error}"
-        ))),
-    }
+    update_sync_state(db, &file_path_str, inherited.0, inherited.1)?;
+    cache.states.insert(file_path_str, inherited);
+    Ok(inherited)
 }
 
 /// 归一化 Codex 模型名
@@ -685,69 +721,60 @@ fn parse_codex_file(
         }
 
         let is_event_msg = line.contains("\"event_msg\"");
-        let is_turn_context = line.contains("\"turn_context\"");
-        let is_session_meta = line.contains("\"session_meta\"");
-        if !is_event_msg && !is_turn_context && !is_session_meta {
-            continue;
-        }
-        if is_event_msg && !line.contains("\"token_count\"") {
+        if !is_event_msg || !line.contains("\"token_count\"") {
             continue;
         }
 
-        let value: serde_json::Value = match serde_json::from_str(&line) {
+        let parsed: CodexSyncLine<'_> = match serde_json::from_str(&line) {
             Ok(value) => value,
             Err(_) => continue,
         };
-        let Some(event_type) = value.get("type").and_then(serde_json::Value::as_str) else {
+        let Some(event_type) = parsed.kind.as_deref() else {
             continue;
         };
 
-        match event_type {
-            "session_meta" | "turn_context" => {}
-            "event_msg" => {
-                let Some(payload) = value.get("payload") else {
-                    continue;
-                };
-                if payload.get("type").and_then(serde_json::Value::as_str) != Some("token_count") {
-                    continue;
-                }
-                let Some(info) = payload.get("info").filter(|info| !info.is_null()) else {
-                    continue;
-                };
-                if parse_token_signature(info).is_none() {
-                    continue;
-                }
-
-                let (cumulative, is_total) = if let Some(total) = info.get("total_token_usage") {
-                    (parse_cumulative_tokens(total), true)
-                } else if let Some(last) = info.get("last_token_usage") {
-                    (parse_cumulative_tokens(last), false)
-                } else {
-                    continue;
-                };
-                let Some(cumulative) = cumulative else {
-                    continue;
-                };
-                let delta = if is_total {
-                    let delta = compute_delta(&prev_total, &cumulative);
-                    prev_total = Some(cumulative);
-                    delta
-                } else {
-                    DeltaTokens {
-                        input: cumulative.input as u32,
-                        cached_input: cumulative.cached_input as u32,
-                        output: cumulative.output as u32,
-                    }
-                };
-                let delta = DeltaTokens {
-                    cached_input: delta.cached_input.min(delta.input),
-                    ..delta
-                };
-                if !delta.is_zero() {
-                    has_billable_tokens = true;
-                }
+        if event_type == "event_msg" {
+            let Some(payload) = parsed.payload else {
+                continue;
+            };
+            if payload.kind.as_deref() != Some("token_count") {
+                continue;
             }
-            _ => {}
+            let Some(info) = payload.info.as_ref().filter(|info| !info.is_null()) else {
+                continue;
+            };
+            if parse_token_signature(info).is_none() {
+                continue;
+            }
+
+            let (cumulative, is_total) = if let Some(total) = info.get("total_token_usage") {
+                (parse_cumulative_tokens(total), true)
+            } else if let Some(last) = info.get("last_token_usage") {
+                (parse_cumulative_tokens(last), false)
+            } else {
+                continue;
+            };
+            let Some(cumulative) = cumulative else {
+                continue;
+            };
+            let delta = if is_total {
+                let delta = compute_delta(&prev_total, &cumulative);
+                prev_total = Some(cumulative);
+                delta
+            } else {
+                DeltaTokens {
+                    input: cumulative.input as u32,
+                    cached_input: cumulative.cached_input as u32,
+                    output: cumulative.output as u32,
+                }
+            };
+            let delta = DeltaTokens {
+                cached_input: delta.cached_input.min(delta.input),
+                ..delta
+            };
+            if !delta.is_zero() {
+                has_billable_tokens = true;
+            }
         }
     }
 
@@ -906,6 +933,199 @@ impl_field_key!(ParentPayloadField, "父 rollout 行的 payload 键", {
     "type" => Type,
     "info" => Info,
 });
+
+enum CodexSyncPayloadField {
+    Type,
+    Model,
+    Info,
+    Other,
+}
+
+impl_field_key!(CodexSyncPayloadField, "Codex sync 行的 payload 键", {
+    "type" => Type,
+    "model" => Model,
+    "info" => Info,
+});
+
+/// 窄化同步 `payload`：比 `ParentPayload` 多捕获 `payload.model`（供 `turn_context` / `event_msg` 回退）。
+#[derive(Default)]
+struct CodexSyncPayload<'de> {
+    kind: Option<Cow<'de, str>>,
+    model: Option<Cow<'de, str>>,
+    info: Option<serde_json::Value>,
+}
+
+struct CodexSyncPayloadVisitor;
+
+impl<'de> Visitor<'de> for CodexSyncPayloadVisitor {
+    type Value = CodexSyncPayload<'de>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("任意 JSON 值")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut payload = CodexSyncPayload::default();
+        while let Some(field) = map.next_key::<CodexSyncPayloadField>()? {
+            match field {
+                CodexSyncPayloadField::Type => {
+                    payload.kind = map.next_value::<MaybeStr<'de>>()?.0;
+                }
+                CodexSyncPayloadField::Model => {
+                    payload.model = map.next_value::<MaybeStr<'de>>()?.0;
+                }
+                CodexSyncPayloadField::Info => {
+                    payload.info = Some(map.next_value::<serde_json::Value>()?);
+                }
+                CodexSyncPayloadField::Other => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(payload)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(CodexSyncPayload::default())
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(CodexSyncPayload::default())
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(CodexSyncPayload::default())
+    }
+
+    fn visit_i128<E>(self, _value: i128) -> Result<Self::Value, E> {
+        Ok(CodexSyncPayload::default())
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(CodexSyncPayload::default())
+    }
+
+    fn visit_u128<E>(self, _value: u128) -> Result<Self::Value, E> {
+        Ok(CodexSyncPayload::default())
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(CodexSyncPayload::default())
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(CodexSyncPayload::default())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(CodexSyncPayload::default())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(CodexSyncPayload::default())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for CodexSyncPayload<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(CodexSyncPayloadVisitor)
+    }
+}
+
+/// 主同步扫描的窄化顶层行，复用 `ParentLineField` 与 `MaybeStr` 处理重复键/非字符串。
+#[derive(Default)]
+struct CodexSyncLine<'de> {
+    timestamp: Option<Cow<'de, str>>,
+    kind: Option<Cow<'de, str>>,
+    payload: Option<CodexSyncPayload<'de>>,
+}
+
+struct CodexSyncLineVisitor;
+
+impl<'de> Visitor<'de> for CodexSyncLineVisitor {
+    type Value = CodexSyncLine<'de>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("任意 JSON 值")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut line = CodexSyncLine::default();
+        while let Some(field) = map.next_key::<ParentLineField>()? {
+            match field {
+                ParentLineField::Timestamp => {
+                    line.timestamp = map.next_value::<MaybeStr<'de>>()?.0;
+                }
+                ParentLineField::Type => {
+                    line.kind = map.next_value::<MaybeStr<'de>>()?.0;
+                }
+                ParentLineField::Payload => {
+                    line.payload = Some(map.next_value::<CodexSyncPayload<'de>>()?);
+                }
+                ParentLineField::Other => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(line)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(CodexSyncLine::default())
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(CodexSyncLine::default())
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(CodexSyncLine::default())
+    }
+
+    fn visit_i128<E>(self, _value: i128) -> Result<Self::Value, E> {
+        Ok(CodexSyncLine::default())
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(CodexSyncLine::default())
+    }
+
+    fn visit_u128<E>(self, _value: u128) -> Result<Self::Value, E> {
+        Ok(CodexSyncLine::default())
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(CodexSyncLine::default())
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(CodexSyncLine::default())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(CodexSyncLine::default())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(CodexSyncLine::default())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for CodexSyncLine<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(CodexSyncLineVisitor)
+    }
+}
 
 /// 父 rollout 行的 `payload` 子树
 ///
@@ -1389,6 +1609,7 @@ pub fn sync_codex_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
 
     // 本次同步周期共享的定价缓存，避免每条消息重复查 model_pricing 表。
     let mut pricing_cache = PricingCache::new();
+    let mut sync_state_cache = CodexSyncStateCache::load(db)?;
 
     // sidecar 字节续传提示：打不开时优雅降级为全文件重放路径。
     let resume_store = ScanCacheStore::open()
@@ -1411,6 +1632,7 @@ pub fn sync_codex_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
             *file_mtime,
             &rollout_index,
             &mut pricing_cache,
+            &mut sync_state_cache,
             resume_store.as_ref(),
             &resume_hints,
         ) {
@@ -1533,6 +1755,7 @@ fn sync_single_codex_file(
     _file_mtime: i64,
     rollout_index: &RolloutIndex,
     pricing_cache: &mut PricingCache,
+    sync_state_cache: &mut CodexSyncStateCache,
     resume: Option<&ScanCacheStore>,
     resume_hints: &HashMap<String, SyncResumeHint>,
 ) -> Result<CodexFileSyncResult, AppError> {
@@ -1544,7 +1767,7 @@ fn sync_single_codex_file(
     // and processing cannot be skipped.
     let file_modified = metadata_modified_nanos(&metadata);
     let file_size = metadata.len();
-    let (last_modified, last_offset) = get_codex_sync_state(db, file_path)?;
+    let (last_modified, last_offset) = resolve_codex_sync_state(db, file_path, sync_state_cache)?;
     let hint = resume_hints.get(&file_path_str).cloned();
 
     if file_modified <= last_modified
@@ -1685,52 +1908,50 @@ fn sync_single_codex_file(
             // 快速过滤：在 JSON 反序列化前跳过无关行
             let is_event_msg = line.contains("\"event_msg\"");
             let is_turn_context = line.contains("\"turn_context\"");
-            let is_session_meta = line.contains("\"session_meta\"");
 
-            if !is_event_msg && !is_turn_context && !is_session_meta {
+            if !is_event_msg && !is_turn_context {
                 return;
             }
             if is_event_msg && !line.contains("\"token_count\"") {
                 return;
             }
 
-            let value: serde_json::Value = match serde_json::from_str(line) {
+            let parsed: CodexSyncLine<'_> = match serde_json::from_str(line) {
                 Ok(v) => v,
                 Err(_) => return,
             };
 
-            let event_type = match value.get("type").and_then(|t| t.as_str()) {
-                Some(t) => t,
-                None => return,
+            let Some(event_type) = parsed.kind.as_deref() else {
+                return;
             };
 
             match event_type {
                 "turn_context" => {
-                    if let Some(payload) = value.get("payload") {
+                    if let Some(payload) = parsed.payload {
                         // model 可能在 payload.model 或 payload.info.model
-                        if let Some(model) = payload
-                            .get("model")
-                            .or_else(|| payload.get("info").and_then(|info| info.get("model")))
-                            .and_then(|v| v.as_str())
-                        {
+                        if let Some(model) = payload.model.as_deref().or_else(|| {
+                            payload
+                                .info
+                                .as_ref()
+                                .and_then(|info| info.get("model"))
+                                .and_then(|v| v.as_str())
+                        }) {
                             state.current_model = normalize_codex_model(model);
                         }
                     }
                 }
                 "event_msg" => {
-                    let payload = match value.get("payload") {
-                        Some(p) => p,
-                        None => return,
+                    let Some(payload) = parsed.payload else {
+                        return;
                     };
 
                     // 只处理 token_count 类型
-                    if payload.get("type").and_then(|t| t.as_str()) != Some("token_count") {
+                    if payload.kind.as_deref() != Some("token_count") {
                         return;
                     }
 
-                    let info = match payload.get("info") {
-                        Some(i) if !i.is_null() => i,
-                        _ => return, // 跳过 info 为 null 的首个事件
+                    let Some(info) = payload.info.as_ref().filter(|i| !i.is_null()) else {
+                        return; // 跳过 info 为 null 的首个事件
                     };
                     let Some(signature) = parse_token_signature(info) else {
                         return;
@@ -1746,8 +1967,8 @@ fn sync_single_codex_file(
                     if let Some(model) = info
                         .get("model")
                         .or_else(|| info.get("model_name"))
-                        .or_else(|| payload.get("model"))
                         .and_then(|v| v.as_str())
+                        .or(payload.model.as_deref())
                     {
                         state.current_model = normalize_codex_model(model);
                     }
@@ -1815,8 +2036,7 @@ fn sync_single_codex_file(
 
                     // 在入队处（解析附近）就定死 created_at：缺失/非法 timestamp
                     // 回退 now()，避免两阶段写库时才取 now() 造成退化输入时间戳后移。
-                    let created_at =
-                        resolve_codex_created_at(value.get("timestamp").and_then(|v| v.as_str()));
+                    let created_at = resolve_codex_created_at(parsed.timestamp.as_deref());
 
                     pending.push(PendingCodexEntry {
                         request_id,
@@ -2173,12 +2393,14 @@ mod tests {
             .unwrap_or(0);
         let rollout_index = build_rollout_index(&files);
         let mut pricing_cache = PricingCache::new();
+        let mut sync_state_cache = CodexSyncStateCache::load(db)?;
         sync_single_codex_file(
             db,
             file,
             file_modified,
             &rollout_index,
             &mut pricing_cache,
+            &mut sync_state_cache,
             None,
             &HashMap::new(),
         )
@@ -2438,12 +2660,14 @@ mod tests {
         ];
         let rollout_index = build_rollout_index(&files);
         let mut pricing_cache = PricingCache::new();
+        let mut sync_state_cache = CodexSyncStateCache::load(&db)?;
         let first = sync_single_codex_file(
             &db,
             &child,
             files[1].1,
             &rollout_index,
             &mut pricing_cache,
+            &mut sync_state_cache,
             Some(&resume_store),
             &HashMap::new(),
         )?;
@@ -2480,12 +2704,14 @@ mod tests {
 
         let child_mtime = metadata_modified_nanos(&fs::metadata(&child).unwrap());
         let hints = resume_store.load_all_sync_resume()?;
+        let mut sync_state_cache = CodexSyncStateCache::load(&db)?;
         let second = sync_single_codex_file(
             &db,
             &child,
             child_mtime,
             &rollout_index,
             &mut pricing_cache,
+            &mut sync_state_cache,
             Some(&resume_store),
             &hints,
         )?;
@@ -4465,5 +4691,83 @@ mod tests {
             "[bench] 单次冷解析：新实现 {cold:?}，参考实现 {reference_single:?}，加速 {:.1}x",
             reference_single.as_secs_f64() / cold.as_secs_f64().max(f64::MIN_POSITIVE)
         );
+    }
+
+    #[test]
+    fn codex_sync_state_cache_inherits_archived_basename_by_highest_offset_and_mtime(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        update_sync_state(
+            &db,
+            "/tmp/codex/sessions/2026/07/09/rollout-abc.jsonl",
+            100,
+            10,
+        )?;
+        update_sync_state(
+            &db,
+            "/tmp/codex/sessions/2026/07/10/rollout-abc.jsonl",
+            200,
+            25,
+        )?;
+        update_sync_state(&db, "/tmp/codex/archived_sessions/other.jsonl", 999, 99)?;
+
+        let mut cache = CodexSyncStateCache::load(&db)?;
+        let archived = PathBuf::from("/tmp/codex/archived_sessions/rollout-abc.jsonl");
+        let inherited = resolve_codex_sync_state(&db, &archived, &mut cache)?;
+        assert_eq!(inherited, (200, 25));
+        assert_eq!(
+            get_sync_state(&db, archived.to_string_lossy().as_ref())?,
+            (200, 25)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_narrow_sync_line_skips_large_ignored_fields_and_preserves_tokens() {
+        let filler = "x".repeat(4096);
+        let turn_ctx = serde_json::json!({
+            "type": "turn_context",
+            "timestamp": "2026-07-10T03:00:00Z",
+            "payload": {
+                "model": "gpt-5.4",
+                "instructions": filler,
+                "tools": [{"name": "bash", "description": filler}]
+            }
+        })
+        .to_string();
+        let parsed_ctx: CodexSyncLine<'_> = serde_json::from_str(&turn_ctx).unwrap();
+        assert_eq!(parsed_ctx.kind.as_deref(), Some("turn_context"));
+        assert_eq!(
+            parsed_ctx.payload.as_ref().and_then(|p| p.model.as_deref()),
+            Some("gpt-5.4")
+        );
+
+        let token_line = serde_json::json!({
+            "type": "event_msg",
+            "timestamp": "2026-07-10T03:00:01Z",
+            "extra_blob": filler,
+            "payload": {
+                "type": "token_count",
+                "debug_trace": filler,
+                "info": {
+                    "model_name": "gpt-5.4",
+                    "total_token_usage": {
+                        "input_tokens": 120,
+                        "cached_input_tokens": 20,
+                        "output_tokens": 30
+                    }
+                }
+            }
+        })
+        .to_string();
+        let parsed_tok: CodexSyncLine<'_> = serde_json::from_str(&token_line).unwrap();
+        assert_eq!(parsed_tok.kind.as_deref(), Some("event_msg"));
+        let info = parsed_tok
+            .payload
+            .as_ref()
+            .and_then(|p| p.info.as_ref())
+            .expect("info present");
+        let cum = parse_cumulative_tokens(info.get("total_token_usage").unwrap()).unwrap();
+        assert_eq!((cum.input, cum.cached_input, cum.output), (120, 20, 30));
     }
 }

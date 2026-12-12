@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-use crate::app_config::{AppType, McpConfig, MultiAppConfig};
+use crate::app_config::{AppType, McpConfig, McpServer, MultiAppConfig};
 use crate::error::AppError;
 
 /// 基础校验：允许 stdio/http/sse；或省略 type（视为 stdio）。对应必填字段存在
@@ -343,21 +343,16 @@ pub fn sync_enabled_to_claude(config: &MultiAppConfig) -> Result<(), AppError> {
     crate::claude_mcp::set_mcp_servers_map(&enabled)
 }
 
-/// 从 ~/.claude.json 导入 mcpServers 到统一结构（v3.7.0+）
-/// 已存在的服务器将启用 Claude 应用，不覆盖其他字段和应用状态
-pub fn import_from_claude(config: &mut MultiAppConfig) -> Result<usize, AppError> {
+fn import_json_mcp_entries<'a, I>(
+    config: &mut MultiAppConfig,
+    app_type: AppType,
+    entries: I,
+) -> usize
+where
+    I: IntoIterator<Item = (&'a String, Value)>,
+{
     use crate::app_config::{McpApps, McpServer};
 
-    let text_opt = crate::claude_mcp::read_mcp_json()?;
-    let Some(text) = text_opt else { return Ok(0) };
-
-    let v: Value = serde_json::from_str(&text)
-        .map_err(|e| AppError::McpValidation(format!("解析 ~/.claude.json 失败: {e}")))?;
-    let Some(map) = v.get("mcpServers").and_then(|x| x.as_object()) else {
-        return Ok(0);
-    };
-
-    // 确保新结构存在
     if config.mcp.servers.is_none() {
         config.mcp.servers = Some(HashMap::new());
     }
@@ -365,37 +360,39 @@ pub fn import_from_claude(config: &mut MultiAppConfig) -> Result<usize, AppError
 
     let mut changed = 0;
     let mut errors = Vec::new();
+    let app_label = match app_type {
+        AppType::Claude => "Claude",
+        AppType::Gemini => "Gemini",
+        AppType::OpenCode => "OpenCode",
+        AppType::Codex => "Codex",
+        AppType::Hermes => "Hermes",
+        AppType::Agy => "Antigravity",
+        _ => app_type.as_str(),
+    };
 
-    for (id, spec) in map.iter() {
-        // 校验：单项失败不中止，收集错误继续处理
-        if let Err(e) = validate_server_spec(spec) {
+    for (id, spec) in entries {
+        if let Err(e) = validate_server_spec(&spec) {
             log::warn!("跳过无效 MCP 服务器 '{id}': {e}");
             errors.push(format!("{id}: {e}"));
             continue;
         }
 
         if let Some(existing) = servers.get_mut(id.as_str()) {
-            // 已存在：仅启用 Claude 应用
-            if !existing.apps.claude {
-                existing.apps.claude = true;
+            if !existing.apps.is_enabled_for(&app_type) {
+                existing.apps.set_enabled_for(&app_type, true);
                 changed += 1;
-                log::info!("MCP 服务器 '{id}' 已启用 Claude 应用");
+                log::info!("MCP 服务器 '{id}' 已启用 {app_label} 应用");
             }
         } else {
-            // 新建服务器：默认仅启用 Claude
+            let mut apps = McpApps::default();
+            apps.set_enabled_for(&app_type, true);
             servers.insert(
                 id.clone(),
                 McpServer {
                     id: id.clone(),
                     name: id.clone(),
-                    server: spec.clone(),
-                    apps: McpApps {
-                        claude: true,
-                        codex: false,
-                        gemini: false,
-                        opencode: false,
-                        hermes: false,
-                    },
+                    server: spec,
+                    apps,
                     description: None,
                     homepage: None,
                     docs: None,
@@ -403,7 +400,7 @@ pub fn import_from_claude(config: &mut MultiAppConfig) -> Result<usize, AppError
                 },
             );
             changed += 1;
-            log::info!("导入新 MCP 服务器 '{id}'");
+            log::info!("导入新 {app_label} MCP 服务器 '{id}'");
         }
     }
 
@@ -411,7 +408,27 @@ pub fn import_from_claude(config: &mut MultiAppConfig) -> Result<usize, AppError
         log::warn!("导入完成，但有 {} 项失败: {:?}", errors.len(), errors);
     }
 
-    Ok(changed)
+    changed
+}
+
+/// 从 ~/.claude.json 导入 mcpServers 到统一结构（v3.7.0+）
+/// 已存在的服务器将启用 Claude 应用，不覆盖其他字段和应用状态
+pub fn import_from_claude(config: &mut MultiAppConfig) -> Result<usize, AppError> {
+    let Some(text) = crate::claude_mcp::read_mcp_json()? else {
+        return Ok(0);
+    };
+
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|e| AppError::McpValidation(format!("解析 ~/.claude.json 失败: {e}")))?;
+    let Some(map) = v.get("mcpServers").and_then(|x| x.as_object()) else {
+        return Ok(0);
+    };
+
+    Ok(import_json_mcp_entries(
+        config,
+        AppType::Claude,
+        map.iter().map(|(id, spec)| (id, spec.clone())),
+    ))
 }
 
 /// 从 ~/.codex/config.toml 导入 MCP 到统一结构（v3.7.0+）
@@ -623,6 +640,7 @@ pub fn import_from_codex(config: &mut MultiAppConfig) -> Result<usize, AppError>
                             gemini: false,
                             opencode: false,
                             hermes: false,
+                            agy: false,
                         },
                         description: None,
                         homepage: None,
@@ -741,68 +759,15 @@ pub fn sync_enabled_to_gemini(config: &MultiAppConfig) -> Result<(), AppError> {
 /// 从 ~/.gemini/settings.json 导入 mcpServers 到统一结构（v3.7.0+）
 /// 已存在的服务器将启用 Gemini 应用，不覆盖其他字段和应用状态
 pub fn import_from_gemini(config: &mut MultiAppConfig) -> Result<usize, AppError> {
-    use crate::app_config::{McpApps, McpServer};
-
     let map = crate::gemini_mcp::read_mcp_servers_map()?;
     if map.is_empty() {
         return Ok(0);
     }
-
-    // 确保新结构存在
-    if config.mcp.servers.is_none() {
-        config.mcp.servers = Some(HashMap::new());
-    }
-    let servers = config.mcp.servers.as_mut().unwrap();
-
-    let mut changed = 0;
-    let mut errors = Vec::new();
-
-    for (id, spec) in map.iter() {
-        // 校验：单项失败不中止，收集错误继续处理
-        if let Err(e) = validate_server_spec(spec) {
-            log::warn!("跳过无效 MCP 服务器 '{id}': {e}");
-            errors.push(format!("{id}: {e}"));
-            continue;
-        }
-
-        if let Some(existing) = servers.get_mut(id) {
-            // 已存在：仅启用 Gemini 应用
-            if !existing.apps.gemini {
-                existing.apps.gemini = true;
-                changed += 1;
-                log::info!("MCP 服务器 '{id}' 已启用 Gemini 应用");
-            }
-        } else {
-            // 新建服务器：默认仅启用 Gemini
-            servers.insert(
-                id.clone(),
-                McpServer {
-                    id: id.clone(),
-                    name: id.clone(),
-                    server: spec.clone(),
-                    apps: McpApps {
-                        claude: false,
-                        codex: false,
-                        gemini: true,
-                        opencode: false,
-                        hermes: false,
-                    },
-                    description: None,
-                    homepage: None,
-                    docs: None,
-                    tags: Vec::new(),
-                },
-            );
-            changed += 1;
-            log::info!("导入新 MCP 服务器 '{id}'");
-        }
-    }
-
-    if !errors.is_empty() {
-        log::warn!("导入完成，但有 {} 项失败: {:?}", errors.len(), errors);
-    }
-
-    Ok(changed)
+    Ok(import_json_mcp_entries(
+        config,
+        AppType::Gemini,
+        map.iter().map(|(id, spec)| (id, spec.clone())),
+    ))
 }
 
 /// OpenCode MCP: CC Switch 统一格式 → OpenCode 格式
@@ -882,7 +847,8 @@ fn convert_from_opencode_mcp_spec(spec: &Value) -> Result<Value, AppError> {
             }
         }
         "remote" => {
-            result.insert("type".into(), json!("sse"));
+            // OpenCode connects to remote servers over Streamable HTTP
+            result.insert("type".into(), json!("http"));
             if let Some(url) = obj.get("url") {
                 result.insert("url".into(), url.clone());
             }
@@ -905,72 +871,31 @@ fn convert_from_opencode_mcp_spec(spec: &Value) -> Result<Value, AppError> {
 
 /// 从 ~/.config/opencode/opencode.json 导入 MCP 到统一结构
 pub fn import_from_opencode(config: &mut MultiAppConfig) -> Result<usize, AppError> {
-    use crate::app_config::{McpApps, McpServer};
-
     let map = crate::opencode_config::get_mcp_servers()?;
     if map.is_empty() {
         return Ok(0);
     }
 
-    if config.mcp.servers.is_none() {
-        config.mcp.servers = Some(HashMap::new());
-    }
-    let servers = config.mcp.servers.as_mut().unwrap();
-
-    let mut changed = 0;
-    let mut errors = Vec::new();
-
-    for (id, spec) in map.iter() {
-        let unified = match convert_from_opencode_mcp_spec(spec) {
-            Ok(spec) => spec,
+    let mut converted = Vec::with_capacity(map.len());
+    let mut convert_errors = Vec::new();
+    for (id, spec) in &map {
+        match convert_from_opencode_mcp_spec(spec) {
+            Ok(unified) => converted.push((id, unified)),
             Err(err) => {
                 log::warn!("跳过无效 OpenCode MCP 服务器 '{id}': {err}");
-                errors.push(format!("{id}: {err}"));
-                continue;
+                convert_errors.push(format!("{id}: {err}"));
             }
-        };
-
-        if let Err(err) = validate_server_spec(&unified) {
-            log::warn!("跳过无效 MCP 服务器 '{id}': {err}");
-            errors.push(format!("{id}: {err}"));
-            continue;
-        }
-
-        if let Some(existing) = servers.get_mut(id) {
-            if !existing.apps.opencode {
-                existing.apps.opencode = true;
-                changed += 1;
-                log::info!("MCP 服务器 '{id}' 已启用 OpenCode 应用");
-            }
-        } else {
-            servers.insert(
-                id.clone(),
-                McpServer {
-                    id: id.clone(),
-                    name: id.clone(),
-                    server: unified,
-                    apps: McpApps {
-                        claude: false,
-                        codex: false,
-                        gemini: false,
-                        opencode: true,
-                        hermes: false,
-                    },
-                    description: None,
-                    homepage: None,
-                    docs: None,
-                    tags: Vec::new(),
-                },
-            );
-            changed += 1;
-            log::info!("导入新 OpenCode MCP 服务器 '{id}'");
         }
     }
 
-    if !errors.is_empty() {
-        log::warn!("导入完成，但有 {} 项失败: {:?}", errors.len(), errors);
+    let changed = import_json_mcp_entries(config, AppType::OpenCode, converted);
+    if !convert_errors.is_empty() {
+        log::warn!(
+            "OpenCode MCP 转换存在 {} 项失败: {:?}",
+            convert_errors.len(),
+            convert_errors
+        );
     }
-
     Ok(changed)
 }
 
@@ -1532,7 +1457,13 @@ fn convert_from_hermes_mcp_spec(id: &str, spec: &Value) -> Result<Value, AppErro
             }
         }
     } else if obj.contains_key("url") {
-        result.insert("type".into(), json!("sse"));
+        // Hermes speaks Streamable HTTP to a url unless the entry pins `transport: sse`
+        let typ = if obj.get("transport").and_then(|v| v.as_str()) == Some("sse") {
+            "sse"
+        } else {
+            "http"
+        };
+        result.insert("type".into(), json!(typ));
 
         if let Some(url) = obj.get("url") {
             result.insert("url".into(), url.clone());
@@ -1549,6 +1480,27 @@ fn convert_from_hermes_mcp_spec(id: &str, spec: &Value) -> Result<Value, AppErro
     }
 
     Ok(Value::Object(result))
+}
+
+fn spec_transport_type(spec: &Value) -> &str {
+    spec.get("type").and_then(|v| v.as_str()).unwrap_or("stdio")
+}
+
+/// Merge `hermes_spec`, converted from `server_spec`, into the existing Hermes entry.
+///
+/// `transport: sse` makes Hermes use SSE without falling back to Streamable HTTP, so it is kept
+/// while the server stays SSE but never added: rows stored as `sse` by earlier importers came
+/// from plain `url` entries that Hermes reaches over Streamable HTTP.
+fn merge_into_existing_entry(existing: &Value, hermes_spec: &Value, server_spec: &Value) -> Value {
+    let mut merged = merge_hermes_spec(existing, hermes_spec);
+    if spec_transport_type(server_spec) == "sse"
+        && existing.get("transport").and_then(|v| v.as_str()) == Some("sse")
+    {
+        if let Some(obj) = merged.as_object_mut() {
+            obj.insert("transport".into(), json!("sse"));
+        }
+    }
+    merged
 }
 
 /// Merge: core fields come from `new_spec`, Hermes-specific fields are
@@ -1598,7 +1550,7 @@ pub fn sync_single_server_to_hermes(
 
         let merged_json = if let Some(existing_yaml) = servers.get(&id_yaml) {
             let existing_json = crate::hermes_config::yaml_to_json(existing_yaml)?;
-            merge_hermes_spec(&existing_json, &hermes_spec)
+            merge_into_existing_entry(&existing_json, &hermes_spec, server_spec)
         } else {
             hermes_spec.clone()
         };
@@ -1621,6 +1573,162 @@ pub fn remove_server_from_hermes(id: &str) -> Result<(), AppError> {
     let id_owned = id.to_string();
     crate::hermes_config::update_mcp_servers_yaml(|servers| {
         servers.remove(serde_yaml::Value::String(id_owned.clone()));
+        Ok(())
+    })
+}
+
+pub fn sync_servers_to_claude(servers: &HashMap<String, McpServer>) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::Claude) {
+        return Ok(());
+    }
+    let current = crate::claude_mcp::read_mcp_servers_map()?;
+    let mut updated = current.clone();
+    for server in servers.values() {
+        if server.apps.is_enabled_for(&AppType::Claude) {
+            updated.insert(server.id.clone(), server.server.clone());
+        } else {
+            updated.remove(&server.id);
+        }
+    }
+    if updated == current {
+        return Ok(());
+    }
+    crate::claude_mcp::set_mcp_servers_map(&updated)
+}
+
+pub fn sync_servers_to_gemini(servers: &HashMap<String, McpServer>) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::Gemini) {
+        return Ok(());
+    }
+    let current = crate::gemini_mcp::read_mcp_servers_map()?;
+    let mut updated = current.clone();
+    for server in servers.values() {
+        if server.apps.is_enabled_for(&AppType::Gemini) {
+            updated.insert(server.id.clone(), server.server.clone());
+        } else {
+            updated.remove(&server.id);
+        }
+    }
+    if updated == current {
+        return Ok(());
+    }
+    crate::gemini_mcp::set_mcp_servers_map(&updated)
+}
+
+pub fn sync_servers_to_codex(servers: &HashMap<String, McpServer>) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::Codex) {
+        return Ok(());
+    }
+    let config_path = crate::codex_config::get_codex_config_path();
+    let has_enabled = servers
+        .values()
+        .any(|server| server.apps.is_enabled_for(&AppType::Codex));
+    let original_content = if config_path.exists() {
+        Some(std::fs::read_to_string(&config_path).map_err(|e| AppError::io(&config_path, e))?)
+    } else {
+        if !has_enabled {
+            return Ok(());
+        }
+        None
+    };
+
+    let mut doc = match original_content.as_deref() {
+        Some(content) => match content.parse::<toml_edit::DocumentMut>() {
+            Ok(doc) => doc,
+            Err(e) => {
+                if has_enabled {
+                    return Err(AppError::McpValidation(format!(
+                        "解析 config.toml 失败: {e}"
+                    )));
+                }
+                log::warn!("解析 Codex config.toml 失败: {e}，跳过删除操作");
+                return Ok(());
+            }
+        },
+        None => toml_edit::DocumentMut::new(),
+    };
+
+    if has_enabled {
+        if let Some(mcp_item) = doc.get_mut("mcp") {
+            if let Some(tbl) = mcp_item.as_table_like_mut() {
+                if tbl.contains_key("servers") {
+                    log::warn!(
+                        "检测到错误的 MCP 格式 [mcp.servers]，正在清理并迁移到 [mcp_servers]"
+                    );
+                    tbl.remove("servers");
+                }
+            }
+        }
+    }
+
+    for server in servers.values() {
+        if server.apps.is_enabled_for(&AppType::Codex) {
+            let toml_table = json_server_to_toml_table(&server.server)?;
+            upsert_mcp_server_table(&mut doc, &server.id, toml_table)?;
+        } else {
+            remove_mcp_server_from_doc(&mut doc, &server.id);
+        }
+    }
+
+    let new_text = doc.to_string();
+    if original_content.as_deref() == Some(new_text.as_str()) {
+        return Ok(());
+    }
+    crate::config::write_text_file(&config_path, &new_text)?;
+    Ok(())
+}
+
+pub fn sync_servers_to_opencode(servers: &HashMap<String, McpServer>) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::OpenCode) {
+        return Ok(());
+    }
+    let mut updates = Vec::new();
+    let mut removals = Vec::new();
+    for server in servers.values() {
+        if server.apps.is_enabled_for(&AppType::OpenCode) {
+            let spec = convert_to_opencode_mcp_spec(&server.server)?;
+            updates.push((server.id.as_str(), spec));
+        } else {
+            removals.push(server.id.as_str());
+        }
+    }
+    crate::opencode_config::sync_mcp_servers_batch(&updates, &removals)
+}
+
+pub fn sync_servers_to_hermes(servers: &HashMap<String, McpServer>) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::Hermes) {
+        return Ok(());
+    }
+    if !should_sync_hermes_mcp() {
+        return Ok(());
+    }
+
+    let mut prepared_updates = Vec::new();
+    let mut removals = Vec::new();
+    for server in servers.values() {
+        if server.apps.is_enabled_for(&AppType::Hermes) {
+            let hermes_spec = convert_to_hermes_mcp_spec(&server.server)?;
+            prepared_updates.push((server.id.as_str(), hermes_spec, &server.server));
+        } else {
+            removals.push(server.id.as_str());
+        }
+    }
+
+    crate::hermes_config::update_mcp_servers_yaml(|yaml_servers| {
+        for (id, hermes_spec, unified_spec) in &prepared_updates {
+            let id_yaml = serde_yaml::Value::String((*id).to_string());
+            let merged_json = if let Some(existing_yaml) = yaml_servers.get(&id_yaml) {
+                let existing_json = crate::hermes_config::yaml_to_json(existing_yaml)?;
+                merge_into_existing_entry(&existing_json, hermes_spec, unified_spec)
+            } else {
+                hermes_spec.clone()
+            };
+            let merged_yaml_value = crate::hermes_config::json_to_yaml(&merged_json)?;
+            yaml_servers.insert(id_yaml, merged_yaml_value);
+        }
+        for id in &removals {
+            yaml_servers.remove(serde_yaml::Value::String((*id).to_string()));
+        }
         Ok(())
     })
 }
@@ -1695,6 +1803,7 @@ pub fn import_from_hermes(config: &mut MultiAppConfig) -> Result<usize, AppError
                         gemini: false,
                         opencode: false,
                         hermes: true,
+                        agy: false,
                     },
                     description: None,
                     homepage: None,
@@ -1713,6 +1822,238 @@ pub fn import_from_hermes(config: &mut MultiAppConfig) -> Result<usize, AppError
             errors.len(),
             errors
         );
+    }
+
+    Ok(changed)
+}
+
+// ============================================================================
+// Antigravity MCP sync / remove / import (`~/.gemini/config/mcp_config.json`)
+// ============================================================================
+
+const AGY_MCP_TRANSPORT_FIELDS: [&str; 6] = ["command", "args", "env", "url", "headers", "type"];
+
+fn agy_mcp_config_path() -> std::path::PathBuf {
+    crate::agy_config::customizations_dir().join("mcp_config.json")
+}
+
+fn read_agy_mcp_doc(path: &std::path::Path) -> Result<Value, AppError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({ "mcpServers": {} }))
+        }
+        Err(e) => return Err(AppError::io(path, e)),
+    };
+    // Antigravity may create an empty 0-byte mcp_config.json on first run.
+    if text.trim().is_empty() {
+        return Ok(json!({ "mcpServers": {} }));
+    }
+    let value: Value = serde_json::from_str(&text).map_err(|e| AppError::json(path, e))?;
+    if !value.is_object() || value.get("mcpServers").is_some_and(|v| !v.is_object()) {
+        return Err(AppError::Config(
+            "Antigravity mcp_config.json must be a JSON object with an object `mcpServers` field"
+                .to_string(),
+        ));
+    }
+    Ok(value)
+}
+
+fn agy_unified_spec(native: &Value) -> Value {
+    let mut spec = native.clone();
+    if let Some(url) = spec.get("serverUrl").cloned() {
+        if spec.get("url").is_none() {
+            spec["url"] = url;
+        }
+        if let Some(obj) = spec.as_object_mut() {
+            obj.remove("serverUrl");
+        }
+    }
+    if spec["type"] == "streamable-http"
+        || (spec.is_object() && spec.get("type").is_none() && spec.get("url").is_some())
+    {
+        spec["type"] = json!("http");
+    } else if spec.is_object() && spec.get("type").is_none() && spec.get("command").is_some() {
+        spec["type"] = json!("stdio");
+    }
+    spec
+}
+
+#[derive(Clone, Copy)]
+enum AgyMcpChange<'a> {
+    Upsert(&'a Value),
+    Remove,
+}
+
+pub(crate) fn validate_agy_mcp_entry(spec: &Value) -> Result<(), AppError> {
+    if spec.get("type").and_then(Value::as_str) == Some("sse") {
+        return Err(AppError::McpValidation(
+            "Antigravity supports stdio and streamable HTTP, not SSE".to_string(),
+        ));
+    }
+    let unified = agy_unified_spec(spec);
+    validate_server_spec(&unified)
+}
+
+fn apply_agy_mcp_entry(
+    servers: &mut serde_json::Map<String, Value>,
+    id: &str,
+    change: AgyMcpChange<'_>,
+) -> Result<(), AppError> {
+    match change {
+        AgyMcpChange::Upsert(spec) => {
+            validate_agy_mcp_entry(spec)?;
+            let unified = agy_unified_spec(spec);
+            let mut merged = servers.get(id).cloned().unwrap_or_else(|| json!({}));
+            let object = merged
+                .as_object_mut()
+                .ok_or_else(|| AppError::Config(format!("Invalid Antigravity MCP entry '{id}'")))?;
+            for field in AGY_MCP_TRANSPORT_FIELDS {
+                object.remove(field);
+            }
+            if let Some(unified_obj) = unified.as_object() {
+                object.extend(unified_obj.clone());
+            }
+            object.remove("enabled");
+            object.remove("serverUrl");
+            object.remove("type");
+            object.insert("disabled".into(), json!(false));
+            servers.insert(id.to_string(), merged);
+        }
+        AgyMcpChange::Remove => {
+            servers.remove(id);
+        }
+    }
+    Ok(())
+}
+
+fn write_agy_mcp_doc(path: &std::path::Path, document: &Value) -> Result<(), AppError> {
+    let serialized = serde_json::to_string_pretty(document)
+        .map_err(|e| AppError::Config(format!("Failed to serialize Antigravity MCP JSON: {e}")))?;
+    crate::config::atomic_write_private(path, serialized.as_bytes())
+}
+
+pub fn sync_single_server_to_agy(
+    _config: &MultiAppConfig,
+    id: &str,
+    server_spec: &Value,
+) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::Agy) {
+        return Ok(());
+    }
+    let path = agy_mcp_config_path();
+    let mut document = read_agy_mcp_doc(&path)?;
+    if document.get("mcpServers").is_none() {
+        document["mcpServers"] = json!({});
+    }
+    let servers = document["mcpServers"]
+        .as_object_mut()
+        .ok_or_else(|| AppError::Config("Invalid Antigravity mcpServers object".into()))?;
+    apply_agy_mcp_entry(servers, id, AgyMcpChange::Upsert(server_spec))?;
+    write_agy_mcp_doc(&path, &document)
+}
+
+pub fn remove_server_from_agy(id: &str) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::Agy) {
+        return Ok(());
+    }
+    let path = agy_mcp_config_path();
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut document = read_agy_mcp_doc(&path)?;
+    if let Some(servers) = document
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+    {
+        if servers.remove(id).is_some() {
+            write_agy_mcp_doc(&path, &document)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn sync_servers_to_agy(servers: &HashMap<String, McpServer>) -> Result<(), AppError> {
+    if !crate::sync_policy::should_sync_live(&AppType::Agy) {
+        return Ok(());
+    }
+    let path = agy_mcp_config_path();
+    let mut document = read_agy_mcp_doc(&path)?;
+    if document.get("mcpServers").is_none() {
+        document["mcpServers"] = json!({});
+    }
+    let map = document["mcpServers"]
+        .as_object_mut()
+        .ok_or_else(|| AppError::Config("Invalid Antigravity mcpServers object".into()))?;
+    for server in servers.values() {
+        if server.apps.is_enabled_for(&AppType::Agy) {
+            apply_agy_mcp_entry(map, &server.id, AgyMcpChange::Upsert(&server.server))?;
+        } else {
+            apply_agy_mcp_entry(map, &server.id, AgyMcpChange::Remove)?;
+        }
+    }
+    write_agy_mcp_doc(&path, &document)
+}
+
+pub fn import_from_agy(config: &mut MultiAppConfig) -> Result<usize, AppError> {
+    use crate::app_config::{McpApps, McpServer};
+
+    let path = agy_mcp_config_path();
+    if !path.exists() {
+        return Ok(0);
+    }
+    let document = read_agy_mcp_doc(&path)?;
+    let Some(native_servers) = document.get("mcpServers").and_then(Value::as_object) else {
+        return Ok(0);
+    };
+    if native_servers.is_empty() {
+        return Ok(0);
+    }
+
+    if config.mcp.servers.is_none() {
+        config.mcp.servers = Some(HashMap::new());
+    }
+    let servers = config.mcp.servers.as_mut().unwrap();
+    let mut changed = 0usize;
+
+    for (id, native) in native_servers {
+        let mut spec = agy_unified_spec(native);
+        if validate_server_spec(&spec).is_err() {
+            log::warn!("Skipping invalid Antigravity MCP server '{id}' during import");
+            continue;
+        }
+        let enabled = native
+            .get("disabled")
+            .and_then(Value::as_bool)
+            .map(|disabled| !disabled)
+            .unwrap_or(true);
+        if let Some(obj) = spec.as_object_mut() {
+            obj.remove("disabled");
+        }
+        if let Some(existing) = servers.get_mut(id) {
+            if !existing.apps.agy && enabled {
+                existing.apps.agy = true;
+                changed += 1;
+            }
+        } else {
+            servers.insert(
+                id.clone(),
+                McpServer {
+                    id: id.clone(),
+                    name: id.clone(),
+                    server: spec,
+                    apps: McpApps {
+                        agy: enabled,
+                        ..Default::default()
+                    },
+                    description: None,
+                    homepage: None,
+                    docs: None,
+                    tags: Vec::new(),
+                },
+            );
+            changed += 1;
+        }
     }
 
     Ok(changed)
@@ -1913,6 +2254,7 @@ mod hermes_mcp_tests {
         });
         let result = convert_to_hermes_mcp_spec(&spec).unwrap();
         assert!(result.get("type").is_none());
+        assert!(result.get("transport").is_none());
         assert_eq!(result["url"], "https://example.com/mcp");
         assert_eq!(result["headers"]["Authorization"], "Bearer xxx");
         assert_eq!(result["enabled"], true);
@@ -1963,13 +2305,85 @@ mod hermes_mcp_tests {
             "timeout": 60
         });
         let result = convert_from_hermes_mcp_spec("remote", &spec).unwrap();
-        assert_eq!(result["type"], "sse");
+        assert_eq!(result["type"], "http");
         assert_eq!(result["url"], "https://mcp.example.com");
         assert!(
             result.get("auth").is_none(),
             "auth must be stripped on import"
         );
         assert!(result.get("enabled").is_none());
+    }
+
+    #[test]
+    fn test_convert_hermes_sse_transport_to_unified() {
+        let spec = json!({
+            "url": "https://example.com/sse",
+            "transport": "sse",
+            "enabled": true
+        });
+
+        let unified = convert_from_hermes_mcp_spec("legacy-server", &spec).unwrap();
+        assert_eq!(unified["type"], "sse");
+        assert!(unified.get("transport").is_none());
+    }
+
+    #[test]
+    fn test_merge_keeps_hermes_sse_transport_while_server_is_sse() {
+        let existing = json!({
+            "url": "https://example.com/sse",
+            "transport": "sse",
+            "enabled": true
+        });
+        let server_spec = json!({ "type": "sse", "url": "https://example.com/sse" });
+
+        let hermes_spec = convert_to_hermes_mcp_spec(&server_spec).unwrap();
+        let merged = merge_into_existing_entry(&existing, &hermes_spec, &server_spec);
+        assert_eq!(merged["url"], "https://example.com/sse");
+        assert_eq!(merged["transport"], "sse");
+    }
+
+    #[test]
+    fn test_merge_does_not_add_transport_to_rows_stored_as_sse() {
+        let existing = json!({
+            "url": "https://mcp.notion.com/mcp",
+            "enabled": true,
+            "timeout": 30
+        });
+        let server_spec = json!({ "type": "sse", "url": "https://mcp.notion.com/mcp" });
+
+        let hermes_spec = convert_to_hermes_mcp_spec(&server_spec).unwrap();
+        let merged = merge_into_existing_entry(&existing, &hermes_spec, &server_spec);
+        assert_eq!(merged["url"], "https://mcp.notion.com/mcp");
+        assert_eq!(merged["timeout"], 30);
+        assert!(merged.get("transport").is_none());
+    }
+
+    #[test]
+    fn test_merge_drops_sse_transport_when_server_is_http() {
+        let existing = json!({
+            "url": "https://example.com/mcp",
+            "transport": "sse",
+            "enabled": true
+        });
+        let server_spec = json!({ "type": "http", "url": "https://example.com/mcp" });
+
+        let hermes_spec = convert_to_hermes_mcp_spec(&server_spec).unwrap();
+        let merged = merge_into_existing_entry(&existing, &hermes_spec, &server_spec);
+        assert!(merged.get("transport").is_none());
+    }
+
+    #[test]
+    fn convert_opencode_remote_imports_as_streamable_http() {
+        let spec = json!({
+            "type": "remote",
+            "url": "https://example.com/mcp",
+            "headers": { "Authorization": "Bearer xxx" },
+            "enabled": true
+        });
+        let result = convert_from_opencode_mcp_spec(&spec).unwrap();
+        assert_eq!(result["type"], "http");
+        assert_eq!(result["url"], "https://example.com/mcp");
+        assert_eq!(result["headers"]["Authorization"], "Bearer xxx");
     }
 
     #[test]
@@ -2021,5 +2435,176 @@ mod hermes_mcp_tests {
         assert_eq!(merged["url"], "https://mcp.example.com/updated");
         assert_eq!(merged["headers"]["X-Trace"], "abc");
         assert_eq!(merged["auth"], "oauth");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(home_settings)]
+    fn batched_mcp_sync_applies_adds_and_removes_and_skips_noop_writes() {
+        use crate::app_config::McpApps;
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _env = crate::test_support::TestEnvGuard::isolated(temp.path());
+
+        let claude_path = temp.path().join(".claude.json");
+        std::fs::write(
+            &claude_path,
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "drop": { "command": "old" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let codex_dir = crate::codex_config::get_codex_config_dir();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let codex_path = crate::codex_config::get_codex_config_path();
+        std::fs::write(&codex_path, "[mcp_servers.drop]\ncommand = \"old\"\n").unwrap();
+        let gemini_dir = crate::gemini_config::get_gemini_dir();
+        std::fs::create_dir_all(&gemini_dir).unwrap();
+        let gemini_path = gemini_dir.join("settings.json");
+        std::fs::write(
+            &gemini_path,
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "drop": { "command": "old" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut servers = HashMap::new();
+        servers.insert(
+            "keep".to_string(),
+            McpServer {
+                id: "keep".to_string(),
+                name: "keep".to_string(),
+                server: json!({ "command": "npx", "args": ["-y", "demo"] }),
+                apps: McpApps {
+                    claude: true,
+                    codex: true,
+                    gemini: true,
+                    opencode: false,
+                    hermes: false,
+                    agy: false,
+                },
+                description: None,
+                homepage: None,
+                docs: None,
+                tags: Vec::new(),
+            },
+        );
+        servers.insert(
+            "drop".to_string(),
+            McpServer {
+                id: "drop".to_string(),
+                name: "drop".to_string(),
+                server: json!({ "command": "old" }),
+                apps: McpApps::default(),
+                description: None,
+                homepage: None,
+                docs: None,
+                tags: Vec::new(),
+            },
+        );
+
+        sync_servers_to_claude(&servers).expect("claude batch sync");
+        sync_servers_to_codex(&servers).expect("codex batch sync");
+        sync_servers_to_gemini(&servers).expect("gemini batch sync");
+
+        let claude_map = crate::claude_mcp::read_mcp_servers_map().expect("read claude");
+        assert!(claude_map.contains_key("keep"));
+        assert!(!claude_map.contains_key("drop"));
+        let gemini_map = crate::gemini_mcp::read_mcp_servers_map().expect("read gemini");
+        assert!(gemini_map.contains_key("keep"));
+        assert!(!gemini_map.contains_key("drop"));
+        let codex_text = std::fs::read_to_string(&codex_path).expect("read codex");
+        assert!(codex_text.contains("mcp_servers.keep"));
+        assert!(!codex_text.contains("mcp_servers.drop"));
+
+        let claude_ino = std::fs::metadata(&claude_path).unwrap().ino();
+        let codex_ino = std::fs::metadata(&codex_path).unwrap().ino();
+        let gemini_ino = std::fs::metadata(&gemini_path).unwrap().ino();
+
+        sync_servers_to_claude(&servers).expect("claude noop sync");
+        sync_servers_to_codex(&servers).expect("codex noop sync");
+        sync_servers_to_gemini(&servers).expect("gemini noop sync");
+
+        assert_eq!(std::fs::metadata(&claude_path).unwrap().ino(), claude_ino);
+        assert_eq!(std::fs::metadata(&codex_path).unwrap().ino(), codex_ino);
+        assert_eq!(std::fs::metadata(&gemini_path).unwrap().ino(), gemini_ino);
+    }
+
+    #[test]
+    fn agy_mcp_zero_byte_sse_rejection_server_url_and_options_preservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp_config.json");
+
+        // Empty 0-byte file created by Antigravity on first launch
+        std::fs::write(&path, "").unwrap();
+        let mut doc = read_agy_mcp_doc(&path).unwrap();
+        let map = doc["mcpServers"].as_object_mut().unwrap();
+        apply_agy_mcp_entry(
+            map,
+            "new-srv",
+            AgyMcpChange::Upsert(&json!({ "command": "npx", "args": ["-y", "demo"] })),
+        )
+        .unwrap();
+        write_agy_mcp_doc(&path, &doc).unwrap();
+        let reloaded = read_agy_mcp_doc(&path).unwrap();
+        assert_eq!(reloaded["mcpServers"]["new-srv"]["command"], "npx");
+        assert_eq!(reloaded["mcpServers"]["new-srv"]["disabled"], false);
+        assert!(reloaded["mcpServers"]["new-srv"].get("type").is_none());
+
+        // Reject SSE without mutating existing file
+        let mut sse_map = reloaded["mcpServers"].as_object().unwrap().clone();
+        assert!(apply_agy_mcp_entry(
+            &mut sse_map,
+            "sse-srv",
+            AgyMcpChange::Upsert(&json!({ "type": "sse", "url": "https://example.test/sse" })),
+        )
+        .is_err());
+
+        // Preserve extra fields like `timeout` on upsert, normalize legacy `serverUrl` on import
+        let mut rich_doc = json!({
+            "extraRoot": 1,
+            "mcpServers": {
+                "managed": {
+                    "serverUrl": "https://legacy.example/mcp",
+                    "timeout": 3000,
+                    "disabled": true
+                }
+            }
+        });
+        let imported = agy_unified_spec(&rich_doc["mcpServers"]["managed"]);
+        assert_eq!(imported["url"], "https://legacy.example/mcp");
+        assert_eq!(imported["type"], "http");
+        assert!(imported.get("serverUrl").is_none());
+
+        let rich_map = rich_doc["mcpServers"].as_object_mut().unwrap();
+        apply_agy_mcp_entry(
+            rich_map,
+            "managed",
+            AgyMcpChange::Upsert(&json!({ "type": "http", "url": "https://new.example/mcp" })),
+        )
+        .unwrap();
+        assert_eq!(rich_doc["mcpServers"]["managed"]["timeout"], 3000);
+        assert_eq!(rich_doc["mcpServers"]["managed"]["disabled"], false);
+        assert_eq!(
+            rich_doc["mcpServers"]["managed"]["url"],
+            "https://new.example/mcp"
+        );
+        assert!(rich_doc["mcpServers"]["managed"].get("serverUrl").is_none());
+
+        apply_agy_mcp_entry(
+            rich_doc["mcpServers"].as_object_mut().unwrap(),
+            "managed",
+            AgyMcpChange::Remove,
+        )
+        .unwrap();
+        assert!(rich_doc["mcpServers"].get("managed").is_none());
     }
 }

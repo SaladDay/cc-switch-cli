@@ -539,6 +539,45 @@ fn extract_codex_base_url_from_toml(config_text: &str) -> Option<String> {
     crate::codex_config::extract_codex_base_url(config_text)
 }
 
+pub(crate) fn has_explicit_codex_third_party_upstream(provider: &Provider) -> bool {
+    let non_empty_setting = |key: &str| {
+        provider
+            .settings_config
+            .get(key)
+            .and_then(JsonValue::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    let config = provider
+        .settings_config
+        .get("config")
+        .and_then(JsonValue::as_str)
+        .map(|text| {
+            crate::codex_config::strip_codex_unified_session_bucket(text)
+                .unwrap_or_else(|_| text.to_string())
+        });
+    let config = config.as_deref();
+
+    ["baseUrl", "baseURL", "base_url"]
+        .into_iter()
+        .any(non_empty_setting)
+        || config
+            .and_then(crate::codex_config::extract_codex_experimental_bearer_token)
+            .is_some()
+        || config
+            .and_then(crate::codex_config::extract_codex_base_url)
+            .is_some()
+        || config
+            .and_then(|text| text.parse::<TomlValue>().ok())
+            .and_then(|doc| {
+                doc.get("model_provider")
+                    .and_then(TomlValue::as_str)
+                    .map(str::trim)
+                    .filter(|provider_id| !provider_id.is_empty())
+                    .map(str::to_string)
+            })
+            .is_some_and(|provider_id| provider_id != "openai")
+}
+
 fn normalize_codex_base_url(base_url: &str) -> Option<String> {
     let base_url = base_url.trim().trim_end_matches('/');
     (!base_url.is_empty()).then(|| base_url.to_string())

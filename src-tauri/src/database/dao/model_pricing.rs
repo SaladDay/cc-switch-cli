@@ -93,6 +93,7 @@ impl Database {
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
         Self::forget_deleted_model_pricing_on_conn(&conn, &pricing.model_id)?;
+        crate::services::usage_stats::invalidate_model_pricing_cache();
         Ok(())
     }
 
@@ -106,6 +107,7 @@ impl Database {
             .map_err(|e| AppError::Database(e.to_string()))?;
         if deleted > 0 {
             Self::remember_deleted_model_pricing_on_conn(&conn, model_id)?;
+            crate::services::usage_stats::invalidate_model_pricing_cache();
         }
         Ok(deleted > 0)
     }
@@ -118,6 +120,7 @@ impl Database {
             )
             .map_err(|e| AppError::Database(e.to_string()))?;
         }
+        crate::services::usage_stats::invalidate_model_pricing_cache();
         Ok(())
     }
 

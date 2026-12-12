@@ -119,20 +119,14 @@ impl AppState {
             .proxy_service
             .should_skip_startup_recovery_for_active_managed_session_blocking()
             .map_err(AppError::Message)?;
-        let mut live_config_is_safe_to_repair = false;
-        if !owned_managed_session_active {
-            let proxy_running = state
+        let live_config_is_safe_to_repair = if !owned_managed_session_active {
+            state
                 .proxy_service
-                .is_running_blocking()
-                .map_err(AppError::Message)?;
-            if !proxy_running {
-                state
-                    .proxy_service
-                    .recover_takeovers_on_startup_blocking()
-                    .map_err(AppError::Config)?;
-                live_config_is_safe_to_repair = true;
-            }
-        }
+                .recover_takeovers_on_startup_if_not_running_blocking()
+                .map_err(AppError::Config)?
+        } else {
+            false
+        };
 
         state.import_live_current_provider_configs_on_startup()?;
         if live_config_is_safe_to_repair {
@@ -223,15 +217,23 @@ impl AppState {
     }
 
     fn migrate_codex_provider_buckets_on_startup(&self) {
-        run_codex_provider_bucket_migrations(&self.db);
-        if let Err(error) = self.refresh_config_from_db() {
-            log::warn!("✗ Failed to refresh config after Codex provider bucket migration: {error}");
+        if run_codex_provider_bucket_migrations(&self.db) {
+            if let Err(error) = self.refresh_config_from_db() {
+                log::warn!(
+                    "✗ Failed to refresh config after Codex provider bucket migration: {error}"
+                );
+            }
         }
     }
 
     fn import_live_provider_configs_on_startup(&self) -> Result<(), AppError> {
+        let mut changed = false;
+
         match self.db.init_default_official_providers() {
-            Ok(count) if count > 0 => log::info!("✓ Seeded {count} official provider(s)"),
+            Ok(count) if count > 0 => {
+                changed = true;
+                log::info!("✓ Seeded {count} official provider(s)");
+            }
             Ok(_) => {}
             Err(error) => log::warn!("✗ Failed to seed official providers: {error}"),
         }
@@ -239,6 +241,7 @@ impl AppState {
         match crate::services::provider::ProviderService::import_opencode_providers_from_live(self)
         {
             Ok(count) if count > 0 => {
+                changed = true;
                 log::info!("✓ Imported {count} OpenCode provider(s) from live config");
             }
             Ok(_) => log::debug!("○ No new OpenCode providers to import"),
@@ -247,6 +250,7 @@ impl AppState {
 
         match crate::services::provider::ProviderService::import_hermes_providers_from_live(self) {
             Ok(count) if count > 0 => {
+                changed = true;
                 log::info!("✓ Imported {count} Hermes provider(s) from live config");
             }
             Ok(_) => log::debug!("○ No new Hermes providers to import"),
@@ -256,6 +260,7 @@ impl AppState {
         match crate::services::provider::ProviderService::import_openclaw_providers_from_live(self)
         {
             Ok(count) if count > 0 => {
+                changed = true;
                 log::info!("✓ Imported {count} OpenClaw provider(s) from live config");
             }
             Ok(_) => log::debug!("○ No new OpenClaw providers to import"),
@@ -264,13 +269,17 @@ impl AppState {
 
         match crate::services::provider::ProviderService::import_pi_providers_from_live(self) {
             Ok(count) if count > 0 => {
+                changed = true;
                 log::info!("✓ Synchronized {count} Pi provider(s) from models.json");
             }
             Ok(_) => log::debug!("○ No Pi providers to synchronize"),
             Err(error) => log::warn!("✗ Failed to synchronize Pi providers: {error}"),
         }
 
-        self.refresh_config_from_db()
+        if changed {
+            self.refresh_config_from_db()?;
+        }
+        Ok(())
     }
 
     /// 首次配置时从干净的 live 文件自动播种通用配置片段（Claude + Codex + Gemini）。
@@ -357,6 +366,8 @@ impl AppState {
     }
 
     fn import_live_current_provider_configs_on_startup(&self) -> Result<(), AppError> {
+        let mut changed = false;
+
         for app_type in crate::app_config::AppType::all().filter(|app| !app.is_additive_mode()) {
             if self
                 .proxy_service
@@ -373,10 +384,13 @@ impl AppState {
                 self,
                 app_type.clone(),
             ) {
-                Ok(true) => log::info!(
-                    "✓ Imported live config for {} as default provider",
-                    app_type.as_str()
-                ),
+                Ok(true) => {
+                    changed = true;
+                    log::info!(
+                        "✓ Imported live config for {} as default provider",
+                        app_type.as_str()
+                    );
+                }
                 Ok(false) => log::debug!(
                     "○ {} already has providers; live import skipped",
                     app_type.as_str()
@@ -388,7 +402,10 @@ impl AppState {
             }
         }
 
-        self.refresh_config_from_db()
+        if changed {
+            self.refresh_config_from_db()?;
+        }
+        Ok(())
     }
 
     /// 将内存中的 config 快照持久化到 SQLite（SSOT）。
@@ -452,8 +469,8 @@ impl AppState {
     }
 }
 
-fn run_codex_provider_bucket_migrations(db: &Database) {
-    let _ = run_required_codex_provider_bucket_migrations(db);
+fn run_codex_provider_bucket_migrations(db: &Database) -> bool {
+    let mutated_providers = run_required_codex_provider_bucket_migrations(db).unwrap_or(false);
 
     match crate::codex_history_migration::maybe_migrate_codex_official_history_to_unified_bucket() {
         Ok(outcome) => {
@@ -471,9 +488,11 @@ fn run_codex_provider_bucket_migrations(db: &Database) {
             log::warn!("✗ Codex official history unify migration failed: {error}");
         }
     }
+
+    mutated_providers
 }
 
-fn run_required_codex_provider_bucket_migrations(db: &Database) -> Result<(), AppError> {
+fn run_required_codex_provider_bucket_migrations(db: &Database) -> Result<bool, AppError> {
     match crate::codex_history_migration::maybe_migrate_codex_third_party_history_provider_bucket(
         db,
     ) {
@@ -500,11 +519,13 @@ fn run_required_codex_provider_bucket_migrations(db: &Database) -> Result<(), Ap
         }
     }
 
+    let mut mutated_providers = false;
     match crate::codex_history_migration::maybe_migrate_codex_provider_template_bucket(db) {
         Ok(outcome) => {
             if let Some(reason) = outcome.skipped_reason {
                 log::debug!("○ Codex provider template bucket migration skipped: {reason}");
             } else if !outcome.migrated_provider_ids.is_empty() {
+                mutated_providers = true;
                 log::info!(
                     "✓ Codex provider template bucket migration completed: providers={}",
                     outcome.migrated_provider_ids.len()
@@ -517,7 +538,7 @@ fn run_required_codex_provider_bucket_migrations(db: &Database) -> Result<(), Ap
         }
     }
 
-    Ok(())
+    Ok(mutated_providers)
 }
 
 fn export_db_to_multi_app_config(db: &Database) -> Result<MultiAppConfig, AppError> {
@@ -534,6 +555,7 @@ fn export_db_to_multi_app_config(db: &Database) -> Result<MultiAppConfig, AppErr
         AppType::Hermes,
         AppType::OpenClaw,
         AppType::Pi,
+        AppType::Agy,
     ] {
         let app_key = app.as_str();
         let providers = db.get_all_providers(app_key)?;
@@ -551,6 +573,7 @@ fn export_db_to_multi_app_config(db: &Database) -> Result<MultiAppConfig, AppErr
             AppType::Hermes => config.prompts.hermes.prompts = prompts.into_iter().collect(),
             AppType::OpenClaw => config.prompts.openclaw.prompts = prompts.into_iter().collect(),
             AppType::Pi => config.prompts.pi.prompts = prompts.into_iter().collect(),
+            AppType::Agy => config.prompts.agy.prompts = prompts.into_iter().collect(),
         }
 
         // common snippet
@@ -574,69 +597,7 @@ fn persist_multi_app_config_to_db_preserving_current_providers(
     config: &MultiAppConfig,
     app_types: &[crate::app_config::AppType],
 ) -> Result<(), AppError> {
-    use crate::app_config::AppType;
-
-    let preserved_current_apps = app_types
-        .iter()
-        .map(crate::app_config::AppType::as_str)
-        .collect::<std::collections::HashSet<_>>();
-
-    for app in [
-        AppType::Claude,
-        AppType::Codex,
-        AppType::Gemini,
-        AppType::OpenCode,
-        AppType::Hermes,
-        AppType::OpenClaw,
-    ] {
-        let app_key = app.as_str();
-        let manager = config.get_manager(&app);
-
-        let desired = manager
-            .map(|m| {
-                m.providers
-                    .keys()
-                    .cloned()
-                    .collect::<std::collections::HashSet<_>>()
-            })
-            .unwrap_or_default();
-        let existing = db.get_all_providers(app_key)?;
-
-        // Upsert desired
-        if let Some(m) = manager {
-            for provider in m.providers.values() {
-                db.save_provider(app_key, provider)?;
-            }
-
-            if !preserved_current_apps.contains(app_key) && !m.current.trim().is_empty() {
-                db.set_current_provider(app_key, &m.current)?;
-            }
-        }
-
-        // Delete removed (only within supported apps)
-        for (id, _) in existing.iter() {
-            if !desired.contains(id) {
-                db.delete_provider(app_key, id)?;
-            }
-        }
-
-        // Common config snippets
-        db.set_config_snippet(app_key, config.common_config_snippets.get(&app).cloned())?;
-    }
-
-    // MCP servers (global, unified)
-    let desired_servers = config.mcp.servers.as_ref().cloned().unwrap_or_default();
-    let existing_servers = db.get_all_mcp_servers()?;
-    for server in desired_servers.values() {
-        db.save_mcp_server(server)?;
-    }
-    for (id, _) in existing_servers.iter() {
-        if !desired_servers.contains_key(id) {
-            db.delete_mcp_server(id)?;
-        }
-    }
-
-    Ok(())
+    db.persist_multi_app_config_preserving_current_providers(config, app_types)
 }
 
 fn load_skills_index_for_migration(

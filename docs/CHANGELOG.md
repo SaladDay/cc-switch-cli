@@ -7,7 +7,61 @@ All notable changes to CC Switch CLI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [5.13.0] - 2026-12-10
+
+### Added
+
+- **Antigravity (`agy`) Full CLI & TUI Support**: Add first-class Antigravity management (`--app agy` / `--app antigravity`), including provider CRUD, live config projection, TUI/CLI UI parity, configurable Antigravity config directory overrides, and isolated temporary launches (`cc-switch start agy`). Includes [#623](https://github.com/SaladDay/cc-switch-cli/pull/623) and [#626](https://github.com/SaladDay/cc-switch-cli/pull/626), addressing [#596](https://github.com/SaladDay/cc-switch-cli/issues/596) and [#278](https://github.com/SaladDay/cc-switch-cli/issues/278).
+- **Antigravity MCP, Skills, Prompts & Deeplinks**: Support Antigravity (`enabled_agy`) across MCP servers, Skills, Prompts, backup/migration, and `ccswitch://` deeplink imports. Includes [#624](https://github.com/SaladDay/cc-switch-cli/pull/624).
+- **Antigravity Proxy, Effort Rewrite, Failover & Takeover**: Add Antigravity proxy routes, `@effort-*` / `-max` model effort rewriting, auto-failover, hot-switching, and live proxy takeover/restore. Includes [#625](https://github.com/SaladDay/cc-switch-cli/pull/625).
+- **Antigravity Sessions & Usage Tracking**: Add Antigravity conversation session discovery, transcript parsing, and session usage importing with cross-source deduplication. Includes [#626](https://github.com/SaladDay/cc-switch-cli/pull/626).
+- **Project-Local E2E Verification Skill**: Add `.agents/skills/verify-cc-switch/` with automated release-binary E2E verification suites and `repo_invariants` contract checks. Includes [#629](https://github.com/SaladDay/cc-switch-cli/pull/629).
+
+### Fixed
+
+- **Antigravity Audit Hardening**: Fix proxy hot-switch, header authentication, failover persistence, non-GET forwarding, failed-log request IDs, cross-source fresh-input usage deduplication, cost backfill, transcript step-order deduplication and WAL fingerprinting, MCP SSE pre-mutation validation, deeplink merging, non-interactive/interactive provider editing, `CommonSnippet` rejection, `AgyConfigDir` parity, and Linux build warning cleanliness. Includes [#628](https://github.com/SaladDay/cc-switch-cli/pull/628).
+
+### Changed
+
+- **Sponsors**: Update README sponsor listings (add Swiftproxy and NekoCode, remove 88API and APIMart). Includes [#622](https://github.com/SaladDay/cc-switch-cli/pull/622).
+
+## [5.12.1] - 2026-12-08
+
+### Changed
+
+- **Instant CLI & TUI Startup**: Lazy-initialize the HTTP client, build `AppState` in a single pass with deferred background startup checks, and speed up interactive TUI and CLI cold boot. Includes [#614](https://github.com/SaladDay/cc-switch-cli/pull/614).
+- **Session Cold & Warm Loading**: Add bounded head/tail readers, cold cache bypass, and in-memory manifest publication to accelerate `sessions` queries and TUI session loading. Includes [#615](https://github.com/SaladDay/cc-switch-cli/pull/615).
+- **Usage & Statistics Engine**: Add O(1) prefix deduplication probes, gate full startup backfill, and consolidate TUI usage queries. Includes [#616](https://github.com/SaladDay/cc-switch-cli/pull/616).
+- **Non-blocking TUI & Service I/O**: Keep UI data reloads responsive off the render path, add zero-Tokio `SnapshotOnly` proxy snapshot reads, consolidate OpenClaw/Skills/Proxy I/O with single-read config loading and bounded daily memory previews, and bound concurrent version checks. Includes [#617](https://github.com/SaladDay/cc-switch-cli/pull/617).
+- **Single-Transaction DB Persistence & CLI State Reuse**: Consolidate multi-app DB persistence into a single diff-skipping transaction, batch `provider_endpoints` and live MCP sync with canonical no-op write skipping, reuse `startup_state` across CLI subcommands, skip eager DB initialization for read-only/offline commands, and replace `is_app_takeover_active_blocking` with a zero-Tokio synchronous path. Includes [#618](https://github.com/SaladDay/cc-switch-cli/pull/618).
+- **Session Usage Importers**: Preload `session_log_sync` states once per sync cycle across Codex/Gemini/Pi, use streaming narrow deserializers for Codex and Gemini chat logs (eliminating O(N*M) `substr()` archive scans), and reuse single file handles, `PricingCache`, and `prepare_cached` statements in the Pi importer. Includes [#619](https://github.com/SaladDay/cc-switch-cli/pull/619).
+
+## [5.12.0] - 2026-12-08
+
+### Added
+
+- **Windows / Installer**: Add Windows PowerShell installer (`install.ps1`). Includes [#579](https://github.com/SaladDay/cc-switch-cli/pull/579).
+- **Windows / Start**: Support `cc-switch start` on Windows. Includes [#580](https://github.com/SaladDay/cc-switch-cli/pull/580).
+- **Sponsors**: Add Proxy-Seller as the fourth README sponsor across English, Chinese and Japanese documentation.
+
+### Changed
+
+- **Upstream Backend & Database Compatibility (Schema v27–v31)**: Align backend logic, security hardening and database migrations through schema v31 with CC Switch desktop v4.0.34 through v4.0.50, preserving upstream MCP/Skills flags (`enabled_qoder`, CodeBuddy, ZCode) and Antigravity `proxy_config` rows across migrations and WebDAV/S3 round-trips. Align skill repo host handling for non-GitHub rows and keep existing custom prices intact. Includes [#578](https://github.com/SaladDay/cc-switch-cli/pull/578), [#581](https://github.com/SaladDay/cc-switch-cli/pull/581), [#594](https://github.com/SaladDay/cc-switch-cli/pull/594) and [#602](https://github.com/SaladDay/cc-switch-cli/pull/602), addressing [#576](https://github.com/SaladDay/cc-switch-cli/issues/576).
+- **Performance**: Eliminate `O(N^2)` SSE buffer drains (`iter_sse_blocks` / amortized compaction), add coherent in-memory `model_pricing` snapshot caching with SQLite hook/version invalidation, and switch i18n language lookup to lock-free `AtomicU8`. Includes [#603](https://github.com/SaladDay/cc-switch-cli/pull/603).
+- **Presets / Sponsors**: Migrate 88API website, signup (`aff=TeNl`) and API base URLs to `88api.net` / `api.88api.net`, and bump relay/aggregator default GPT model to `gpt-6.2-sol` (retaining historical `gpt-6.1-sol` pricing seeds). Includes [#609](https://github.com/SaladDay/cc-switch-cli/pull/609).
+- **Codebase & Verification**: Collapse i18n/schema boilerplate and eliminate all `--all-targets` warnings ([#605](https://github.com/SaladDay/cc-switch-cli/pull/605)), add 22 deterministic shrinking property tests ([#606](https://github.com/SaladDay/cc-switch-cli/pull/606)), add 10 Z3 SMT-LIB2 formal invariant specifications with Rust counterexample reproductions ([#607](https://github.com/SaladDay/cc-switch-cli/pull/607)), and prune agent instructions via blinded ablation with CI invariant checks ([#601](https://github.com/SaladDay/cc-switch-cli/pull/601)).
+
+### Fixed
+
+- **WebDAV / S3 / Skills Sync**: Retry idempotent WebDAV `PUT` once after an incomplete HTTP response, scale transfer timeouts dynamically with 120s idle stall detection, surface underlying transport error causes, tolerate `MKCOL 400`, preserve safe Unix executable permissions in `skills.zip`, skip unresolvable symlinks during archive/backup, and keep pre-import recovery snapshots when rollback fails. Includes [#608](https://github.com/SaladDay/cc-switch-cli/pull/608).
+- **Proxy & Protocol Translation**: Preserve `max` reasoning effort for supported GPT models ([#586](https://github.com/SaladDay/cc-switch-cli/pull/586)), extract GitHub Copilot `reasoning_text` in Chat-to-Responses conversion ([#608](https://github.com/SaladDay/cc-switch-cli/pull/608)), harden `usage_script`/SQL import/upstream/browser guards, and align streaming/SSE framing, Gemini schema translation and model-pricing cleanup idempotency ([#602](https://github.com/SaladDay/cc-switch-cli/pull/602), [#606](https://github.com/SaladDay/cc-switch-cli/pull/606)).
+- **Codex / Start / Quota**: Advertise Codex OAuth client version `0.169.0` for GPT-6.2 ([#573](https://github.com/SaladDay/cc-switch-cli/pull/573)), neutralize missing global Claude keys during temporary `start` launches ([#584](https://github.com/SaladDay/cc-switch-cli/pull/584)), recognize the OpenCode Go inference URL ([#569](https://github.com/SaladDay/cc-switch-cli/pull/569)), normalize bare/empty entries in provider model fetching ([#608](https://github.com/SaladDay/cc-switch-cli/pull/608)), and isolate unit/integration tests from the real home directory ([#582](https://github.com/SaladDay/cc-switch-cli/pull/582), [#593](https://github.com/SaladDay/cc-switch-cli/pull/593)).
+
+### Upgrade notes
+
+- Upgrade all CLI devices and containers before sharing a schema-31 database. CLI v5.11.4 and earlier cannot open it. Databases newer than schema 31 remain rejected.
+- Schema compatibility preserves upstream columns for desktop-only apps (Antigravity, CodeBuddy, ZCode, Qoder) without adding CLI management for those apps.
+- Run `cc-switch update`, or use `brew upgrade cc-switch-cli` for Homebrew installations once the formula is updated.
 
 ## [5.11.4] - 2026-11-17
 

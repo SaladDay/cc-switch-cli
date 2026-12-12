@@ -640,6 +640,7 @@ impl SkillService {
             AppType::OpenCode,
             AppType::Hermes,
             AppType::Pi,
+            AppType::Agy,
         ]
         .into_iter()
     }
@@ -724,6 +725,7 @@ impl SkillService {
             AppType::Hermes => crate::hermes_config::get_hermes_dir().join("skills"),
             AppType::OpenClaw => crate::openclaw_config::get_openclaw_dir().join("skills"),
             AppType::Pi => crate::pi_config::get_pi_agent_dir()?.join("skills"),
+            AppType::Agy => crate::agy_config::customizations_dir().join("skills"),
         })
     }
 
@@ -827,11 +829,20 @@ impl SkillService {
         Self::load_index_from_db(&db)
     }
 
-    pub(crate) fn load_index_after_migration() -> Result<SkillsIndex, AppError> {
-        let mut index = Self::load_index()?;
+    pub(crate) fn load_index_after_migration_with_db(
+        db: &Database,
+    ) -> Result<SkillsIndex, AppError> {
+        let mut index = {
+            let _state_guard = skill_state_write_guard();
+            let _ = db.init_default_skill_repos();
+            Self::load_index_from_db(db)?
+        };
+        if !index.ssot_migration_pending {
+            return Ok(index);
+        }
         Self::migrate_ssot_if_pending(&mut index)?;
         let _state_guard = skill_state_read_guard();
-        Self::load_index_unlocked()
+        Self::load_index_from_db(db)
     }
 
     pub(crate) fn load_index_from_database(db: &Database) -> Result<SkillsIndex, AppError> {
@@ -1288,6 +1299,9 @@ impl SkillService {
                 }
 
                 if Self::is_symlink(&dest) {
+                    if fs::read_link(&dest).ok().as_deref() == Some(source.as_path()) {
+                        return Ok(());
+                    }
                     Self::remove_path(&dest)?;
                 }
 
@@ -1304,6 +1318,11 @@ impl SkillService {
                 }
             }
             SyncMethod::Symlink => {
+                if Self::is_symlink(&dest)
+                    && fs::read_link(&dest).ok().as_deref() == Some(source.as_path())
+                {
+                    return Ok(());
+                }
                 if dest.exists() || Self::is_symlink(&dest) {
                     Self::remove_path(&dest)?;
                 }
@@ -1631,12 +1650,10 @@ impl SkillService {
         Ok(())
     }
 
-    /// Best-effort sync for live-flow triggers (provider switch etc).
-    pub fn sync_all_enabled_best_effort() -> Result<(), AppError> {
-        let mut index = Self::load_index()?;
-        let _ = Self::migrate_ssot_if_pending(&mut index);
+    /// Best-effort sync for live-flow triggers using an already-open DB handle.
+    pub fn sync_all_enabled_best_effort_with_db(db: &Database) -> Result<(), AppError> {
+        let index = Self::load_index_after_migration_with_db(db)?;
         let _state_guard = skill_state_read_guard();
-        let index = Self::load_index_unlocked()?;
         for app in Self::supported_skill_apps() {
             if let Err(e) = Self::sync_to_app_unlocked(&index, &app) {
                 log::warn!("同步 Skill 到 {app:?} 失败: {e}");
@@ -1645,11 +1662,16 @@ impl SkillService {
         Ok(())
     }
 
+    /// Best-effort sync for live-flow triggers (provider switch etc).
+    pub fn sync_all_enabled_best_effort() -> Result<(), AppError> {
+        let db = Database::init()?;
+        Self::sync_all_enabled_best_effort_with_db(&db)
+    }
+
     pub fn sync_all_enabled(app: Option<&AppType>) -> Result<(), AppError> {
-        let mut index = Self::load_index()?;
-        let _ = Self::migrate_ssot_if_pending(&mut index)?;
+        let db = Database::init()?;
+        let index = Self::load_index_after_migration_with_db(&db)?;
         let _state_guard = skill_state_read_guard();
-        let index = Self::load_index_unlocked()?;
 
         match app {
             Some(app) => Self::sync_to_app_unlocked(&index, app)?,
@@ -2539,10 +2561,14 @@ impl SkillService {
     pub async fn check_updates(&self) -> Result<SkillUpdateCheckResult, AppError> {
         let db = Database::init()?;
         let installed = db.get_all_installed_skills()?;
+        let non_github = db.non_github_skill_ids()?;
         let ssot_dir = Self::get_ssot_dir()?;
         let mut groups: HashMap<(String, String, String), Vec<InstalledSkill>> = HashMap::new();
 
         for skill in installed.into_values() {
+            if non_github.contains(&skill.id) {
+                continue;
+            }
             let (Some(owner), Some(repo)) = (&skill.repo_owner, &skill.repo_name) else {
                 continue;
             };
@@ -2683,6 +2709,11 @@ impl SkillService {
             .ok_or_else(|| AppError::Message(format!("Skill not found: {skill_id}")))?;
         let directory = Self::require_valid_directory(&skill.directory)?;
         skill.apps.pi = Self::skill_exists_in_app(&skill.directory, &AppType::Pi);
+        if db.non_github_skill_ids()?.contains(skill_id) {
+            return Err(AppError::InvalidInput(format!(
+                "Skill comes from a non-GitHub repository; update it in CC Switch desktop: {skill_id}"
+            )));
+        }
 
         let (owner, name) = match (&skill.repo_owner, &skill.repo_name) {
             (Some(owner), Some(name)) => (owner.clone(), name.clone()),
@@ -2893,7 +2924,7 @@ impl SkillService {
 
     pub fn upsert_repo(repo: SkillRepo) -> Result<(), AppError> {
         let _state_guard = skill_state_write_guard();
-        Database::init()?.save_skill_repo(&repo)
+        Database::init()?.add_github_skill_repo(&repo)
     }
 
     pub fn remove_repo(owner: &str, name: &str) -> Result<(), AppError> {
@@ -2954,14 +2985,17 @@ impl SkillService {
         app: &AppType,
     ) -> Result<Option<InstalledSkill>, AppError> {
         let db = Database::init()?;
+        let non_github = db.non_github_skill_ids()?;
         for existing in db.get_all_installed_skills()?.values() {
             if !existing.directory.eq_ignore_ascii_case(install_name) {
                 continue;
             }
 
+            // CLI 只从 GitHub 安装；同 owner/name 但来自其他主机的不是同一个仓库。
             let same_repo = existing.repo_owner.as_deref()
                 == Some(discoverable.repo_owner.as_str())
-                && existing.repo_name.as_deref() == Some(discoverable.repo_name.as_str());
+                && existing.repo_name.as_deref() == Some(discoverable.repo_name.as_str())
+                && !non_github.contains(&existing.id);
             if !same_repo {
                 let existing_repo = format!(
                     "{}/{}",
@@ -4691,6 +4725,74 @@ mod tests {
         );
     }
 
+    fn seed_gitlab_skill(db: &Database) -> InstalledSkill {
+        let mut skill = poisoned_skill("acme/skills:demo", "demo");
+        skill.name = "Demo".to_string();
+        skill.repo_owner = Some("acme".to_string());
+        skill.repo_name = Some("skills".to_string());
+        skill.repo_branch = Some("main".to_string());
+        db.save_skill(&skill).expect("save GitLab Skill");
+        db.conn
+            .lock()
+            .expect("lock conn")
+            .execute(
+                "UPDATE skills SET repo_host = 'gitlab.com' WHERE id = ?1",
+                [&skill.id],
+            )
+            .expect("mark Skill as GitLab");
+        skill
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn update_check_and_update_skip_non_github_skills() {
+        let home = tempfile::tempdir().expect("create isolated home");
+        let _env = crate::test_support::TestEnvGuard::isolated(home.path());
+        let db = Database::init().expect("initialize isolated database");
+        let skill = seed_gitlab_skill(&db);
+        let service = SkillService::new().expect("create Skill service");
+
+        let check = service.check_updates().await.expect("check updates");
+        assert!(check.updates.is_empty() && check.failures.is_empty());
+
+        let result = service.update_skills(std::slice::from_ref(&skill.id)).await;
+        assert!(result.updated.is_empty());
+        assert_eq!(result.failures.len(), 1);
+        assert!(
+            result.failures[0].error.contains("non-GitHub"),
+            "unexpected error: {}",
+            result.failures[0].error
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn install_does_not_reuse_a_non_github_skill_with_the_same_repo() {
+        let home = tempfile::tempdir().expect("create isolated home");
+        let _env = crate::test_support::TestEnvGuard::isolated(home.path());
+        let db = Database::init().expect("initialize isolated database");
+        for mut repo in SkillStore::default().repos {
+            repo.enabled = false;
+            db.save_skill_repo(&repo)
+                .expect("disable default repository");
+        }
+        let skill = seed_gitlab_skill(&db);
+
+        let error = SkillService::new()
+            .expect("create Skill service")
+            .install("acme/skills:demo", &AppType::Codex)
+            .await
+            .expect_err("a GitLab Skill must not be reused for a GitHub install");
+        assert!(
+            error.to_string().contains("SKILL_DIRECTORY_CONFLICT"),
+            "unexpected error: {error}"
+        );
+
+        let stored = db
+            .get_installed_skill(&skill.id)
+            .expect("load Skill")
+            .expect("find Skill");
+        assert!(!stored.apps.codex, "the GitLab Skill must stay untouched");
+    }
+
     #[test]
     fn storage_migration_rejects_a_poisoned_directory_before_moving_it() {
         let home = tempfile::tempdir().expect("create isolated home");
@@ -5019,6 +5121,84 @@ mod tests {
         assert_eq!(
             SkillService::repos_fingerprint(&repos),
             "a/repo@dev|b/repo@main"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(home_settings)]
+    fn load_index_after_migration_with_db_reuses_open_db_when_migration_not_pending() {
+        let temp = tempfile::tempdir().expect("create isolated home");
+        let _env = crate::test_support::TestEnvGuard::isolated(temp.path());
+        let db = crate::database::Database::init().expect("init db");
+        let skill = crate::services::skill::InstalledSkill {
+            id: "local:demo".to_string(),
+            name: "Demo".to_string(),
+            description: None,
+            directory: "demo".to_string(),
+            repo_owner: None,
+            repo_name: None,
+            repo_branch: None,
+            readme_url: None,
+            apps: SkillApps::only(&AppType::Claude),
+            installed_at: 1,
+            content_hash: None,
+            updated_at: 0,
+        };
+        db.save_skill(&skill).expect("save skill");
+        db.set_setting("skills_ssot_migration_pending", "false")
+            .expect("clear pending flag");
+
+        let index =
+            SkillService::load_index_after_migration_with_db(&db).expect("load index from db");
+        assert!(!index.ssot_migration_pending);
+        assert!(index.skills.contains_key("demo"));
+        assert!(!index.repos.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(home_settings)]
+    fn sync_to_app_dir_preserves_existing_matching_symlink_and_reuses_db() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().expect("create isolated home");
+        let _env = crate::test_support::TestEnvGuard::isolated(temp.path());
+        let db = crate::database::Database::init().expect("init db");
+        let ssot_skill = SkillService::get_ssot_dir()
+            .expect("ssot dir")
+            .join("demo-skill");
+        fs::create_dir_all(&ssot_skill).expect("create ssot skill");
+        fs::write(ssot_skill.join("SKILL.md"), "name: demo\n").expect("write skill");
+
+        let skill = crate::services::skill::InstalledSkill {
+            id: "local:demo-skill".to_string(),
+            name: "Demo Skill".to_string(),
+            description: None,
+            directory: "demo-skill".to_string(),
+            repo_owner: None,
+            repo_name: None,
+            repo_branch: None,
+            readme_url: None,
+            apps: SkillApps::only(&AppType::Claude),
+            installed_at: 1,
+            content_hash: None,
+            updated_at: 0,
+        };
+        db.save_skill(&skill).expect("save skill");
+        db.set_setting("skills_ssot_migration_pending", "false")
+            .expect("clear pending flag");
+
+        SkillService::sync_all_enabled_best_effort_with_db(&db).expect("first sync");
+        let dest = SkillService::get_app_skills_dir(&AppType::Claude)
+            .expect("claude skills dir")
+            .join("demo-skill");
+        let first_ino = fs::symlink_metadata(&dest).expect("symlink meta").ino();
+
+        SkillService::sync_all_enabled_best_effort_with_db(&db).expect("second sync");
+        let second_ino = fs::symlink_metadata(&dest).expect("symlink meta 2").ino();
+        assert_eq!(
+            first_ino, second_ino,
+            "matching symlink must not be recreated"
         );
     }
 }

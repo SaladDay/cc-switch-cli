@@ -43,8 +43,8 @@ pub(super) fn launch(
         .map_err(|err| AppError::Config(err.to_string()))?;
     let mut prepared = preview_launch_with(provider, &std::env::temp_dir(), resolve_codex_binary)?;
     let source_config = crate::codex_config::read_codex_config_text()?;
-    let sqlite_paths = crate::codex_state_db::codex_state_db_paths(&source, &source_config);
-    let sqlite_home = sqlite_paths.last().unwrap().parent().unwrap();
+    let sqlite_home = crate::codex_state_db::codex_explicit_sqlite_home(&source_config)
+        .unwrap_or_else(|| source.clone());
     // Config paths are relative to config.toml; environment paths use the cwd.
     let config_has_sqlite_home = source_config
         .parse::<DocumentMut>()

@@ -91,6 +91,7 @@ async fn buffered_failures_still_accumulate_output_tokens() {
         estimated_output_tokens: 9,
         upstream_error_summary: None,
         body_bytes: None,
+        force_response_model: None,
     };
 
     let _ = ResponseHandler::finish_buffered(
@@ -125,6 +126,7 @@ async fn interrupted_streams_keep_partial_output_estimate() {
         estimated_output_tokens: 0,
         upstream_error_summary: None,
         body_bytes: None,
+        force_response_model: None,
     };
 
     let response = ResponseHandler::finish_streaming(
@@ -157,6 +159,7 @@ async fn non_success_streams_accumulate_output_tokens_after_body_drains() {
         estimated_output_tokens: 0,
         upstream_error_summary: None,
         body_bytes: None,
+        force_response_model: None,
     };
 
     let response = ResponseHandler::finish_streaming(
@@ -191,6 +194,7 @@ async fn buffered_success_streaming_responses_do_not_record_termination_error() 
         estimated_output_tokens: 0,
         upstream_error_summary: None,
         body_bytes: Some(Bytes::from_static(b"transformed buffered fallback")),
+        force_response_model: None,
     };
 
     let response = ResponseHandler::finish_streaming(
@@ -263,6 +267,7 @@ async fn streaming_success_syncs_failover_state_after_body_drains() {
         estimated_output_tokens: 0,
         upstream_error_summary: None,
         body_bytes: None,
+        force_response_model: None,
     };
 
     let response = ResponseHandler::finish_streaming(
@@ -273,6 +278,7 @@ async fn streaming_success_syncs_failover_state_after_body_drains() {
             app_type: AppType::Claude,
             provider: failover.clone(),
             current_provider_id_at_start: current.id.clone(),
+            route_revision: None,
         }),
         None,
     )
@@ -388,6 +394,7 @@ async fn interrupted_stream_exposes_target_without_persisting_failover() {
         estimated_output_tokens: 0,
         upstream_error_summary: None,
         body_bytes: None,
+        force_response_model: None,
     };
 
     let response = ResponseHandler::finish_streaming(
@@ -398,6 +405,7 @@ async fn interrupted_stream_exposes_target_without_persisting_failover() {
             app_type: AppType::Claude,
             provider: failover,
             current_provider_id_at_start: current.id.clone(),
+            route_revision: None,
         }),
         None,
     )

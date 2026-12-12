@@ -40,6 +40,15 @@ pub(crate) fn prepare(
     let mut keys: Vec<String> = rows
         .iter()
         .filter(|p| !is_official(p))
+        .filter(|p| {
+            crate::proxy::providers::has_explicit_codex_third_party_upstream(p)
+                || p.settings_config
+                    .get("config")
+                    .and_then(Value::as_str)
+                    .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+                    .and_then(|doc| doc.get("openai_base_url")?.as_str().map(str::to_string))
+                    .is_some_and(|url| !url.trim().is_empty())
+        })
         .filter_map(|p| {
             p.settings_config
                 .get("auth")

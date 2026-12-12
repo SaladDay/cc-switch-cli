@@ -30,6 +30,7 @@ pub(super) fn render_mcp(
         Cell::from(crate::app_config::AppType::Gemini.as_str()),
         Cell::from(crate::app_config::AppType::OpenCode.as_str()),
         Cell::from(crate::app_config::AppType::Hermes.as_str()),
+        Cell::from(crate::app_config::AppType::Agy.as_str()),
     ])
     .style(Style::default().fg(theme.dim).add_modifier(Modifier::BOLD));
 
@@ -57,6 +58,11 @@ pub(super) fn render_mcp(
                 texts::tui_marker_inactive()
             }),
             Cell::from(if row.server.apps.hermes {
+                texts::tui_marker_active()
+            } else {
+                texts::tui_marker_inactive()
+            }),
+            Cell::from(if row.server.apps.agy {
                 texts::tui_marker_active()
             } else {
                 texts::tui_marker_inactive()
@@ -91,6 +97,11 @@ pub(super) fn render_mcp(
             .iter()
             .filter(|row| row.server.apps.hermes)
             .count(),
+        data.mcp
+            .rows
+            .iter()
+            .filter(|row| row.server.apps.agy)
+            .count(),
     );
     let body = render_page_frame(
         frame,
@@ -111,6 +122,7 @@ pub(super) fn render_mcp(
             Constraint::Length(8),
             Constraint::Length(10),
             Constraint::Length(8),
+            Constraint::Length(6),
         ],
     )
     .header(header)

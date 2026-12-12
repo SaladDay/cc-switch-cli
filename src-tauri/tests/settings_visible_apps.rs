@@ -17,6 +17,7 @@ mod app_config {
         OpenClaw,
         Hermes,
         Pi,
+        Agy,
     }
 
     impl AppType {
@@ -29,6 +30,7 @@ mod app_config {
                 AppType::OpenClaw => "openclaw",
                 AppType::Hermes => "hermes",
                 AppType::Pi => "pi",
+                AppType::Agy => "agy",
             }
         }
     }
@@ -397,6 +399,7 @@ fn default_visible_apps_hide_gemini() {
             AppType::Hermes,
             AppType::OpenClaw,
             AppType::Pi,
+            AppType::Agy,
         ]
     );
     assert!(!visible.is_enabled_for(&AppType::Gemini));
@@ -411,6 +414,7 @@ fn set_visible_apps_persists_visible_apps_as_camel_case_json() {
         claude: false,
         codex: true,
         gemini: true,
+        agy: false,
         opencode: false,
         openclaw: true,
         pi: false,
@@ -429,6 +433,7 @@ fn set_visible_apps_persists_visible_apps_as_camel_case_json() {
             "claude": false,
             "codex": true,
             "gemini": true,
+            "agy": false,
             "opencode": false,
             "openclaw": true,
             "hermes": true,
@@ -464,6 +469,7 @@ fn load_reads_valid_non_default_visible_apps_from_settings_json() {
             claude: false,
             codex: true,
             gemini: true,
+            agy: true,
             opencode: true,
             openclaw: false,
             pi: true,
@@ -478,6 +484,7 @@ fn load_reads_valid_non_default_visible_apps_from_settings_json() {
             AppType::OpenCode,
             AppType::Hermes,
             AppType::Pi,
+            AppType::Agy,
         ]
     );
 }
@@ -503,6 +510,7 @@ fn load_partial_visible_apps_object_uses_defaults_for_missing_keys() {
             claude: false,
             codex: true,
             gemini: false,
+            agy: true,
             opencode: true,
             openclaw: true,
             pi: true,
@@ -579,6 +587,7 @@ fn set_visible_apps_rejects_zero_selection() {
         claude: false,
         codex: false,
         gemini: false,
+        agy: false,
         opencode: false,
         openclaw: false,
         pi: false,
@@ -602,6 +611,7 @@ fn update_settings_rejects_all_false_visible_apps() {
             claude: false,
             codex: false,
             gemini: false,
+            agy: false,
             opencode: false,
             openclaw: false,
             pi: false,
@@ -657,7 +667,8 @@ fn load_normalizes_all_false_visible_apps_to_defaults() {
                 "opencode": false,
                 "openclaw": false,
                 "hermes": false,
-                "pi": false
+                "pi": false,
+                "agy": false
             }
         }),
     );
@@ -699,6 +710,7 @@ fn next_visible_app_wraps_and_skips_hidden_entries() {
         claude: true,
         codex: false,
         gemini: false,
+        agy: false,
         opencode: true,
         openclaw: true,
         pi: false,

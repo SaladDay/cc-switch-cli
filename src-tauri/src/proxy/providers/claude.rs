@@ -230,6 +230,12 @@ pub fn transform_claude_request_for_api_format(
     )
 }
 
+fn is_gemini_model_in_body(body: &Value) -> bool {
+    body.get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|model| model.to_ascii_lowercase().contains("gemini"))
+}
+
 pub fn transform_claude_request_for_api_format_with_shadow(
     body: serde_json::Value,
     provider: &Provider,
@@ -246,12 +252,18 @@ pub fn transform_claude_request_for_api_format_with_shadow(
         .filter(|session_id| !session_id.is_empty());
 
     match api_format {
-        "openai_responses" => super::transform_responses::anthropic_to_responses(
-            body,
-            explicit_cache_key.or(session_cache_key),
-            provider.is_codex_oauth(),
-            provider.codex_fast_mode_enabled(),
-        ),
+        "openai_responses" => {
+            let mut result = super::transform_responses::anthropic_to_responses(
+                body,
+                explicit_cache_key.or(session_cache_key),
+                provider.is_codex_oauth(),
+                provider.codex_fast_mode_enabled(),
+            )?;
+            if is_gemini_model_in_body(&result) {
+                super::transform_responses::demote_mid_conversation_system_messages(&mut result);
+            }
+            Ok(result)
+        }
         "openai_chat" => {
             let preserve_reasoning_content =
                 should_preserve_reasoning_content_for_openai_chat(provider, &body);
@@ -268,6 +280,9 @@ pub fn transform_claude_request_for_api_format_with_shadow(
             // OpenAI-compatible upstream omits usage from the SSE stream and the converted
             // Anthropic message_delta reports all-zero tokens (see #323).
             super::transform::inject_openai_stream_include_usage(&mut result);
+            if is_gemini_model_in_body(&result) {
+                super::transform::demote_mid_conversation_system_messages(&mut result);
+            }
             Ok(result)
         }
         "gemini_native" => super::transform_gemini::anthropic_to_gemini_with_shadow(
@@ -626,6 +641,9 @@ impl ProviderAdapter for ClaudeAdapter {
                 .header("originator", CODEX_OAUTH_ORIGINATOR)
                 .header("version", CODEX_OAUTH_CLIENT_VERSION),
             AuthStrategy::Google => request.header("x-goog-api-key", &auth.api_key),
+            AuthStrategy::GoogleWithBearer => request
+                .header("Authorization", format!("Bearer {}", auth.api_key))
+                .header("x-goog-api-key", &auth.api_key),
             AuthStrategy::GoogleOAuth => {
                 let token = auth.access_token.as_ref().unwrap_or(&auth.api_key);
                 request
@@ -911,7 +929,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_oauth_generation_uses_gpt6_compatible_identity() {
+    fn codex_oauth_generation_uses_current_client_identity() {
         let request = ClaudeAdapter::new()
             .add_auth_headers(
                 reqwest::Client::new().get("https://example.com"),
@@ -927,10 +945,10 @@ mod tests {
             .split('.')
             .map(|part| part.parse().unwrap())
             .collect();
-        // Official rust-v0.153.4 catalog: gpt-6-astra requires 0.153.0.
+        // The ChatGPT-account catalog only lists GPT-6.2 for Codex >= 0.169.0.
         assert!(
-            version.as_slice() >= [0, 153, 0].as_slice(),
-            "gpt-6-astra requires Codex >= 0.153.0; sent {version:?}"
+            version.as_slice() >= [0, 169, 0].as_slice(),
+            "ChatGPT OAuth requests should advertise Codex >= 0.169.0; sent {version:?}"
         );
     }
 
@@ -1444,5 +1462,90 @@ mod tests {
             transform_claude_request_for_api_format(body, &provider, "openai_chat", None).unwrap();
 
         assert!(result.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn gemini_chat_and_responses_send_mid_conversation_system_as_user() {
+        let generic: Provider = serde_json::from_value(json!({
+            "id": "generic",
+            "name": "Generic",
+            "settingsConfig": {
+                "env": { "ANTHROPIC_BASE_URL": "https://relay.example.com" }
+            }
+        }))
+        .unwrap();
+        let body = |model: &str| {
+            json!({
+                "model": model,
+                "max_tokens": 1024,
+                "system": "You are Claude Code.",
+                "messages": [
+                    { "role": "user", "content": "hi" },
+                    { "role": "assistant", "content": "ok" },
+                    { "role": "system", "content": "<total_tokens>9 tokens left</total_tokens>" },
+                    { "role": "user", "content": "next" }
+                ]
+            })
+        };
+        let chat_roles = |transformed: &Value| -> Vec<String> {
+            transformed["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["role"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let responses_roles = |transformed: &Value| -> Vec<String> {
+            transformed["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["role"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        let chat_gemini = transform_claude_request_for_api_format(
+            body("gemini-4-carbon"),
+            &generic,
+            "openai_chat",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            chat_roles(&chat_gemini),
+            ["system", "user", "assistant", "user", "user"]
+        );
+
+        let resp_gemini = transform_claude_request_for_api_format(
+            body("gemini-4-hydrogen"),
+            &generic,
+            "openai_responses",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            responses_roles(&resp_gemini),
+            ["user", "assistant", "user", "user"]
+        );
+
+        let chat_gpt =
+            transform_claude_request_for_api_format(body("gpt-4.1"), &generic, "openai_chat", None)
+                .unwrap();
+        assert_eq!(
+            chat_roles(&chat_gpt),
+            ["system", "user", "assistant", "system", "user"]
+        );
+
+        let resp_gpt = transform_claude_request_for_api_format(
+            body("gpt-5.4"),
+            &generic,
+            "openai_responses",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            responses_roles(&resp_gpt),
+            ["user", "assistant", "system", "user"]
+        );
     }
 }

@@ -430,6 +430,9 @@ fn try_build_bounded_title_enricher(
     db_paths: &[PathBuf],
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<CodexTitleEnricher>, TitleRunBuildError> {
+    if !session_index_path.exists() && !db_paths.iter().any(|path| path.exists()) {
+        return Ok(None);
+    }
     let mut builder = TitleRunBuilder::new(is_cancelled)?;
     append_session_index_title_candidates(session_index_path, &mut builder, is_cancelled)?;
     for (index, db_path) in db_paths.iter().enumerate() {
@@ -657,7 +660,7 @@ fn stream_sessions_in_config_dir_cancellable(
             }
         },
         |_| true,
-        cache::stat_target,
+        cache::stat_target_strict,
         move |on_target, cancel| {
             cache::visit_targets_recursive_cancellable(
                 &config_dir.join("sessions"),
@@ -973,7 +976,9 @@ fn parse_session_lines(path: &Path, head: &[String], tail: &[String]) -> Option<
         });
 
     let summary = summary.map(|text| truncate_summary(&text, 160));
-    let fallback_time = file_modified_ms(path);
+    let fallback_time = (created_at.is_none() || last_active_at.is_none())
+        .then(|| file_modified_ms(path))
+        .flatten();
 
     Some(SessionMeta {
         provider_id: PROVIDER_ID.to_string(),

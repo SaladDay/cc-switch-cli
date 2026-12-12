@@ -1,11 +1,9 @@
-use std::sync::Arc;
-
 use axum::{routing::post, Router};
-use cc_switch_lib::{Database, Provider, ProviderMeta, ProxyService};
+use cc_switch_lib::{Provider, ProviderMeta, ProxyService};
 use serde_json::{json, Value};
 
 use crate::helpers::{
-    bind_test_listener, handle_chat_completions_priced, handle_invalid_chat_completions,
+    bind_test_listener, handle_chat_completions_priced, handle_invalid_chat_completions, memory_db,
     parse_insert_values, set_claude_proxy_port_to_ephemeral, wait_for_request_log_lines,
     UpstreamState,
 };
@@ -25,7 +23,7 @@ async fn proxy_claude_openai_chat_success_logs_request_with_session_id_and_usage
         let _ = axum::serve(upstream_listener, upstream_router).await;
     });
 
-    let db = Arc::new(Database::memory().expect("create memory database"));
+    let (_home, db) = memory_db();
     let provider = Provider {
         id: "claude-openai-chat-log-success".to_string(),
         name: "Claude OpenAI Chat Log Success".to_string(),
@@ -126,7 +124,7 @@ async fn proxy_claude_buffered_transform_failure_logs_error_request_with_session
         let _ = axum::serve(upstream_listener, upstream_router).await;
     });
 
-    let db = Arc::new(Database::memory().expect("create memory database"));
+    let (_home, db) = memory_db();
     let provider = Provider {
         id: "claude-openai-chat-log-failure".to_string(),
         name: "Claude OpenAI Chat Log Failure".to_string(),

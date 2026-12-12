@@ -3,6 +3,7 @@
 //! 支持 DeepSeek、StepFun、SiliconFlow、OpenRouter、Novita AI 的账户余额查询。
 //! 返回 UsageResult 格式，与现有用量系统无缝对接。
 
+use crate::codex_config::codex_url_host_matches_any;
 use crate::provider::{UsageData, UsageResult};
 use std::time::Duration;
 
@@ -18,18 +19,18 @@ enum BalanceProvider {
 }
 
 fn detect_provider(base_url: &str) -> Option<BalanceProvider> {
-    let url = base_url.to_lowercase();
-    if url.contains("api.deepseek.com") {
+    let host_is = |hosts: &[&str]| codex_url_host_matches_any(base_url, hosts);
+    if host_is(&["api.deepseek.com"]) {
         Some(BalanceProvider::DeepSeek)
-    } else if url.contains("api.stepfun.ai") || url.contains("api.stepfun.com") {
+    } else if host_is(&["api.stepfun.ai", "api.stepfun.com"]) {
         Some(BalanceProvider::StepFun)
-    } else if url.contains("api.siliconflow.cn") {
+    } else if host_is(&["api.siliconflow.cn"]) {
         Some(BalanceProvider::SiliconFlow)
-    } else if url.contains("api.siliconflow.com") {
+    } else if host_is(&["api.siliconflow.com"]) {
         Some(BalanceProvider::SiliconFlowEn)
-    } else if url.contains("openrouter.ai") {
+    } else if host_is(&["openrouter.ai"]) {
         Some(BalanceProvider::OpenRouter)
-    } else if url.contains("api.novita.ai") {
+    } else if host_is(&["api.novita.ai"]) {
         Some(BalanceProvider::NovitaAI)
     } else {
         None
@@ -408,4 +409,39 @@ pub async fn get_balance(base_url: &str, api_key: &str) -> Result<UsageResult, S
     };
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn balance_provider_is_detected_by_host_not_substring() {
+        for url in [
+            "https://api.deepseek.com/anthropic",
+            "HTTPS://API.DEEPSEEK.COM",
+            "https://eu.api.deepseek.com:8443/v1",
+            "https://api.deepseek.com./v1",
+            "api.deepseek.com/v1",
+        ] {
+            assert!(
+                matches!(detect_provider(url), Some(BalanceProvider::DeepSeek)),
+                "{url}"
+            );
+        }
+        assert!(matches!(
+            detect_provider("https://openrouter.ai/api/v1"),
+            Some(BalanceProvider::OpenRouter)
+        ));
+        for url in [
+            "https://relay.example.com/api.deepseek.com/v1",
+            "https://relay.example.com/v1?upstream=https://api.deepseek.com",
+            "https://api.deepseek.com.relay.example.com/v1",
+            "https://xapi.deepseek.com/v1",
+            "https://relay.example.com/openrouter.ai/api/v1",
+            "https://openrouter.ai.cn/api",
+        ] {
+            assert!(detect_provider(url).is_none(), "{url}");
+        }
+    }
 }

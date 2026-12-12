@@ -10,11 +10,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::time::Duration;
 
 impl Database {
-    /// 获取设置值
-    pub fn get_setting(&self, key: &str) -> Result<Option<String>, AppError> {
-        let conn = lock_conn!(self.conn);
+    pub(crate) fn get_setting_on_conn(
+        conn: &Connection,
+        key: &str,
+    ) -> Result<Option<String>, AppError> {
         let mut stmt = conn
-            .prepare("SELECT value FROM settings WHERE key = ?1")
+            .prepare_cached("SELECT value FROM settings WHERE key = ?1")
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         let mut rows = stmt
@@ -30,15 +31,35 @@ impl Database {
         }
     }
 
-    /// 设置值
-    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), AppError> {
-        let conn = lock_conn!(self.conn);
+    pub(crate) fn set_setting_on_conn(
+        conn: &Connection,
+        key: &str,
+        value: &str,
+    ) -> Result<(), AppError> {
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
             params![key, value],
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    pub(crate) fn delete_setting_on_conn(conn: &Connection, key: &str) -> Result<(), AppError> {
+        conn.execute("DELETE FROM settings WHERE key = ?1", params![key])
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// 获取设置值
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, AppError> {
+        let conn = lock_conn!(self.conn);
+        Self::get_setting_on_conn(&conn, key)
+    }
+
+    /// 设置值
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), AppError> {
+        let conn = lock_conn!(self.conn);
+        Self::set_setting_on_conn(&conn, key, value)
     }
 
     /// 获取一次性布尔 flag。兼容历史写法 `"1"`。
@@ -51,16 +72,35 @@ impl Database {
     /// 删除设置值
     pub fn delete_setting(&self, key: &str) -> Result<(), AppError> {
         let conn = lock_conn!(self.conn);
-        conn.execute("DELETE FROM settings WHERE key = ?1", params![key])
-            .map_err(|e| AppError::Database(e.to_string()))?;
-        Ok(())
+        Self::delete_setting_on_conn(&conn, key)
     }
 
     // --- Config Snippets 辅助方法 ---
 
+    pub(crate) fn get_config_snippet_on_conn(
+        conn: &Connection,
+        app_type: &str,
+    ) -> Result<Option<String>, AppError> {
+        Self::get_setting_on_conn(conn, &format!("common_config_{app_type}"))
+    }
+
+    pub(crate) fn set_config_snippet_on_conn(
+        conn: &Connection,
+        app_type: &str,
+        snippet: Option<String>,
+    ) -> Result<(), AppError> {
+        let key = format!("common_config_{app_type}");
+        if let Some(value) = snippet {
+            Self::set_setting_on_conn(conn, &key, &value)
+        } else {
+            Self::delete_setting_on_conn(conn, &key)
+        }
+    }
+
     /// 获取通用配置片段
     pub fn get_config_snippet(&self, app_type: &str) -> Result<Option<String>, AppError> {
-        self.get_setting(&format!("common_config_{app_type}"))
+        let conn = lock_conn!(self.conn);
+        Self::get_config_snippet_on_conn(&conn, app_type)
     }
 
     /// 设置通用配置片段
@@ -69,12 +109,8 @@ impl Database {
         app_type: &str,
         snippet: Option<String>,
     ) -> Result<(), AppError> {
-        let key = format!("common_config_{app_type}");
-        if let Some(value) = snippet {
-            self.set_setting(&key, &value)
-        } else {
-            self.delete_setting(&key)
-        }
+        let conn = lock_conn!(self.conn);
+        Self::set_config_snippet_on_conn(&conn, app_type, snippet)
     }
 
     /// 通用配置片段“已被用户显式清空”标记的键名

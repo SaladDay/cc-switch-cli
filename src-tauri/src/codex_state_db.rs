@@ -12,15 +12,28 @@ pub(crate) const CODEX_STATE_DB_FILENAME: &str = "state_5.sqlite";
 
 const CODEX_SQLITE_HOME_ENV: &str = "CODEX_SQLITE_HOME";
 
+pub(crate) fn codex_explicit_sqlite_home(config_text: &str) -> Option<PathBuf> {
+    sqlite_home_from_codex_config(config_text).or_else(sqlite_home_from_env)
+}
+
+/// Resolve every candidate `state_5.sqlite` path: the config-dir DB,
+/// `<config_dir>/sqlite/`, and last the one Codex is configured to keep
+/// elsewhere (if any), so it wins when titles are merged in order.
+///
+/// `config_dir` is the Codex config dir (`~/.codex`); `config_text` is the raw
+/// `config.toml` contents, used to detect a `sqlite_home` override.
 pub(crate) fn codex_state_db_paths(config_dir: &Path, config_text: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     push_unique_path(&mut paths, config_dir.join(CODEX_STATE_DB_FILENAME));
-
-    // Codex config takes precedence over the environment override.
-    if let Some(sqlite_home) = sqlite_home_from_codex_config(config_text) {
-        push_unique_path(&mut paths, sqlite_home.join(CODEX_STATE_DB_FILENAME));
-    } else if let Some(sqlite_home) = sqlite_home_from_env() {
-        push_unique_path(&mut paths, sqlite_home.join(CODEX_STATE_DB_FILENAME));
+    push_unique_path(
+        &mut paths,
+        config_dir.join("sqlite").join(CODEX_STATE_DB_FILENAME),
+    );
+    // Explicit sqlite_home stays last so its titles win when merged in order.
+    if let Some(sqlite_home) = codex_explicit_sqlite_home(config_text) {
+        let explicit = sqlite_home.join(CODEX_STATE_DB_FILENAME);
+        paths.retain(|path| path != &explicit);
+        paths.push(explicit);
     }
     paths
 }
@@ -104,6 +117,7 @@ mod tests {
             codex_state_db_paths(temp.path(), &config_text),
             vec![
                 temp.path().join(CODEX_STATE_DB_FILENAME),
+                temp.path().join("sqlite").join(CODEX_STATE_DB_FILENAME),
                 sqlite_home.join(CODEX_STATE_DB_FILENAME),
             ]
         );
@@ -116,7 +130,10 @@ mod tests {
 
         assert_eq!(
             codex_state_db_paths(temp.path(), &config_text),
-            vec![temp.path().join(CODEX_STATE_DB_FILENAME)]
+            vec![
+                temp.path().join("sqlite").join(CODEX_STATE_DB_FILENAME),
+                temp.path().join(CODEX_STATE_DB_FILENAME),
+            ]
         );
     }
 
@@ -132,6 +149,7 @@ mod tests {
             codex_state_db_paths(&config_dir, "model = 'gpt-5'\n"),
             vec![
                 config_dir.join(CODEX_STATE_DB_FILENAME),
+                config_dir.join("sqlite").join(CODEX_STATE_DB_FILENAME),
                 sqlite_home.join(CODEX_STATE_DB_FILENAME),
             ]
         );
@@ -151,7 +169,45 @@ mod tests {
             codex_state_db_paths(&config_dir, &config_text),
             vec![
                 config_dir.join(CODEX_STATE_DB_FILENAME),
+                config_dir.join("sqlite").join(CODEX_STATE_DB_FILENAME),
                 config_home.join(CODEX_STATE_DB_FILENAME),
+            ]
+        );
+    }
+
+    #[test]
+    fn includes_default_sqlite_subdir_without_override() {
+        let temp = tempdir().expect("tempdir");
+        let paths = codex_state_db_paths(temp.path(), "");
+        assert!(paths.contains(&temp.path().join("sqlite").join(CODEX_STATE_DB_FILENAME)));
+        assert_eq!(paths[0], temp.path().join(CODEX_STATE_DB_FILENAME));
+    }
+
+    #[test]
+    fn explicit_sqlite_home_at_config_dir_stays_last() {
+        let temp = tempdir().expect("tempdir");
+        let config_text = format!("sqlite_home = '{}'\n", temp.path().display());
+        let paths = codex_state_db_paths(temp.path(), &config_text);
+        assert_eq!(
+            paths,
+            vec![
+                temp.path().join("sqlite").join(CODEX_STATE_DB_FILENAME),
+                temp.path().join(CODEX_STATE_DB_FILENAME),
+            ]
+        );
+    }
+
+    #[test]
+    fn sqlite_subdir_is_not_listed_twice() {
+        let temp = tempdir().expect("tempdir");
+        let sqlite_home = temp.path().join("sqlite");
+        let config_text = format!("sqlite_home = '{}'\n", sqlite_home.display());
+        let paths = codex_state_db_paths(temp.path(), &config_text);
+        assert_eq!(
+            paths,
+            vec![
+                temp.path().join(CODEX_STATE_DB_FILENAME),
+                sqlite_home.join(CODEX_STATE_DB_FILENAME),
             ]
         );
     }

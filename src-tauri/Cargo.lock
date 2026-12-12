@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "cc-switch"
-version = "5.11.4"
+version = "5.13.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -532,7 +532,6 @@ dependencies = [
  "log",
  "minisign",
  "minisign-verify",
- "once_cell",
  "percent-encoding",
  "ratatui",
  "regex",

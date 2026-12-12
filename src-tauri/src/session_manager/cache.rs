@@ -113,12 +113,6 @@ pub struct SessionScanCacheEntry {
     pub cache_version: i64,
 }
 
-/// `stat` a single path, returning its `(mtime_ns, size)`. Returns `None` when the
-/// path is missing, is not a regular file, or cannot be inspected.
-pub fn stat_target(path: &Path) -> Option<FileScanTarget> {
-    stat_target_strict(path).ok().flatten()
-}
-
 /// Strict counterpart used by authoritative streams. A concurrent removal is
 /// represented as `Ok(None)`; permission and other I/O failures remain errors
 /// so callers cannot accidentally publish a partial generation.
@@ -368,7 +362,7 @@ where
     F: Fn(&Path) -> O + Sync,
     O: IntoStreamParseResult,
     C: Fn(&SessionMeta) -> bool + Sync,
-    R: Fn(&Path) -> Option<FileScanTarget>,
+    R: Fn(&Path) -> std::io::Result<Option<FileScanTarget>>,
     W: FnOnce(
         &mut dyn FnMut(FileScanTarget) -> Result<(), StreamScanStop>,
         &(dyn Fn() -> bool + Sync),
@@ -377,6 +371,18 @@ where
     if is_cancelled() {
         return Err(StreamScanStop::Cancelled);
     }
+
+    let (pre_existing_count, pre_existing_max_rowid) = match store {
+        Some(store) => match store.provider_cache_summary(provider) {
+            Ok(summary) => summary,
+            Err(error) => {
+                log::warn!("session scan cache summary failed for {provider}: {error}");
+                (usize::MAX, i64::MAX)
+            }
+        },
+        None => (0, 0),
+    };
+    let has_pre_existing_cache = pre_existing_count > 0;
 
     let started = std::time::Instant::now();
     let mut stats = StreamScanStats::default();
@@ -391,6 +397,7 @@ where
         if batch.len() == STREAM_SCAN_BATCH_SIZE {
             process_stream_batch(
                 store,
+                has_pre_existing_cache,
                 provider,
                 force,
                 &parse,
@@ -409,6 +416,7 @@ where
     drop(accept_target);
     process_stream_batch(
         store,
+        has_pre_existing_cache,
         provider,
         force,
         &parse,
@@ -423,10 +431,11 @@ where
         return Err(StreamScanStop::Cancelled);
     }
 
-    if let Some(store) = store {
-        match store.delete_missing_for_provider_bounded(
+    if let Some(store) = store.filter(|_| has_pre_existing_cache) {
+        match store.delete_missing_for_provider_bounded_up_to(
             provider,
             STREAM_SCAN_BATCH_SIZE,
+            pre_existing_max_rowid,
             is_cancelled,
         ) {
             Ok(Some(deleted)) => {
@@ -470,6 +479,7 @@ where
 )]
 fn process_stream_batch<F, O, C, R>(
     store: Option<&ScanCacheStore>,
+    has_pre_existing_cache: bool,
     provider: &str,
     force: bool,
     parse: &F,
@@ -484,7 +494,7 @@ where
     F: Fn(&Path) -> O + Sync,
     O: IntoStreamParseResult,
     C: Fn(&SessionMeta) -> bool + Sync,
-    R: Fn(&Path) -> Option<FileScanTarget>,
+    R: Fn(&Path) -> std::io::Result<Option<FileScanTarget>>,
 {
     if batch.is_empty() {
         return Ok(());
@@ -493,20 +503,24 @@ where
         return Err(StreamScanStop::Cancelled);
     }
 
-    let paths: Vec<String> = batch
-        .iter()
-        .map(|target| target.path.to_string_lossy().into_owned())
-        .collect();
-    let cached = match store {
-        Some(store) => match store.load_batch_cancellable(provider, &paths, is_cancelled) {
-            Ok(Some(rows)) => rows,
-            Ok(None) => return Err(StreamScanStop::Cancelled),
-            Err(error) => {
-                log::warn!("session scan cache batch load failed for {provider}: {error}");
-                HashMap::new()
-            }
-        },
-        None => HashMap::new(),
+    let cached = if has_pre_existing_cache && !force {
+        let paths: Vec<String> = batch
+            .iter()
+            .map(|target| target.path.to_string_lossy().into_owned())
+            .collect();
+        match store {
+            Some(store) => match store.load_batch_cancellable(provider, &paths, is_cancelled) {
+                Ok(Some(rows)) => rows,
+                Ok(None) => return Err(StreamScanStop::Cancelled),
+                Err(error) => {
+                    log::warn!("session scan cache batch load failed for {provider}: {error}");
+                    HashMap::new()
+                }
+            },
+            None => HashMap::new(),
+        }
+    } else {
+        HashMap::new()
     };
 
     let mut to_parse = Vec::with_capacity(batch.len());
@@ -514,10 +528,8 @@ where
         if is_cancelled() {
             return Err(StreamScanStop::Cancelled);
         }
-        let key = target.path.to_string_lossy().into_owned();
-        let observed = authoritative_restat(restat, &target.path)?;
-        let hit = (!force)
-            .then(|| cached.get(&key))
+        let candidate = (!force)
+            .then(|| cached.get(target.path.to_string_lossy().as_ref()))
             .flatten()
             .filter(|row| {
                 row.cache_version == SCAN_CACHE_VERSION
@@ -529,12 +541,16 @@ where
             .filter(|meta| {
                 meta.source_mtime_ns
                     .is_none_or(|mtime| mtime == target.source_mtime_ns)
-            })
-            .filter(|_| {
-                observed
-                    .as_ref()
-                    .is_some_and(|fresh| same_fingerprint(fresh, &target))
             });
+        let hit = if let Some(meta) = candidate {
+            let observed = authoritative_restat(restat, &target.path)?;
+            observed
+                .as_ref()
+                .is_some_and(|fresh| same_fingerprint(fresh, &target))
+                .then_some(meta)
+        } else {
+            None
+        };
         if let Some(meta) = hit {
             if on_session(meta).is_break() {
                 return Err(StreamScanStop::SinkStopped);
@@ -603,7 +619,7 @@ where
         let Some(mut meta) = settled_meta else {
             // A stable parse-to-None means this file is authoritatively not a
             // session. Only this case may remove an older cache row.
-            if cached.contains_key(&key) {
+            if (force && has_pre_existing_cache) || cached.contains_key(&key) {
                 deletes.push(key);
             }
             return Ok(());
@@ -620,12 +636,14 @@ where
                     meta_json,
                     cache_version: SCAN_CACHE_VERSION,
                 }),
-                Err(_) if cached.contains_key(&key) => deletes.push(key.clone()),
+                Err(_) if (force && has_pre_existing_cache) || cached.contains_key(&key) => {
+                    deletes.push(key.clone())
+                }
                 Err(_) => {}
             }
         } else {
             stats.uncacheable = stats.uncacheable.saturating_add(1);
-            if cached.contains_key(&key) {
+            if (force && has_pre_existing_cache) || cached.contains_key(&key) {
                 deletes.push(key);
             }
         }
@@ -662,11 +680,10 @@ fn authoritative_restat<R>(
     path: &Path,
 ) -> Result<Option<FileScanTarget>, StreamScanStop>
 where
-    R: Fn(&Path) -> Option<FileScanTarget>,
+    R: Fn(&Path) -> std::io::Result<Option<FileScanTarget>>,
 {
-    match stat_target_strict(path) {
-        Ok(Some(_)) => Ok(restat(path)),
-        Ok(None) => Ok(None),
+    match restat(path) {
+        Ok(target) => Ok(target),
         Err(error) => {
             log::warn!(
                 "authoritative session re-stat failed at {}: {error}",
@@ -845,7 +862,7 @@ mod tests {
                 ))
             },
             |_| true,
-            stat_target,
+            stat_target_strict,
             |on_target, cancel| {
                 visit_targets_recursive_cancellable(dir.path(), "jsonl", on_target, cancel)
             },
@@ -884,7 +901,7 @@ mod tests {
             false,
             |_| Some(sample_meta("row")),
             |_| true,
-            stat_target,
+            stat_target_strict,
             |on_target, cancel| {
                 visit_targets_recursive_cancellable(dir.path(), "jsonl", on_target, cancel)
             },
@@ -909,7 +926,7 @@ mod tests {
                 Some(sample_meta("row"))
             },
             |_| true,
-            stat_target,
+            stat_target_strict,
             |on_target, cancel| {
                 visit_targets_recursive_cancellable(dir.path(), "jsonl", on_target, cancel)
             },
@@ -941,7 +958,7 @@ mod tests {
             false,
             |_| Some(sample_meta("unused")),
             |_| true,
-            stat_target,
+            stat_target_strict,
             |_, _| Err(StreamScanStop::Incomplete),
             &mut sink,
             &|| false,
@@ -977,7 +994,7 @@ mod tests {
             false,
             |_| Some(sample_meta("live")),
             |_| true,
-            stat_target,
+            stat_target_strict,
             |on_target, cancel| {
                 visit_targets_flat_cancellable(dir.path(), "jsonl", on_target, cancel)
             },
@@ -1016,7 +1033,7 @@ mod tests {
                 Some(sample_meta("moving"))
             },
             |_| true,
-            stat_target,
+            stat_target_strict,
             |on_target, cancel| {
                 visit_targets_flat_cancellable(dir.path(), "jsonl", on_target, cancel)
             },
@@ -1126,7 +1143,7 @@ mod tests {
                     ))
                 },
                 |_| true,
-                stat_target,
+                stat_target_strict,
                 |on_target, cancel| {
                     visit_targets_recursive_cancellable(dir.path(), "jsonl", on_target, cancel)
                 },
@@ -1194,7 +1211,9 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         std::fs::write(&sibling, "/tmp/project").expect("write sibling");
 
-        let mut target = stat_target(&source).expect("source target");
+        let mut target = stat_target_strict(&source)
+            .expect("stat")
+            .expect("source target");
         let source_mtime_ns = target.source_mtime_ns;
         mix_sibling_into_fingerprint_strict(&mut target, &sibling).expect("decorate fingerprint");
 

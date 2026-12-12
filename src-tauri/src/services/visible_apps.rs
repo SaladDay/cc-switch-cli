@@ -34,12 +34,13 @@ pub struct VisibleAppsStartupOutcome {
     pub should_prompt: bool,
 }
 
-const CONTROLLED_APPS: [AppType; 5] = [
+const CONTROLLED_APPS: [AppType; 6] = [
     AppType::Gemini,
     AppType::OpenCode,
     AppType::Hermes,
     AppType::OpenClaw,
     AppType::Pi,
+    AppType::Agy,
 ];
 
 pub fn detect_visible_app_installation() -> VisibleAppsDetection {
@@ -58,6 +59,8 @@ pub fn apply_startup_policy(
     detection: &VisibleAppsDetection,
 ) -> Result<VisibleAppsStartupOutcome, AppError> {
     let mut app_settings = settings::get_settings();
+    let original_visible_apps = app_settings.visible_apps.clone();
+    let original_visible_settings = app_settings.visible_apps_settings.clone();
     let mut visible_apps = app_settings.visible_apps.clone();
     let mut visible_settings = app_settings.visible_apps_settings.clone();
     let mut notices = Vec::new();
@@ -70,8 +73,10 @@ pub fn apply_startup_policy(
 
     if should_prompt {
         visible_settings.last_detected_installed = detection_string_map(detection);
-        app_settings.visible_apps_settings = visible_settings;
-        settings::update_settings(app_settings)?;
+        if visible_settings != original_visible_settings {
+            app_settings.visible_apps_settings = visible_settings;
+            settings::update_settings(app_settings)?;
+        }
         return Ok(VisibleAppsStartupOutcome {
             visible_apps,
             notices,
@@ -129,9 +134,11 @@ pub fn apply_startup_policy(
 
     visible_apps.normalize();
     visible_settings.last_detected_installed = detection_string_map(detection);
-    app_settings.visible_apps = visible_apps.clone();
-    app_settings.visible_apps_settings = visible_settings;
-    settings::update_settings(app_settings)?;
+    if visible_apps != original_visible_apps || visible_settings != original_visible_settings {
+        app_settings.visible_apps = visible_apps.clone();
+        app_settings.visible_apps_settings = visible_settings;
+        settings::update_settings(app_settings)?;
+    }
 
     Ok(VisibleAppsStartupOutcome {
         visible_apps,
@@ -191,6 +198,7 @@ pub fn app_display_name(app: &AppType) -> &'static str {
         AppType::Hermes => "Hermes",
         AppType::OpenClaw => "OpenClaw",
         AppType::Pi => "Pi",
+        AppType::Agy => "Antigravity",
     }
 }
 
@@ -322,6 +330,7 @@ mod tests {
             hermes: true,
             openclaw: false,
             pi: false,
+            agy: false,
         };
         settings.visible_apps_settings = VisibleAppsSettings {
             mode: VisibleAppsMode::Auto,
@@ -365,6 +374,7 @@ mod tests {
             hermes: false,
             openclaw: true,
             pi: false,
+            agy: false,
         };
         settings.visible_apps_settings = VisibleAppsSettings {
             mode: VisibleAppsMode::Manual,
@@ -433,6 +443,7 @@ mod tests {
             hermes: true,
             openclaw: true,
             pi: false,
+            agy: false,
         };
         settings.visible_apps_settings = VisibleAppsSettings {
             mode: VisibleAppsMode::Auto,

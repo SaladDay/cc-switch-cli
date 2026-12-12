@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
+#[cfg(test)]
 use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::app_config::AppType;
@@ -160,6 +161,7 @@ pub fn merge_env_live(
 
 /// Merge TOML documents, preferring incoming values on scalar mismatches and
 /// retaining local-only keys.
+#[cfg(test)]
 pub fn merge_toml_live(
     app_type: &AppType,
     target: impl Into<String>,
@@ -176,6 +178,7 @@ pub fn merge_toml_live(
 
 /// Base-aware TOML merge that prefers incoming, retaining user edits cc-switch
 /// did not touch and applying cc-switch's removals.
+#[cfg(test)]
 pub fn merge_toml_with_base_live(
     app_type: &AppType,
     target: impl Into<String>,
@@ -196,12 +199,14 @@ pub fn merge_toml_with_base_live(
     Ok(local_doc.to_string())
 }
 
+#[cfg(test)]
 fn parse_toml_live(text: &str, target: &str) -> Result<DocumentMut, AppError> {
     text.trim()
         .parse::<DocumentMut>()
         .map_err(|e| AppError::Config(format!("TOML parse error in {target}: {e}")))
 }
 
+#[cfg(test)]
 fn merge_toml_item(local: &mut Item, incoming: &Item) {
     if let Some(incoming_table) = incoming.as_table_like() {
         if let Some(local_table) = local.as_table_like_mut() {
@@ -216,6 +221,7 @@ fn merge_toml_item(local: &mut Item, incoming: &Item) {
     }
 }
 
+#[cfg(test)]
 fn merge_toml_item_with_base(local: &mut Item, base: Option<&Item>, incoming: &Item) {
     if base.is_some_and(|base| toml_items_equal(base, incoming)) {
         return;
@@ -236,6 +242,7 @@ fn merge_toml_item_with_base(local: &mut Item, base: Option<&Item>, incoming: &I
     }
 }
 
+#[cfg(test)]
 fn merge_toml_table_like(local: &mut dyn TableLike, incoming: &dyn TableLike) {
     for (key, incoming_item) in incoming.iter() {
         match local.get_mut(key) {
@@ -247,6 +254,7 @@ fn merge_toml_table_like(local: &mut dyn TableLike, incoming: &dyn TableLike) {
     }
 }
 
+#[cfg(test)]
 fn merge_toml_table_like_with_base(
     local: &mut dyn TableLike,
     base: Option<&dyn TableLike>,
@@ -293,6 +301,7 @@ fn merge_toml_table_like_with_base(
     }
 }
 
+#[cfg(test)]
 fn toml_items_equal(left: &Item, right: &Item) -> bool {
     match (
         left.as_value(),
@@ -308,6 +317,7 @@ fn toml_items_equal(left: &Item, right: &Item) -> bool {
     }
 }
 
+#[cfg(test)]
 fn toml_tables_equal(left: &dyn TableLike, right: &dyn TableLike) -> bool {
     left.iter().count() == right.iter().count()
         && left.iter().all(|(key, left_item)| {

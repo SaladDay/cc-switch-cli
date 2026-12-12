@@ -1431,6 +1431,7 @@ command = "echo"
                 gemini: false,
                 opencode: false,
                 hermes: false,
+                agy: false,
             },
             description: None,
             homepage: None,

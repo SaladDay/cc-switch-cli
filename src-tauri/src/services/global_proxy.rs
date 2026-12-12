@@ -1,9 +1,12 @@
 use percent_encoding::percent_decode_str;
+use std::sync::Mutex;
 
 use crate::database::Database;
 use crate::error::AppError;
 use crate::proxy::http_client;
 use crate::store::AppState;
+
+static PROXY_UPDATE: Mutex<()> = Mutex::new(());
 
 const PROXY_ENV_KEYS: [&str; 6] = [
     "HTTP_PROXY",
@@ -107,8 +110,13 @@ pub fn clear(state: &AppState) -> Result<Option<String>, AppError> {
 
 fn update(state: &AppState, full_url: Option<&str>) -> Result<Option<String>, AppError> {
     http_client::validate_proxy(full_url).map_err(AppError::InvalidInput)?;
-    state.db.set_global_proxy_url(full_url)?;
-    http_client::apply_proxy(full_url).map_err(AppError::Message)?;
+    {
+        let _update = PROXY_UPDATE
+            .lock()
+            .map_err(|_| AppError::Lock("Failed to lock global proxy update".to_string()))?;
+        state.db.set_global_proxy_url(full_url)?;
+        http_client::apply_proxy(full_url).map_err(AppError::Message)?;
+    }
 
     #[cfg(unix)]
     let reload_warning = [
@@ -163,6 +171,18 @@ pub fn initialize_http_client_from_disk_best_effort() {
         }
     };
     let _ = initialize(saved_url.as_deref());
+}
+
+pub(crate) fn reload_global_proxy_from_db(db: &Database) -> Result<(), String> {
+    let _update = PROXY_UPDATE
+        .lock()
+        .map_err(|_| "Failed to lock global proxy update".to_string())?;
+    let stored = db.get_global_proxy_url().map_err(|e| e.to_string())?;
+    if let Err(error) = http_client::apply_proxy(stored.as_deref()) {
+        let _ = http_client::apply_proxy(None);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn initialize(saved_url: Option<&str>) -> Result<(), ()> {
@@ -316,5 +336,34 @@ mod tests {
         assert_eq!(loaded.url, "socks5://127.0.0.1:1080");
         assert_eq!(loaded.username, "alice");
         assert_eq!(loaded.password, "secret");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn reload_follows_the_database_proxy_including_clearing_it() {
+        let _lock = http_client::lock_proxy_env();
+        let previous = http_client::get_current_proxy_url();
+        let db = Database::memory().expect("memory db");
+
+        http_client::apply_proxy(None).expect("start direct");
+        db.set_global_proxy_url(Some("http://127.0.0.1:7890"))
+            .expect("store proxy");
+        reload_global_proxy_from_db(&db).expect("reload proxy");
+        assert_eq!(
+            http_client::get_current_proxy_url().as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        db.set_global_proxy_url(None).expect("clear proxy");
+        reload_global_proxy_from_db(&db).expect("reload direct");
+        assert_eq!(http_client::get_current_proxy_url(), None);
+
+        http_client::apply_proxy(Some("http://127.0.0.1:7890")).expect("apply old proxy");
+        db.set_global_proxy_url(Some("://bad-proxy"))
+            .expect("store invalid proxy");
+        assert!(reload_global_proxy_from_db(&db).is_err());
+        assert_eq!(http_client::get_current_proxy_url(), None);
+
+        http_client::apply_proxy(previous.as_deref()).expect("restore proxy");
     }
 }
