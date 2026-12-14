@@ -80,6 +80,10 @@ struct ChatToResponsesState {
     output_items: Vec<(u32, Value)>,
     latest_usage: Option<Value>,
     finish_reason: Option<String>,
+    /// Set when the upstream sent `data: [DONE]`, the Chat Completions
+    /// end-of-stream marker. Some gateways end a normal stream with it but
+    /// never send a `finish_reason`.
+    saw_done: bool,
     tool_context: CodexToolContext,
 }
 
@@ -100,6 +104,7 @@ impl Default for ChatToResponsesState {
             output_items: Vec::new(),
             latest_usage: None,
             finish_reason: None,
+            saw_done: false,
             tool_context: CodexToolContext::default(),
         }
     }
@@ -559,11 +564,13 @@ impl ChatToResponsesState {
         events.extend(self.finalize_text());
         events.extend(self.finalize_tools());
 
-        // When finish_reason is absent, the stream was truncated without a proper
-        // completion signal.  Distinguish between streams that produced substantive
-        // output (report as incomplete) and those that produced nothing (report as
-        // failed with stream_truncated).
-        if self.finish_reason.is_none() {
+        // When both finish_reason and [DONE] are absent, the stream was truncated
+        // without a proper completion signal.  Distinguish between streams that
+        // produced substantive output (report as incomplete) and those that
+        // produced nothing (report as failed with stream_truncated).  [DONE]
+        // without finish_reason is a normal end and falls through to the
+        // finish_reason mapping below, which treats a missing value as completed.
+        if self.finish_reason.is_none() && !self.saw_done {
             let output = self.completed_output_items();
             let has_actionable_output = output.iter().any(is_actionable_response_item);
             if !has_actionable_output {
@@ -975,6 +982,7 @@ pub fn create_responses_sse_stream_from_chat_with_context<E: std::error::Error +
 
                         let data = data_parts.join("\n");
                         if data.trim() == "[DONE]" {
+                            state.saw_done = true;
                             for event in state.finalize() {
                                 yield Ok(event);
                             }
@@ -1473,6 +1481,27 @@ mod tests {
             terminal["response"]["incomplete_details"]["reason"],
             "max_output_tokens"
         );
+    }
+
+    #[tokio::test]
+    async fn done_without_finish_reason_emits_response_completed_event() {
+        let output = collect(vec![
+            "data: {\"id\":\"chatcmpl_nofr\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl_nofr\",\"model\":\"gpt-5.4\",\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        let events = parse_sse_events(&output);
+        let terminal = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .unwrap();
+
+        assert!(!output.contains("event: response.incomplete"));
+        assert!(!output.contains("stream_truncated"));
+        assert_eq!(terminal["response"]["status"], "completed");
+        assert!(output.contains("\"text\":\"hi\""));
+        assert!(output.contains("\"input_tokens\":4"));
     }
 
     #[tokio::test]
