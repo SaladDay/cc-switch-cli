@@ -478,6 +478,10 @@ pub struct LocalMigrations {
     /// 这样重新开启能把关闭期间落入 openai 桶的官方会话补迁进来。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_official_history_unify_v1: Option<CodexOfficialHistoryUnifyMigration>,
+    /// Markers this build does not know (for example ones written by the
+    /// desktop app). Kept so saving settings does not drop them.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -629,6 +633,19 @@ pub struct AppSettings {
     /// Codex 自定义端点列表
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub custom_endpoints_codex: HashMap<String, CustomEndpoint>,
+    /// Top-level keys this build does not know. The desktop app shares
+    /// settings.json and has settings the CLI lacks; keeping them here means
+    /// a CLI save writes them back instead of resetting them to defaults.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+    /// Keys of the `visibleApps` object this build has no field for (apps
+    /// only the desktop app supports). Held here rather than in
+    /// `VisibleApps`, so code that replaces the whole `visible_apps` value
+    /// (`set_visible_apps`) keeps them. Filled by `load`, written by `save`. Public
+    /// only so integration tests can build `AppSettings { .., ..Default::default() }`.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub visible_apps_extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn default_show_in_tray() -> bool {
@@ -688,6 +705,8 @@ impl Default for AppSettings {
             local_migrations: None,
             custom_endpoints_claude: HashMap::new(),
             custom_endpoints_codex: HashMap::new(),
+            extra: serde_json::Map::new(),
+            visible_apps_extra: serde_json::Map::new(),
         }
     }
 }
@@ -809,6 +828,7 @@ impl AppSettings {
         if let Ok(content) = fs::read_to_string(&path) {
             match serde_json::from_str::<AppSettings>(&content) {
                 Ok(mut settings) => {
+                    settings.visible_apps_extra = unknown_visible_apps_keys(&content);
                     settings.normalize_loaded();
                     settings
                 }
@@ -832,9 +852,31 @@ impl AppSettings {
         normalized.validate()?;
         let path = Self::settings_path();
 
-        write_json_file(&path, &normalized)?;
+        let mut value = serde_json::to_value(&normalized)
+            .map_err(|source| AppError::JsonSerialize { source })?;
+        if let Some(serde_json::Value::Object(apps)) = value.get_mut("visibleApps") {
+            for (key, entry) in &normalized.visible_apps_extra {
+                apps.entry(key.clone()).or_insert_with(|| entry.clone());
+            }
+        }
+        write_json_file(&path, &value)?;
         Ok(())
     }
+}
+
+/// Returns the entries of the file's `visibleApps` object that `VisibleApps`
+/// has no field for.
+fn unknown_visible_apps_keys(content: &str) -> serde_json::Map<String, serde_json::Value> {
+    let Ok(serde_json::Value::Object(mut root)) = serde_json::from_str(content) else {
+        return serde_json::Map::new();
+    };
+    let Some(serde_json::Value::Object(mut apps)) = root.remove("visibleApps") else {
+        return serde_json::Map::new();
+    };
+    if let Ok(serde_json::Value::Object(known)) = serde_json::to_value(VisibleApps::default()) {
+        apps.retain(|key, _| !known.contains_key(key));
+    }
+    apps
 }
 
 fn settings_store() -> &'static RwLock<AppSettings> {
@@ -1599,6 +1641,48 @@ mod tests {
             .codex_third_party_history_provider_bucket_v2
             .is_none());
         assert!(migrations.codex_provider_template_v2.is_none());
+    }
+
+    #[test]
+    fn saving_settings_keeps_keys_written_by_the_desktop_app() {
+        let home = tempfile::tempdir().expect("create isolated home");
+        let _environment = TestEnvGuard::isolated(home.path());
+        let path = home.path().join(".cc-switch/settings.json");
+        std::fs::create_dir_all(path.parent().expect("settings dir")).expect("create settings dir");
+        std::fs::write(
+            &path,
+            json!({
+                "showProviderSearch": true,
+                "sessionAutoSyncEnabled": false,
+                "visibleApps": { "claude": true, "codex": false, "claude-desktop": true },
+                "localMigrations": {
+                    "desktopOnlyMarker": { "completedAt": "2026-12-01T00:00:00Z" }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write desktop settings");
+        super::reload_test_settings();
+
+        set_preferred_editor(Some("vim".to_string())).expect("change a setting");
+        let mut apps = super::get_visible_apps();
+        apps.codex = true;
+        super::set_visible_apps(apps).expect("change visible apps");
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read settings"))
+                .expect("parse settings");
+        assert_eq!(persisted["showProviderSearch"], json!(true));
+        assert_eq!(persisted["sessionAutoSyncEnabled"], json!(false));
+        assert_eq!(persisted["visibleApps"]["claude-desktop"], json!(true));
+        assert_eq!(persisted["visibleApps"]["codex"], json!(true));
+        assert_eq!(
+            persisted["localMigrations"]["desktopOnlyMarker"]["completedAt"],
+            json!("2026-12-01T00:00:00Z")
+        );
+        assert_eq!(persisted["preferredEditor"], json!("vim"));
+
+        update_settings(AppSettings::default()).expect("reset isolated settings");
     }
 
     #[test]
