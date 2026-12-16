@@ -1,4 +1,4 @@
-use crate::config::write_json_file;
+use crate::config::{config_path_from_env, home_dir, write_json_file};
 use crate::error::AppError;
 use crate::provider::OpenCodeProviderConfig;
 use crate::services::provider::live_merge;
@@ -14,12 +14,24 @@ pub fn get_opencode_dir() -> PathBuf {
         return override_dir;
     }
 
-    dirs::home_dir()
-        .map(|home| home.join(".config").join("opencode"))
-        .unwrap_or_else(|| PathBuf::from(".config").join("opencode"))
+    if let Some(dir) = config_path_from_env("OPENCODE_CONFIG_DIR") {
+        return dir;
+    }
+
+    config_path_from_env("XDG_CONFIG_HOME")
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| home_dir().map(|home| home.join(".config")))
+        .unwrap_or_else(|| PathBuf::from(".config"))
+        .join("opencode")
 }
 
 pub fn get_opencode_config_path() -> PathBuf {
+    if let Some(override_dir) = get_opencode_override_dir() {
+        return override_dir.join("opencode.json");
+    }
+    if let Some(path) = config_path_from_env("OPENCODE_CONFIG") {
+        return path;
+    }
     get_opencode_dir().join("opencode.json")
 }
 
@@ -317,6 +329,36 @@ mod tests {
     use super::*;
     use crate::test_support::TestEnvGuard;
     use serde_json::json;
+
+    #[test]
+    fn opencode_config_resolves_xdg_and_explicit_overrides_in_order() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let _env = TestEnvGuard::isolated(temp.path());
+        let xdg_dir = temp.path().join("xdg");
+        let custom_dir = temp.path().join("custom");
+        let file_override = temp.path().join("explicit.json");
+        let manual_dir = temp.path().join("manual");
+
+        std::env::set_var("XDG_CONFIG_HOME", &xdg_dir);
+        assert_eq!(
+            get_opencode_config_path(),
+            xdg_dir.join("opencode/opencode.json")
+        );
+
+        std::env::set_var("OPENCODE_CONFIG_DIR", &custom_dir);
+        assert_eq!(get_opencode_config_path(), custom_dir.join("opencode.json"));
+
+        std::env::set_var("OPENCODE_CONFIG", &file_override);
+        assert_eq!(get_opencode_config_path(), file_override);
+        assert_eq!(get_opencode_dir(), custom_dir);
+
+        crate::settings::update_settings(crate::settings::AppSettings {
+            opencode_config_dir: Some(manual_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(get_opencode_config_path(), manual_dir.join("opencode.json"));
+    }
 
     fn provider_without_modalities(base_url: &str) -> Value {
         json!({

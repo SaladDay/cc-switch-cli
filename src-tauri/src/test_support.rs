@@ -43,6 +43,7 @@ pub(crate) struct TestEnvGuard {
     old_hermes_home: Option<OsString>,
     old_localappdata: Option<OsString>,
     old_xdg_runtime_dir: Option<OsString>,
+    old_agent_path_overrides: [(&'static str, Option<OsString>); 4],
 }
 
 impl TestEnvGuard {
@@ -57,12 +58,23 @@ impl TestEnvGuard {
         let old_hermes_home = std::env::var_os("HERMES_HOME");
         let old_localappdata = std::env::var_os("LOCALAPPDATA");
         let old_xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+        let old_agent_path_overrides = [
+            "GEMINI_CLI_HOME",
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_DIR",
+            "XDG_CONFIG_HOME",
+        ]
+        .map(|key| {
+            let old_value = std::env::var_os(key);
+            std::env::remove_var(key);
+            (key, old_value)
+        });
 
         std::env::set_var("HOME", home);
         std::env::set_var("USERPROFILE", home);
         std::env::set_var("CC_SWITCH_TEST_HOME", home);
         std::env::set_var("CC_SWITCH_CONFIG_DIR", home.join(".cc-switch"));
-        std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
         std::env::set_var("CODEX_HOME", home.join(".codex"));
         std::env::remove_var("HERMES_HOME");
         std::env::set_var("LOCALAPPDATA", home.join("AppData").join("Local"));
@@ -82,6 +94,7 @@ impl TestEnvGuard {
             old_hermes_home,
             old_localappdata,
             old_xdg_runtime_dir,
+            old_agent_path_overrides,
         }
     }
 
@@ -102,6 +115,9 @@ impl Drop for TestEnvGuard {
         restore_env("HERMES_HOME", &self.old_hermes_home);
         restore_env("LOCALAPPDATA", &self.old_localappdata);
         restore_env("XDG_RUNTIME_DIR", &self.old_xdg_runtime_dir);
+        for (key, value) in &self.old_agent_path_overrides {
+            restore_env(key, value);
+        }
         set_test_home_override(self.old_home.as_deref().map(Path::new));
         crate::settings::reload_test_settings();
     }

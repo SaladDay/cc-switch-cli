@@ -411,15 +411,16 @@ where
     changed
 }
 
-/// 从 ~/.claude.json 导入 mcpServers 到统一结构（v3.7.0+）
+/// 从当前 Claude profile 导入 mcpServers 到统一结构（v3.7.0+）
 /// 已存在的服务器将启用 Claude 应用，不覆盖其他字段和应用状态
 pub fn import_from_claude(config: &mut MultiAppConfig) -> Result<usize, AppError> {
-    let Some(text) = crate::claude_mcp::read_mcp_json()? else {
+    let path = crate::config::get_claude_mcp_path();
+    let Some(text) = crate::claude_mcp::read_mcp_json(&path)? else {
         return Ok(0);
     };
 
     let v: Value = serde_json::from_str(&text)
-        .map_err(|e| AppError::McpValidation(format!("解析 ~/.claude.json 失败: {e}")))?;
+        .map_err(|e| AppError::McpValidation(format!("解析 {} 失败: {e}", path.display())))?;
     let Some(map) = v.get("mcpServers").and_then(|x| x.as_object()) else {
         return Ok(0);
     };
