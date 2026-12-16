@@ -1,4 +1,4 @@
-use crate::config::write_text_file;
+use crate::config::{config_path_from_env, home_dir, write_text_file};
 use crate::error::AppError;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -11,7 +11,8 @@ pub fn get_gemini_dir() -> PathBuf {
         return custom;
     }
 
-    dirs::home_dir()
+    config_path_from_env("GEMINI_CLI_HOME")
+        .or_else(home_dir)
         .expect("无法获取用户主目录")
         .join(".gemini")
 }
