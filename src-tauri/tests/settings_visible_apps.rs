@@ -444,6 +444,89 @@ fn set_visible_apps_persists_visible_apps_as_camel_case_json() {
 
 #[test]
 #[serial]
+fn settings_writes_preserve_desktop_keys() {
+    let home = HomeGuard::new();
+    write_settings_json(
+        &home,
+        json!({
+            "showProviderSearch": true,
+            "sessionAutoSyncEnabled": false,
+            "codexQuotaProtection": { "enabled": false },
+            "visibleApps": { "claude": false, "codex": true, "claude-desktop": true },
+            "localMigrations": { "codexQuotaProtectionDefaultOnV1": true }
+        }),
+    );
+    reload_test_settings();
+
+    settings_impl::mark_codex_provider_template_migrated(
+        settings_impl::CodexProviderTemplateMigration {
+            completed_at: "2026-01-01T00:00:00Z".into(),
+            migrated_provider_ids: Vec::new(),
+        },
+    )
+    .expect("record startup migration");
+
+    let assert_preserved = |value: &serde_json::Value| {
+        assert_eq!(value["showProviderSearch"], true);
+        assert_eq!(value["sessionAutoSyncEnabled"], false);
+        assert_eq!(value["codexQuotaProtection"], json!({ "enabled": false }));
+        assert_eq!(value["visibleApps"]["claude"], false);
+        assert_eq!(value["visibleApps"]["claude-desktop"], true);
+        let migrations = &value["localMigrations"];
+        assert_eq!(migrations["codexQuotaProtectionDefaultOnV1"], true);
+        assert!(migrations["codexProviderTemplateV2"].is_object());
+    };
+    assert_preserved(&read_settings_json(&home));
+
+    reload_test_settings();
+    settings_impl::set_skill_sync_method(services::skill::SyncMethod::Copy)
+        .expect("change skill sync method");
+    let saved = read_settings_json(&home);
+    assert_eq!(saved["skillSyncMethod"], "copy");
+    assert_preserved(&saved);
+}
+
+#[test]
+#[serial]
+fn settings_save_keeps_new_desktop_fields_but_does_not_restore_cleared_fields() {
+    let home = HomeGuard::new();
+    write_settings_json(&home, json!({ "preferredEditor": "vim" }));
+    reload_test_settings();
+
+    // The desktop app can edit the file while the CLI has settings cached.
+    let mut desktop = read_settings_json(&home);
+    desktop["visibleApps"] = json!({ "claude-desktop": false });
+    desktop["sessionAutoSyncEnabled"] = json!(false);
+    write_settings_json(&home, desktop);
+
+    let mut settings = get_settings();
+    settings.preferred_editor = None;
+    settings.visible_apps = VisibleApps {
+        codex: false,
+        ..default_visible_apps()
+    };
+    update_settings(settings).expect("clear editor and replace visible apps");
+    let saved = read_settings_json(&home);
+    assert!(saved.get("preferredEditor").is_none());
+    assert_eq!(saved["visibleApps"]["codex"], false);
+    assert_eq!(saved["visibleApps"]["claude-desktop"], false);
+    assert_eq!(saved["sessionAutoSyncEnabled"], false);
+    assert!(saved.get("localMigrations").is_none());
+}
+
+#[test]
+#[serial]
+fn settings_save_leaves_unparseable_settings_untouched() {
+    let home = HomeGuard::new();
+    write_settings_json(&home, json!({ "visibleApps": null, "language": "zh" }));
+    let original = fs::read(settings_path(&home)).unwrap();
+    let settings = AppSettings::load();
+    assert!(settings.save().is_err());
+    assert_eq!(fs::read(settings_path(&home)).unwrap(), original);
+}
+
+#[test]
+#[serial]
 fn load_reads_valid_non_default_visible_apps_from_settings_json() {
     let home = HomeGuard::new();
     write_settings_json(
