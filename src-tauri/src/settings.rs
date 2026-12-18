@@ -692,6 +692,43 @@ impl Default for AppSettings {
     }
 }
 
+// Only the on-disk settings file is shared with the desktop app. Let Serde
+// consume the CLI's fields first, including ones omitted when cleared, so
+// only unrecognized keys are carried over to the next save.
+#[derive(Default, Deserialize)]
+struct WithUnknown<T> {
+    #[serde(flatten)]
+    _known: T,
+    #[serde(flatten)]
+    unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredSettings {
+    #[serde(default)]
+    visible_apps: WithUnknown<VisibleApps>,
+    local_migrations: Option<WithUnknown<LocalMigrations>>,
+    #[serde(flatten)]
+    root: WithUnknown<AppSettings>,
+}
+
+impl StoredSettings {
+    fn preserve_unknown_fields(self, output: &mut serde_json::Value) {
+        for (key, value) in self.root.unknown {
+            output[key] = value;
+        }
+        for (key, value) in self.visible_apps.unknown {
+            output["visibleApps"][key] = value;
+        }
+        if let Some(migrations) = self.local_migrations {
+            for (key, value) in migrations.unknown {
+                output["localMigrations"][key] = value;
+            }
+        }
+    }
+}
+
 impl AppSettings {
     fn settings_path() -> PathBuf {
         // settings.json 可以跟随 CC_SWITCH_CONFIG_DIR，且不会形成循环依赖：
@@ -832,8 +869,19 @@ impl AppSettings {
         normalized.validate()?;
         let path = Self::settings_path();
 
-        write_json_file(&path, &normalized)?;
-        Ok(())
+        // Read at save time so desktop-only changes made since load are kept.
+        let mut output = serde_json::to_value(&normalized)
+            .map_err(|source| AppError::JsonSerialize { source })?;
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let stored = serde_json::from_slice::<StoredSettings>(&bytes)
+                    .map_err(|err| AppError::Config(format!("{}: {err}", path.display())))?;
+                stored.preserve_unknown_fields(&mut output);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(AppError::io(&path, err)),
+        }
+        write_json_file(&path, &output)
     }
 }
 
