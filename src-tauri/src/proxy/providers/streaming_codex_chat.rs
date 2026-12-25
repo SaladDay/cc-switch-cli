@@ -80,6 +80,7 @@ struct ChatToResponsesState {
     output_items: Vec<(u32, Value)>,
     latest_usage: Option<Value>,
     finish_reason: Option<String>,
+    saw_done: bool,
     tool_context: CodexToolContext,
 }
 
@@ -100,6 +101,7 @@ impl Default for ChatToResponsesState {
             output_items: Vec::new(),
             latest_usage: None,
             finish_reason: None,
+            saw_done: false,
             tool_context: CodexToolContext::default(),
         }
     }
@@ -559,13 +561,14 @@ impl ChatToResponsesState {
         events.extend(self.finalize_text());
         events.extend(self.finalize_tools());
 
-        // When finish_reason is absent, the stream was truncated without a proper
-        // completion signal.  Distinguish between streams that produced substantive
+        // Without finish_reason or [DONE] the stream was truncated.  Some upstreams
+        // omit finish_reason, so [DONE] after actionable output also completes it.
+        // Distinguish between streams that produced substantive
         // output (report as incomplete) and those that produced nothing (report as
         // failed with stream_truncated).
-        if self.finish_reason.is_none() {
-            let output = self.completed_output_items();
-            let has_actionable_output = output.iter().any(is_actionable_response_item);
+        let output = self.completed_output_items();
+        let has_actionable_output = output.iter().any(is_actionable_response_item);
+        if self.finish_reason.is_none() && !(self.saw_done && has_actionable_output) {
             if !has_actionable_output {
                 events.push(self.failed_event(
                     "Stream truncated before any output was produced".to_string(),
@@ -581,8 +584,6 @@ impl ChatToResponsesState {
         }
 
         let (status, incomplete_reason) = chat_response_status(self.finish_reason.as_deref());
-        let output = self.completed_output_items();
-        let has_actionable_output = output.iter().any(is_actionable_response_item);
         if status == "completed" && self.reasoning.added && !has_actionable_output {
             events.push(
                 self.failed_event(
@@ -975,6 +976,7 @@ pub fn create_responses_sse_stream_from_chat_with_context<E: std::error::Error +
 
                         let data = data_parts.join("\n");
                         if data.trim() == "[DONE]" {
+                            state.saw_done = true;
                             for event in state.finalize() {
                                 yield Ok(event);
                             }
@@ -1492,6 +1494,18 @@ mod tests {
             terminal["response"]["incomplete_details"]["reason"],
             "stream_truncated"
         );
+    }
+
+    #[tokio::test]
+    async fn done_without_finish_reason_emits_response_completed_event() {
+        let output = collect(vec![
+            "data: {\"id\":\"chatcmpl_done\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+
+        assert!(output.contains("event: response.completed"));
+        assert!(!output.contains("stream_truncated"));
     }
 
     #[tokio::test]
