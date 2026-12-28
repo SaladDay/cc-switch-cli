@@ -35,45 +35,31 @@ pub fn get_home_dir() -> PathBuf {
 ///
 /// Priority: `CLAUDE_CONFIG_DIR` env var > cc-switch settings override > `$HOME/.claude`
 pub fn get_claude_config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
-        let dir = PathBuf::from(dir);
-        if !dir.as_os_str().is_empty() && !dir.to_string_lossy().trim().is_empty() {
-            return dir;
-        }
-    }
-    if let Some(custom) = crate::settings::get_claude_override_dir() {
-        return custom;
-    }
+    config_path_from_env("CLAUDE_CONFIG_DIR")
+        .or_else(crate::settings::get_claude_override_dir)
+        .unwrap_or_else(default_claude_config_dir)
+}
 
+pub(crate) fn config_path_from_env(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|value| !value.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+}
+
+fn default_claude_config_dir() -> PathBuf {
     home_dir().expect("无法获取用户主目录").join(".claude")
 }
 
-/// 默认 Claude MCP 配置文件路径 (~/.claude.json)
-pub fn get_default_claude_mcp_path() -> PathBuf {
-    home_dir().expect("无法获取用户主目录").join(".claude.json")
-}
-
-fn derive_mcp_path_from_override(dir: &Path) -> Option<PathBuf> {
-    let file_name = dir
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())?
-        .trim()
-        .to_string();
-    if file_name.is_empty() {
-        return None;
-    }
-    let parent = dir.parent().unwrap_or_else(|| Path::new(""));
-    Some(parent.join(format!("{file_name}.json")))
-}
-
-/// 获取 Claude MCP 配置文件路径，若设置了目录覆盖则与覆盖目录同级
+/// 获取 Claude MCP 配置文件路径。自定义 profile 使用目录内的 `.claude.json`。
 pub fn get_claude_mcp_path() -> PathBuf {
-    if let Some(custom_dir) = crate::settings::get_claude_override_dir() {
-        if let Some(path) = derive_mcp_path_from_override(&custom_dir) {
-            return path;
-        }
+    if let Some(dir) = config_path_from_env("CLAUDE_CONFIG_DIR") {
+        return dir.join(".claude.json");
     }
-    get_default_claude_mcp_path()
+    let default_dir = default_claude_config_dir();
+    crate::settings::get_claude_override_dir()
+        .filter(|dir| *dir != default_dir)
+        .map(|dir| dir.join(".claude.json"))
+        .unwrap_or_else(|| default_dir.with_file_name(".claude.json"))
 }
 
 /// 获取 Claude Code 主配置文件路径
@@ -920,33 +906,31 @@ mod tests {
     }
 
     #[test]
-    fn derive_mcp_path_from_override_preserves_folder_name() {
-        let override_dir = PathBuf::from("/tmp/profile/.claude");
-        let derived = derive_mcp_path_from_override(&override_dir)
-            .expect("should derive path for nested dir");
-        assert_eq!(derived, PathBuf::from("/tmp/profile/.claude.json"));
+    fn claude_mcp_resolves_manual_profiles_without_an_environment_override() {
+        let home = tempfile::tempdir().expect("create temp home");
+        let _home = TestEnvGuard::isolated(home.path());
+        for (override_dir, expected) in [
+            (None, home.path().join(".claude.json")),
+            (Some("~/.claude"), home.path().join(".claude.json")),
+            (
+                Some("~/claude-custom"),
+                home.path().join("claude-custom/.claude.json"),
+            ),
+        ] {
+            let _settings = SettingsGuard::with_claude_config_dir(override_dir);
+            assert_eq!(get_claude_mcp_path(), expected);
+        }
     }
 
     #[test]
-    fn derive_mcp_path_from_override_handles_non_hidden_folder() {
-        let override_dir = PathBuf::from("/data/claude-config");
-        let derived = derive_mcp_path_from_override(&override_dir)
-            .expect("should derive path for standard dir");
-        assert_eq!(derived, PathBuf::from("/data/claude-config.json"));
-    }
+    fn claude_mcp_uses_in_directory_file_even_when_env_points_to_default_dir() {
+        let home = tempfile::tempdir().expect("create temp home");
+        let _home = TestEnvGuard::isolated(home.path());
+        let _settings = SettingsGuard::with_claude_config_dir(Some("~/manual-profile"));
+        let dir = home.path().join(".claude");
+        let _env = ConfigDirEnvGuard::new("CLAUDE_CONFIG_DIR", Some(dir.to_str().unwrap()));
 
-    #[test]
-    fn derive_mcp_path_from_override_supports_relative_rootless_dir() {
-        let override_dir = PathBuf::from("claude");
-        let derived = derive_mcp_path_from_override(&override_dir)
-            .expect("should derive path for single segment");
-        assert_eq!(derived, PathBuf::from("claude.json"));
-    }
-
-    #[test]
-    fn derive_mcp_path_from_root_like_dir_returns_none() {
-        let override_dir = PathBuf::from("/");
-        assert!(derive_mcp_path_from_override(&override_dir).is_none());
+        assert_eq!(get_claude_mcp_path(), dir.join(".claude.json"));
     }
 
     #[test]

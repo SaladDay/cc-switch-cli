@@ -588,10 +588,13 @@ cc-switch update --version vX.Y.Z    # 更新到指定版本
 
 **实时配置：**
 - Claude: `~/.claude/settings.json`（供应商 / 通用配置）, `~/.claude.json`（MCP）, `~/.claude/CLAUDE.md`（提示词）
+  - 设置 `CLAUDE_CONFIG_DIR` 或在 CC-Switch 中指定自定义目录后，MCP 使用所选目录内的 `.claude.json`。仅通过 CC-Switch 手动指向默认目录 `~/.claude` 时，仍使用 `~/.claude.json`。旧文件保留原位，可运行 `cc-switch mcp sync` 将已管理的服务器写入所选配置。
 - Codex: `~/.codex/auth.json`（认证状态）, `~/.codex/config.toml`（供应商 / 通用配置 + MCP）, `~/.codex/AGENTS.md`（提示词）
   - Codex 配置目录优先使用 CC-Switch 的手动覆盖设置；未配置覆盖时，如果 `$CODEX_HOME` 指向已存在的目录则跟随 Codex 使用它，否则使用 `$HOME/.codex`。
 - Gemini: `~/.gemini/.env`（供应商环境变量）, `~/.gemini/settings.json`（设置 + MCP）, `~/.gemini/GEMINI.md`（提示词）
+  - 未设置手动覆盖时，`GEMINI_CLI_HOME` 将配置目录切换为 `$GEMINI_CLI_HOME/.gemini`。
 - OpenCode: `~/.config/opencode/opencode.json`（供应商 + MCP + 运行时配置）, `~/.config/opencode/AGENTS.md`（提示词）
+  - 未设置手动覆盖时，`OPENCODE_CONFIG` 指定 JSON 配置文件。否则依次使用 `OPENCODE_CONFIG_DIR`、`$XDG_CONFIG_HOME/opencode` 或默认目录。
 - Hermes: `~/.hermes/config.yaml`（供应商 + MCP + 记忆设置）, `~/.hermes/AGENTS.md`（提示词）, `~/.hermes/skills/`（技能）, `~/.hermes/memories/`（记忆）
 - OpenClaw: `~/.openclaw/openclaw.json`（供应商 + Env/Tools/Agents Defaults）, `~/.openclaw/AGENTS.md`（提示词）
 - Pi: `~/.pi/agent/models.json`（增量供应商）, `~/.pi/agent/settings.json`（只读默认项 / 会话位置）, `~/.pi/agent/AGENTS.md`、`SYSTEM.md`、`APPEND_SYSTEM.md`、`prompts/`、`skills/` 与 `sessions/`

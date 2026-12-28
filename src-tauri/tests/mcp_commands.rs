@@ -12,6 +12,107 @@ mod support;
 use support::{ensure_test_home, lock_test_mutex, reset_test_fs, state_from_config};
 
 #[test]
+fn claude_mcp_keeps_custom_and_default_profiles_isolated() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let home = ensure_test_home();
+    let manual_dir = home.join(".claude/manual");
+    fs::create_dir_all(&manual_dir).unwrap();
+    cc_switch_lib::update_settings(cc_switch_lib::AppSettings {
+        claude_config_dir: Some(manual_dir.to_string_lossy().into_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    let default_path = home.join(".claude.json");
+    let default_config =
+        r#"{"hasCompletedOnboarding":true,"mcpServers":{"default-only":{"command":"echo"}}}"#;
+    fs::write(&default_path, default_config).unwrap();
+    let state = state_from_config(MultiAppConfig::default());
+
+    assert_eq!(McpService::import_from_claude(&state).unwrap(), 0);
+    assert!(!manual_dir.join(".claude.json").exists());
+    let legacy_path = manual_dir.with_extension("json");
+    assert!(!legacy_path.exists());
+    fs::write(&legacy_path, default_config).unwrap();
+
+    let profile_dir = home.join(".claude/profile");
+    fs::create_dir_all(&profile_dir).unwrap();
+    std::env::set_var("CLAUDE_CONFIG_DIR", &profile_dir);
+    let profile_path = profile_dir.join(".claude.json");
+    fs::write(
+        &profile_path,
+        r#"{"mcpServers":{"custom-only":{"command":"echo"}}}"#,
+    )
+    .unwrap();
+
+    assert_eq!(McpService::import_from_claude(&state).unwrap(), 1);
+    assert!(McpService::get_all_servers(&state)
+        .unwrap()
+        .contains_key("custom-only"));
+    fs::remove_file(&profile_path).unwrap();
+    McpService::sync_enabled_for_app(&state, &AppType::Claude).unwrap();
+
+    let profile: serde_json::Value = cc_switch_lib::read_json_file(&profile_path).unwrap();
+    assert_eq!(profile["mcpServers"]["custom-only"]["command"], "echo");
+    assert!(profile["mcpServers"]["default-only"].is_null());
+    assert!(profile["hasCompletedOnboarding"].is_null());
+    assert_eq!(fs::read_to_string(default_path).unwrap(), default_config);
+    assert_eq!(fs::read_to_string(legacy_path).unwrap(), default_config);
+    std::env::remove_var("CLAUDE_CONFIG_DIR");
+}
+
+#[test]
+fn gemini_mcp_import_and_sync_follow_gemini_cli_home() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let home = ensure_test_home();
+    let state = state_from_config(MultiAppConfig::default());
+    let gemini_home = home.join(".gemini/profile");
+    let config_dir = gemini_home.join(".gemini");
+    fs::create_dir_all(&config_dir).unwrap();
+    std::env::set_var("GEMINI_CLI_HOME", &gemini_home);
+    let path = config_dir.join("settings.json");
+    fs::write(&path, r#"{"mcpServers":{"probe":{"command":"echo"}}}"#).unwrap();
+    assert_eq!(McpService::import_from_gemini(&state).unwrap(), 1);
+    fs::write(&path, r#"{"theme":"test"}"#).unwrap();
+    McpService::sync_enabled_for_app(&state, &AppType::Gemini).unwrap();
+
+    let config: serde_json::Value = cc_switch_lib::read_json_file(&path).unwrap();
+    assert_eq!(config["mcpServers"]["probe"]["command"], "echo");
+    assert_eq!(config["theme"], "test");
+    assert!(!home.join(".gemini/settings.json").exists());
+    std::env::remove_var("GEMINI_CLI_HOME");
+}
+
+#[test]
+fn opencode_mcp_import_and_sync_follow_explicit_config_file() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let home = ensure_test_home();
+    let state = state_from_config(MultiAppConfig::default());
+    let config_dir = home.join(".config/profile");
+    fs::create_dir_all(&config_dir).unwrap();
+    let path = config_dir.join("custom.json");
+    std::env::set_var("OPENCODE_CONFIG", &path);
+    std::env::set_var("OPENCODE_CONFIG_DIR", home.join(".config/absent"));
+    fs::write(
+        &path,
+        r#"{"mcp":{"probe":{"type":"local","command":["echo"]}}}"#,
+    )
+    .unwrap();
+    assert_eq!(McpService::import_from_opencode(&state).unwrap(), 1);
+    fs::write(&path, r#"{"model":"test/model"}"#).unwrap();
+    McpService::sync_enabled_for_app(&state, &AppType::OpenCode).unwrap();
+
+    let config: serde_json::Value = cc_switch_lib::read_json_file(&path).unwrap();
+    assert_eq!(config["mcp"]["probe"]["command"], json!(["echo"]));
+    assert_eq!(config["model"], "test/model");
+    assert!(!home.join(".config/opencode/opencode.json").exists());
+    std::env::remove_var("OPENCODE_CONFIG");
+    std::env::remove_var("OPENCODE_CONFIG_DIR");
+}
+
+#[test]
 fn import_default_config_claude_persists_provider() {
     let _guard = lock_test_mutex();
     reset_test_fs();
@@ -167,7 +268,7 @@ fn import_mcp_from_claude_invalid_json_preserves_state() {
         McpService::import_from_claude(&state).expect_err("invalid json should bubble up error");
     match err {
         AppError::McpValidation(msg) => assert!(
-            msg.contains("解析 ~/.claude.json 失败"),
+            msg.contains(&format!("解析 {} 失败", mcp_path.display())),
             "unexpected error message: {msg}"
         ),
         other => panic!("unexpected error variant: {other:?}"),

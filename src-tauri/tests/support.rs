@@ -28,7 +28,10 @@ pub fn ensure_test_home() -> &'static Path {
     std::env::set_var("XDG_RUNTIME_DIR", home.join(".runtime"));
     std::env::set_var("XDG_STATE_HOME", home.join(".state"));
     std::env::set_var("CC_SWITCH_CONFIG_DIR", home.join(".cc-switch"));
-    std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
+    std::env::remove_var("CLAUDE_CONFIG_DIR");
+    std::env::remove_var("GEMINI_CLI_HOME");
+    std::env::remove_var("OPENCODE_CONFIG");
+    std::env::remove_var("OPENCODE_CONFIG_DIR");
     std::env::set_var("CODEX_HOME", home.join(".codex"));
     std::env::set_var("HERMES_HOME", home.join(".hermes"));
     std::env::set_var("LOCALAPPDATA", home.join("AppData").join("Local"));
