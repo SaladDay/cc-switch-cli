@@ -5010,6 +5010,43 @@ fn stream_check_result_lines_include_core_fields() {
 }
 
 #[test]
+fn stream_check_404_reports_reachability_and_explains_what_was_checked() {
+    use crate::cli::i18n::{use_test_language, Language};
+    use crate::services::stream_check::{HealthStatus, StreamCheckResult};
+
+    let result = StreamCheckResult {
+        status: HealthStatus::Operational,
+        success: true,
+        message: "Reachable".to_string(),
+        response_time_ms: Some(337),
+        http_status: Some(404),
+        model_used: String::new(),
+        tested_at: 1_700_000_000,
+        retry_count: 0,
+        error_category: None,
+    };
+
+    for (language, status, scope) in [
+        (
+            Language::English,
+            "Status: reachable",
+            "Checks HTTP reachability only. API keys, models, and inference are not verified.",
+        ),
+        (
+            Language::Chinese,
+            "状态: 可达",
+            "仅检查 HTTP 连通性，不验证 API 密钥、模型或推理能力。",
+        ),
+    ] {
+        let _language = use_test_language(language);
+        let lines = build_stream_check_result_lines("Nvidia", &result);
+        assert!(lines.iter().any(|line| line == status), "{lines:?}");
+        assert!(lines.iter().any(|line| line == "HTTP: 404"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == scope), "{lines:?}");
+    }
+}
+
+#[test]
 fn external_editor_helper_replaces_editor_buffer_and_keeps_initial_text() {
     let mut app = App::new(Some(crate::AppType::Claude));
     app.open_editor(

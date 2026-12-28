@@ -1120,6 +1120,7 @@ pub(crate) fn build_stream_check_result_lines(
         texts::tui_stream_check_line_status(stream_check_status_label(&result.status)),
         texts::tui_stream_check_line_response_time(&response_time),
         texts::tui_stream_check_line_http_status(&http_status),
+        texts::tui_stream_check_scope().to_string(),
         texts::tui_stream_check_line_model(&model),
         texts::tui_stream_check_line_retries(&result.retry_count.to_string()),
         texts::tui_stream_check_line_message(&result.message),

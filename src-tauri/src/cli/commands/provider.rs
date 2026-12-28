@@ -795,7 +795,7 @@ pub enum ProviderCommand {
         /// Provider ID to test
         id: String,
     },
-    /// Run stream health check for a provider
+    /// Check HTTP reachability for a provider
     StreamCheck {
         /// Provider ID to check
         id: String,
