@@ -7,6 +7,15 @@ All notable changes to CC Switch CLI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.13.1] - 2026-12-28
+
+### Fixed
+
+- Turning on **proxy takeover or automatic failover** preserves saved provider credentials. Codex failover uses the credentials of the selected provider. [#646](https://github.com/SaladDay/cc-switch-cli/pull/646)
+- Saving CLI preferences preserves **shared desktop settings**, including nested sync options. The CLI leaves malformed settings files untouched. [#647](https://github.com/SaladDay/cc-switch-cli/pull/647)
+- **WebDAV and S3 uploads** stop before writing plaintext if local or remote encryption is enabled. They also stop if the CLI cannot validate the remote manifest. [#648](https://github.com/SaladDay/cc-switch-cli/pull/648)
+- **MCP operations** now use the selected configuration paths for Claude Code, Gemini CLI and OpenCode. New Claude profiles no longer inherit a copy of your personal settings. OpenCode also removes providers from the selected file. [#648](https://github.com/SaladDay/cc-switch-cli/pull/648)
+
 ## [5.13.0] - 2026-12-10
 
 ### Added
