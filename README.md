@@ -316,6 +316,22 @@ On Windows, run the built executable directly from PowerShell:
 .\target\release\cc-switch.exe --version
 ```
 
+### Agent skills marketplace
+
+This repository ships an agent-agnostic skills marketplace for coding agents that can install plugins from git. Primary entry: [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). Claude Code and Codex manifests are also included.
+
+```bash
+# Claude Code
+claude plugin marketplace add SaladDay/cc-switch-cli
+claude plugin install cc-switch@cc-switch
+
+# Codex
+codex plugin marketplace add SaladDay/cc-switch-cli
+codex plugin add cc-switch@cc-switch
+```
+
+The plugin lives under [`plugins/cc-switch/`](plugins/cc-switch/) and teaches agents to drive the installed `cc-switch` binary; it does not bundle an MCP server.
+
 ---
 
 ## ✨ Features

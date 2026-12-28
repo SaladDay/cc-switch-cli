@@ -1,0 +1,20 @@
+{
+  "name": "cc-switch",
+  "interface": {
+    "displayName": "CC-Switch CLI"
+  },
+  "plugins": [
+    {
+      "name": "cc-switch",
+      "source": {
+        "source": "local",
+        "path": "./plugins/cc-switch"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
