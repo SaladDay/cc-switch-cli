@@ -116,7 +116,15 @@ pub fn get_app_config_dir() -> PathBuf {
 /// 父目录可包含符号链接；配置目录本身及其内部仍受独立的写入保护。
 pub fn validate_config_dir() -> Result<(), AppError> {
     let path = get_app_config_dir();
-    let resolved = resolve_config_dir(&path)?;
+    // On macOS, /etc, /tmp and /var are symlinks into /private, and
+    // resolve_config_dir rejects a symlinked config root before the system
+    // directory check runs.  Check the path as given first, so that these
+    // directories are reported as system directories on every platform.
+    let resolved = if is_system_dir(&path) {
+        path.canonicalize().unwrap_or_else(|_| path.clone())
+    } else {
+        resolve_config_dir(&path)?
+    };
 
     if is_system_dir(&path) || is_system_dir(&resolved) {
         return Err(AppError::InvalidInput(texts::config_dir_is_system_dir(
@@ -1090,7 +1098,11 @@ mod tests {
     fn validate_config_dir_rejects_tmp() {
         let _guard = lock_test_home_and_settings();
         let _env = ConfigDirEnvGuard::new("CC_SWITCH_CONFIG_DIR", Some("/tmp"));
-        assert!(validate_config_dir().is_err());
+        let err = validate_config_dir().expect_err("/tmp is a system directory");
+        assert!(
+            err.to_string().contains("CC_SWITCH_CONFIG_DIR"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
