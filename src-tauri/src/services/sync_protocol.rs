@@ -160,6 +160,8 @@ pub(crate) struct SyncManifest {
     pub created_at: String,
     pub artifacts: BTreeMap<String, ArtifactMeta>,
     pub snapshot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +190,52 @@ impl RemoteLayout {
             Self::Legacy => "legacy",
         }
     }
+}
+
+pub(super) struct RemoteSnapshot {
+    pub layout: RemoteLayout,
+    pub manifest: SyncManifest,
+    pub manifest_bytes: Vec<u8>,
+    pub manifest_etag: Option<String>,
+}
+
+impl RemoteSnapshot {
+    pub(super) fn parse(
+        layout: RemoteLayout,
+        response: Option<(Vec<u8>, Option<String>)>,
+    ) -> Result<Option<Self>, AppError> {
+        let Some((manifest_bytes, manifest_etag)) = response else {
+            return Ok(None);
+        };
+        let manifest = serde_json::from_slice(&manifest_bytes)
+            .map_err(|e| AppError::json(REMOTE_MANIFEST, e))?;
+        Ok(Some(Self {
+            layout,
+            manifest,
+            manifest_bytes,
+            manifest_etag,
+        }))
+    }
+}
+
+/// The CLI can only upload plaintext and must not downgrade encrypted backups.
+pub(super) fn validate_plaintext_upload(
+    section: &str,
+    remote: Option<&RemoteSnapshot>,
+) -> Result<(), AppError> {
+    if let Some(snapshot) = remote {
+        validate_manifest_compat(&snapshot.manifest, snapshot.layout)?;
+    }
+    if crate::settings::sync_encryption_enabled(section)?
+        || remote.is_some_and(|snapshot| snapshot.manifest.encryption.is_some())
+    {
+        return Err(localized(
+            "sync.encryption.plaintext_upload_blocked",
+            "本地或远端已启用加密。已阻止明文上传，请使用桌面端同步。",
+            "Local or remote encryption is enabled. Plaintext upload blocked. Use the desktop app to sync.",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn build_local_snapshot() -> Result<LocalSnapshot, AppError> {
@@ -233,6 +281,7 @@ pub(crate) fn build_local_snapshot() -> Result<LocalSnapshot, AppError> {
         device_name: detect_system_device_name().unwrap_or_else(|| "Unknown Device".to_string()),
         created_at: Utc::now().to_rfc3339(),
         snapshot_id: compute_snapshot_id(&artifacts),
+        encryption: None,
         artifacts,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
@@ -611,6 +660,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_string(),
             artifacts: BTreeMap::new(),
             snapshot_id: "snapshot".to_string(),
+            encryption: None,
         }
     }
 

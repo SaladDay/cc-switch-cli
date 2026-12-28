@@ -14,7 +14,8 @@ use axum::{
     Router,
 };
 use cc_switch_lib::{
-    set_webdav_sync_settings, AppState as CcAppState, Database, Provider, WebDavSyncService,
+    get_app_config_dir, set_s3_sync_settings, set_webdav_sync_settings, AppError,
+    AppState as CcAppState, Database, Provider, S3SyncService, S3SyncSettings, WebDavSyncService,
     WebDavSyncSettings, WebDavSyncStatus,
 };
 use sha2::{Digest, Sha256};
@@ -352,7 +353,14 @@ fn seed_claude_live() {
     .expect("write claude live");
 }
 
+const CURRENT_MANIFEST: &str = "/dav/sync-root/v2/db-v6/default-profile/manifest.json";
+
 fn assert_upload_artifact_puts(snapshot: &ServerSnapshot) {
+    assert_eq!(
+        snapshot.get_paths,
+        [CURRENT_MANIFEST],
+        "only the preflight GET is needed"
+    );
     assert_eq!(
         snapshot.put_paths,
         vec![
@@ -398,6 +406,91 @@ fn check_connection_succeeds_without_round_trip_probe() {
 }
 
 #[test]
+fn cloud_upload_checks_desktop_encryption_before_writing_either_backend() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let server = TestWebDavServer::start();
+    // Use the same object path for WebDAV and a path-style S3 bucket.
+    let dav = sample_settings(&server.base_url);
+    set_s3_sync_settings(Some(S3SyncSettings {
+        enabled: true,
+        endpoint: server.base_url.trim_end_matches(DAV_ROOT).into(),
+        bucket: "dav".into(),
+        region: "us-east-1".into(),
+        access_key_id: "test".into(),
+        secret_access_key: "test".into(),
+        remote_root: dav.remote_root.clone(),
+        profile: dav.profile.clone(),
+        ..Default::default()
+    }))
+    .unwrap();
+    set_webdav_sync_settings(Some(dav)).unwrap();
+    let check_blocked = || {
+        for err in [
+            WebDavSyncService::upload().expect_err("WebDAV must not downgrade encryption"),
+            S3SyncService::upload().expect_err("S3 must not downgrade encryption"),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    AppError::Localized {
+                        key: "sync.encryption.plaintext_upload_blocked",
+                        ..
+                    }
+                ),
+                "{err}"
+            );
+        }
+        assert!(server.snapshot().put_paths.is_empty());
+    };
+
+    let manifest = serde_json::json!({
+        "format": "cc-switch-webdav-sync", "version": 2, "dbCompatVersion": 6,
+        "deviceName": "desktop", "createdAt": "2026-12-01T00:00:00Z",
+        "artifacts": {}, "snapshotId": "original",
+        "encryption": {"version": 2, "salt": "test", "keyCheck": "test"}
+    });
+    server.seed_file(CURRENT_MANIFEST, manifest.to_string().into_bytes());
+    check_blocked();
+    assert_eq!(server.snapshot().get_paths, [CURRENT_MANIFEST; 2]);
+
+    seed_v1_snapshot(&server, b"unread".to_vec());
+    assert!(matches!(
+        WebDavSyncService::migrate_v1_to_v2(),
+        Err(AppError::Localized {
+            key: "sync.encryption.plaintext_upload_blocked",
+            ..
+        })
+    ));
+    assert!(server
+        .snapshot()
+        .get_paths
+        .iter()
+        .all(|path| path.ends_with("manifest.json")));
+
+    server.seed_file(CURRENT_MANIFEST, b"{".to_vec());
+    assert!(matches!(
+        WebDavSyncService::upload(),
+        Err(AppError::Json { .. })
+    ));
+    assert!(matches!(
+        S3SyncService::upload(),
+        Err(AppError::Json { .. })
+    ));
+    assert!(server.snapshot().put_paths.is_empty());
+
+    // A desktop app may enable encryption after the CLI loaded its settings.
+    server.state.lock().unwrap().files.clear();
+    let path = get_app_config_dir().join("settings.json");
+    let mut settings: serde_json::Value = cc_switch_lib::read_json_file(&path).unwrap();
+    for backend in ["webdavSync", "s3Sync"] {
+        settings[backend]["encryptionKey"] = "desktop-only".into();
+    }
+    std::fs::write(&path, settings.to_string()).unwrap();
+    check_blocked();
+}
+
+#[test]
 fn upload_succeeds_without_manifest_readback() {
     let _guard = lock_test_mutex();
     reset_test_fs();
@@ -414,11 +507,6 @@ fn upload_succeeds_without_manifest_readback() {
     assert_eq!(summary.decision, cc_switch_lib::SyncDecision::Upload);
     let snapshot = server.snapshot();
     assert_upload_artifact_puts(&snapshot);
-    assert_eq!(
-        snapshot.get_paths,
-        Vec::<String>::new(),
-        "upload should not verify manifest bytes via GET"
-    );
     assert_eq!(
         snapshot.head_paths,
         vec!["/dav/sync-root/v2/db-v6/default-profile/manifest.json".to_string()],
@@ -449,11 +537,6 @@ fn upload_succeeds_when_manifest_head_returns_server_error() {
     assert_eq!(summary.decision, cc_switch_lib::SyncDecision::Upload);
     let snapshot = server.snapshot();
     assert_upload_artifact_puts(&snapshot);
-    assert_eq!(
-        snapshot.get_paths,
-        Vec::<String>::new(),
-        "upload success should not be gated by manifest GET readback"
-    );
     assert_eq!(
         snapshot.head_paths,
         vec!["/dav/sync-root/v2/db-v6/default-profile/manifest.json".to_string()],
@@ -536,29 +619,7 @@ fn webdav_download_rejects_when_proxy_running() {
     });
 }
 
-#[test]
-fn webdav_migrate_v1_to_v2_rejects_when_takeover_is_active() {
-    let _guard = lock_test_mutex();
-    reset_test_fs();
-    let _home = ensure_test_home();
-
-    let server = TestWebDavServer::start();
-    set_webdav_sync_settings(Some(sample_settings(&server.base_url)))
-        .expect("save test WebDAV settings");
-
-    let state = CcAppState::try_new().expect("create app state");
-    seed_claude_remote_provider(&state);
-    seed_claude_live();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build test runtime");
-
-    let db_sql = state
-        .db
-        .export_sql_string()
-        .expect("export local db for v1 snapshot")
-        .into_bytes();
+fn seed_v1_snapshot(server: &TestWebDavServer, db_sql: Vec<u8>) {
     let skills_zip = empty_zip_bytes();
     let settings_sync = b"{}".to_vec();
     let manifest = serde_json::json!({
@@ -591,6 +652,32 @@ fn webdav_migrate_v1_to_v2_rejects_when_takeover_is_active() {
     );
     server.seed_file("/dav/sync-root/v1/default-profile/db.sql", db_sql);
     server.seed_file("/dav/sync-root/v1/default-profile/skills.zip", skills_zip);
+}
+
+#[test]
+fn webdav_migrate_v1_to_v2_rejects_when_takeover_is_active() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let _home = ensure_test_home();
+
+    let server = TestWebDavServer::start();
+    set_webdav_sync_settings(Some(sample_settings(&server.base_url)))
+        .expect("save test WebDAV settings");
+
+    let state = CcAppState::try_new().expect("create app state");
+    seed_claude_remote_provider(&state);
+    seed_claude_live();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build test runtime");
+
+    let db_sql = state
+        .db
+        .export_sql_string()
+        .expect("export local db for v1 snapshot")
+        .into_bytes();
+    seed_v1_snapshot(&server, db_sql);
 
     runtime.block_on(async {
         set_claude_proxy_free_port(&state).await;
