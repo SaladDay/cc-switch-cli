@@ -1551,7 +1551,7 @@ impl ProxyService {
             return Ok(existing);
         }
 
-        let (live, sync_live_token_to_current, _) = self
+        let (live, _) = self
             .read_takeover_source_live(app_type, fallback_provider_id)
             .await?;
         let backup = serde_json::to_string(&live)
@@ -1560,10 +1560,6 @@ impl ProxyService {
             .save_live_backup(app_key, &backup)
             .await
             .map_err(|error| format!("save {app_key} live backup failed: {error}"))?;
-        if sync_live_token_to_current {
-            self.sync_live_config_to_current_provider(app_type, &live)
-                .await?;
-        }
 
         Ok(live)
     }
@@ -1576,11 +1572,7 @@ impl ProxyService {
     ) -> Result<Value, String> {
         let provider_snapshot = self.build_live_snapshot_from_provider(app_type, provider)?;
         if matches!(app_type, AppType::Codex) {
-            return Self::prepare_codex_backup_from_existing(
-                provider,
-                provider_snapshot,
-                Some(original_live),
-            );
+            return Self::prepare_codex_snapshot(provider, provider_snapshot, Some(original_live));
         }
         Self::merge_live_backup_snapshot(app_type, Some(original_live), None, provider_snapshot)
     }
@@ -1659,24 +1651,8 @@ impl ProxyService {
                         self.build_live_snapshot_from_provider(app_type, provider)?;
                     Self::reconcile_claude_provider_owned_env(&mut cached, &provider_snapshot);
                 }
-                AppType::Codex => {
-                    let provider_snapshot =
-                        self.build_live_snapshot_from_provider(app_type, provider)?;
-                    cached = Self::prepare_codex_backup_from_existing(
-                        provider,
-                        provider_snapshot,
-                        Some(&cached),
-                    )?;
-                }
-                AppType::Gemini => {
-                    let provider_snapshot =
-                        self.build_live_snapshot_from_provider(app_type, provider)?;
-                    cached = Self::merge_live_backup_snapshot(
-                        app_type,
-                        Some(&cached),
-                        None,
-                        provider_snapshot,
-                    )?;
+                AppType::Codex | AppType::Gemini => {
+                    cached = self.build_failover_live_snapshot(app_type, &cached, provider)?;
                 }
                 AppType::OpenCode
                 | AppType::Hermes
@@ -2256,36 +2232,32 @@ impl ProxyService {
     async fn prepare_codex_live_backup_replacement(
         &self,
         provider: &Provider,
-        effective_settings: Value,
+        mut effective_settings: Value,
     ) -> Result<Value, String> {
         let existing_backup_value = self
             .load_live_backup_value(&AppType::Codex)
             .await?
             .or_else(|| self.read_codex_live().ok());
-        Self::prepare_codex_backup_from_existing(
-            provider,
-            effective_settings,
-            existing_backup_value.as_ref(),
-        )
+        // Only the restore backup carries the user's native login. Failover snapshots
+        // derive auth from the target provider, including when refreshing a cached snapshot.
+        if let Some(existing) = existing_backup_value.as_ref() {
+            let is_official =
+                crate::services::provider::ProviderService::codex_live_write_category(provider)
+                    == Some("official");
+            Self::preserve_codex_auth_in_backup(&mut effective_settings, existing, is_official)?;
+        }
+        Self::prepare_codex_snapshot(provider, effective_settings, existing_backup_value.as_ref())
     }
 
-    fn prepare_codex_backup_from_existing(
+    fn prepare_codex_snapshot(
         provider: &Provider,
         mut effective_settings: Value,
         existing_backup: Option<&Value>,
     ) -> Result<Value, String> {
-        let is_official =
-            crate::services::provider::ProviderService::codex_live_write_category(provider)
-                == Some("official");
         if let Some(existing_value) = existing_backup {
             Self::preserve_toml_mcp_servers_from_existing_config(
                 &mut effective_settings,
                 existing_value,
-            )?;
-            Self::preserve_codex_auth_in_backup(
-                &mut effective_settings,
-                existing_value,
-                is_official,
             )?;
         }
 
@@ -2967,7 +2939,7 @@ impl ProxyService {
             self.restore_live_from_current_provider(app_type).await?;
         }
 
-        let (live, sync_live_token_to_current, provider_for_write) = self
+        let (live, provider_for_write) = self
             .read_takeover_source_live(app_type, fallback_provider_id)
             .await?;
         if !has_backup {
@@ -2977,10 +2949,6 @@ impl ProxyService {
                 .save_live_backup(app_key, &backup)
                 .await
                 .map_err(|error| format!("save {app_key} live backup failed: {error}"))?;
-        }
-        if sync_live_token_to_current && !restore_existing_backup_before_takeover {
-            self.sync_live_config_to_current_provider(app_type, &live)
-                .await?;
         }
 
         let (proxy_url, proxy_codex_base_url) = self.build_proxy_urls_for_app(app_type).await?;
@@ -3242,193 +3210,12 @@ impl ProxyService {
         })
     }
 
-    async fn sync_live_config_to_current_provider(
-        &self,
-        app_type: &AppType,
-        live_config: &Value,
-    ) -> Result<(), String> {
-        enum LiveTokenSync {
-            Claude(&'static str, String),
-            Codex(String),
-            Gemini(String),
-        }
-
-        let Some(token_sync) = (match app_type {
-            AppType::Claude => live_config
-                .get("env")
-                .and_then(Value::as_object)
-                .and_then(|env| {
-                    [
-                        "ANTHROPIC_AUTH_TOKEN",
-                        "ANTHROPIC_API_KEY",
-                        "OPENROUTER_API_KEY",
-                        "OPENAI_API_KEY",
-                    ]
-                    .into_iter()
-                    .find_map(|key| {
-                        env.get(key)
-                            .and_then(Value::as_str)
-                            .map(|value| (key, value.trim().to_string()))
-                    })
-                })
-                .filter(|(_, token)| !token.is_empty() && token != PROXY_TOKEN_PLACEHOLDER)
-                .map(|(key, token)| LiveTokenSync::Claude(key, token)),
-            AppType::Codex => live_config
-                .get("auth")
-                .and_then(|auth| auth.get("OPENAI_API_KEY"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|token| !token.is_empty() && *token != PROXY_TOKEN_PLACEHOLDER)
-                .map(|token| LiveTokenSync::Codex(token.to_string())),
-            AppType::Gemini => live_config
-                .get("env")
-                .and_then(|env| env.get("GEMINI_API_KEY"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|token| !token.is_empty() && *token != PROXY_TOKEN_PLACEHOLDER)
-                .map(|token| LiveTokenSync::Gemini(token.to_string())),
-            AppType::Agy => Self::agy_live_token(live_config).map(LiveTokenSync::Gemini),
-            _ => None,
-        }) else {
-            return Ok(());
-        };
-
-        let Some(provider_id) =
-            crate::settings::get_effective_current_provider(self.db.as_ref(), app_type).map_err(
-                |error| {
-                    format!(
-                        "load effective current provider for {} failed: {error}",
-                        app_type.as_str()
-                    )
-                },
-            )?
-        else {
-            return Ok(());
-        };
-
-        let Some(mut provider) = self
-            .db
-            .get_provider_by_id(&provider_id, app_type.as_str())
-            .map_err(|error| {
-                format!(
-                    "load provider {} for {} failed: {error}",
-                    provider_id,
-                    app_type.as_str()
-                )
-            })?
-        else {
-            return Ok(());
-        };
-
-        if matches!(app_type, AppType::Claude) && provider.uses_managed_account_auth() {
-            return Ok(());
-        }
-
-        let Some(root) = (match &mut provider.settings_config {
-            Value::Object(root) => Some(root),
-            Value::Null => {
-                provider.settings_config = json!({});
-                provider.settings_config.as_object_mut()
-            }
-            _ => None,
-        }) else {
-            log::warn!(
-                "skip syncing {} live token because provider {} settings root is not an object",
-                app_type.as_str(),
-                provider_id
-            );
-            return Ok(());
-        };
-
-        match token_sync {
-            LiveTokenSync::Claude(token_key, token) => {
-                let env_value = root.entry("env".to_string()).or_insert_with(|| json!({}));
-                if !env_value.is_object() {
-                    *env_value = json!({});
-                }
-
-                let Some(env) = env_value.as_object_mut() else {
-                    log::warn!(
-                        "skip syncing {} live token because provider {} env is not an object",
-                        app_type.as_str(),
-                        provider_id
-                    );
-                    return Ok(());
-                };
-
-                if matches!(token_key, "ANTHROPIC_AUTH_TOKEN" | "ANTHROPIC_API_KEY") {
-                    let mut updated = false;
-                    if env.contains_key("ANTHROPIC_AUTH_TOKEN") {
-                        env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), json!(token));
-                        updated = true;
-                    }
-                    if env.contains_key("ANTHROPIC_API_KEY") {
-                        env.insert("ANTHROPIC_API_KEY".to_string(), json!(token));
-                        updated = true;
-                    }
-                    if !updated {
-                        env.insert(token_key.to_string(), json!(token));
-                    }
-                } else {
-                    env.insert(token_key.to_string(), json!(token));
-                }
-            }
-            LiveTokenSync::Codex(token) => {
-                let auth_value = root.entry("auth".to_string()).or_insert_with(|| json!({}));
-                if !auth_value.is_object() {
-                    *auth_value = json!({});
-                }
-
-                let Some(auth) = auth_value.as_object_mut() else {
-                    log::warn!(
-                        "skip syncing {} live token because provider {} auth is not an object",
-                        app_type.as_str(),
-                        provider_id
-                    );
-                    return Ok(());
-                };
-
-                auth.insert("OPENAI_API_KEY".to_string(), json!(token));
-            }
-            LiveTokenSync::Gemini(token) => {
-                let env_value = root.entry("env".to_string()).or_insert_with(|| json!({}));
-                if !env_value.is_object() {
-                    *env_value = json!({});
-                }
-
-                let Some(env) = env_value.as_object_mut() else {
-                    log::warn!(
-                        "skip syncing {} live token because provider {} env is not an object",
-                        app_type.as_str(),
-                        provider_id
-                    );
-                    return Ok(());
-                };
-
-                env.insert("GEMINI_API_KEY".to_string(), json!(token));
-            }
-        }
-
-        if let Err(error) = self.db.update_provider_settings_config(
-            app_type.as_str(),
-            &provider_id,
-            &provider.settings_config,
-        ) {
-            log::warn!(
-                "sync {} live token to provider {} failed: {error}",
-                app_type.as_str(),
-                provider_id
-            );
-        }
-
-        Ok(())
-    }
-
+    // Live files are restore material. They do not establish which provider owns a login.
     async fn read_takeover_source_live(
         &self,
         app_type: &AppType,
         fallback_provider_id: Option<&str>,
-    ) -> Result<(Value, bool, Option<Provider>), String> {
+    ) -> Result<(Value, Option<Provider>), String> {
         if let Ok(live) = self.read_live_config_for_app(app_type) {
             let mut provider =
                 if matches!(app_type, AppType::Claude | AppType::Codex | AppType::Agy) {
@@ -3458,7 +3245,7 @@ impl ProxyService {
                     }
                 }
             }
-            return Ok((live, true, provider));
+            return Ok((live, provider));
         }
 
         if let Some(provider_id) = fallback_provider_id {
@@ -3475,7 +3262,7 @@ impl ProxyService {
                 .ok_or_else(|| format!("provider does not exist: {provider_id}"))?;
             return self
                 .build_current_provider_restore_snapshot(app_type, &provider)
-                .map(|snapshot| (snapshot, false, Some(provider)));
+                .map(|snapshot| (snapshot, Some(provider)));
         }
 
         self.current_provider_settings(app_type)
@@ -3486,7 +3273,6 @@ impl ProxyService {
                     app_type.as_str()
                 )
             })
-            .map(|(live, provider)| (live, false, provider))
     }
 
     pub(crate) async fn build_proxy_urls_for_app(
@@ -6166,6 +5952,45 @@ wire_api = "responses"
 
     #[tokio::test]
     #[serial]
+    async fn codex_failover_does_not_import_another_providers_login() {
+        let home = TempDir::new().unwrap();
+        let _env = TestHomeEnvGuard::set(home.path());
+        let db = Arc::new(Database::memory().unwrap());
+        let service = ProxyService::new(db.clone());
+        for id in ["a", "b"] {
+            let provider = Provider::with_id(
+                id.into(),
+                id.into(),
+                json!({"auth": {"OPENAI_API_KEY": id}, "config": "model = \"mock\"\n"}),
+                None,
+            );
+            db.save_provider("codex", &provider).unwrap();
+            db.add_to_failover_queue("codex", id).unwrap();
+        }
+        db.set_current_provider("codex", "b").unwrap();
+        write_json_file(&get_codex_auth_path(), &json!({"OPENAI_API_KEY": "a"})).unwrap();
+        write_text_file(&get_codex_config_path(), "model = \"mock\"\n").unwrap();
+
+        service
+            .prepare_proxy_and_auto_failover_activation("codex")
+            .await
+            .unwrap();
+
+        for id in ["a", "b"] {
+            let row = db.get_provider_by_id(id, "codex").unwrap().unwrap();
+            assert_eq!(row.settings_config["auth"]["OPENAI_API_KEY"], id);
+            let saved = db
+                .get_failover_live_snapshot("codex", id)
+                .await
+                .unwrap()
+                .unwrap();
+            let snapshot: Value = serde_json::from_str(&saved.config_json).unwrap();
+            assert_eq!(snapshot["auth"]["OPENAI_API_KEY"], id);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn prepare_proxy_and_auto_failover_activation_uses_queue_head_without_existing_current_provider(
     ) {
         let temp_home = TempDir::new().expect("create temp home");
@@ -6515,7 +6340,7 @@ wire_api = "responses"
 
     #[tokio::test]
     #[serial]
-    async fn enabling_claude_takeover_syncs_live_token_back_to_current_provider() {
+    async fn enabling_claude_takeover_preserves_saved_provider_token() {
         let temp_home = TempDir::new().expect("create temp home");
         let _env = TestHomeEnvGuard::set(temp_home.path());
         std::fs::create_dir_all(
@@ -6575,12 +6400,12 @@ wire_api = "responses"
 
         assert_eq!(
             env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str),
-            Some("fresh-live-token"),
-            "enabling takeover should sync the live Claude token back to the current provider before takeover rewrites it"
+            Some("stale-provider-token"),
+            "taking over a client file must not edit the saved provider"
         );
         assert!(
             !env.contains_key("ANTHROPIC_API_KEY"),
-            "sync should not introduce ANTHROPIC_API_KEY when the provider only used ANTHROPIC_AUTH_TOKEN"
+            "takeover should not introduce an API key for a token-only provider"
         );
     }
 
@@ -6667,7 +6492,7 @@ wire_api = "responses"
 
     #[tokio::test]
     #[serial]
-    async fn enabling_codex_takeover_syncs_live_token_back_to_current_provider() {
+    async fn enabling_codex_takeover_preserves_saved_provider_token() {
         let temp_home = TempDir::new().expect("create temp home");
         let _env = TestHomeEnvGuard::set(temp_home.path());
         std::fs::create_dir_all(
@@ -6737,14 +6562,14 @@ base_url = "https://api.openai.com/v1"
 
         assert_eq!(
             auth.get("OPENAI_API_KEY").and_then(Value::as_str),
-            Some("fresh-live-token"),
-            "enabling takeover should sync the live Codex token back to the current provider before takeover rewrites it"
+            Some("stale-provider-token"),
+            "taking over a client file must not edit the saved provider"
         );
     }
 
     #[tokio::test]
     #[serial]
-    async fn enabling_codex_takeover_syncs_live_token_to_effective_current_provider() {
+    async fn enabling_codex_takeover_preserves_both_provider_rows_with_local_override() {
         let temp_home = TempDir::new().expect("create temp home");
         let _env = TestHomeEnvGuard::set(temp_home.path());
         std::fs::create_dir_all(
@@ -6832,8 +6657,8 @@ base_url = "https://api.openai.com/v1"
             .expect("local-current provider auth should exist");
         assert_eq!(
             local_auth.get("OPENAI_API_KEY").and_then(Value::as_str),
-            Some("fresh-live-token"),
-            "takeover sync should follow the effective current provider from local settings"
+            Some("local-current-token"),
+            "local selection does not establish ownership of a live credential"
         );
 
         let unchanged_db = db
@@ -6854,7 +6679,7 @@ base_url = "https://api.openai.com/v1"
 
     #[tokio::test]
     #[serial]
-    async fn enabling_gemini_takeover_syncs_live_token_to_effective_current_provider() {
+    async fn enabling_gemini_takeover_preserves_both_provider_rows_with_local_override() {
         let temp_home = TempDir::new().expect("create temp home");
         let _env = TestHomeEnvGuard::set(temp_home.path());
 
@@ -6912,8 +6737,8 @@ base_url = "https://api.openai.com/v1"
             .expect("local-current provider env should exist");
         assert_eq!(
             local_env.get("GEMINI_API_KEY").and_then(Value::as_str),
-            Some("fresh-live-token"),
-            "takeover sync should follow the effective current provider from local settings"
+            Some("local-current-token"),
+            "local selection does not establish ownership of a live credential"
         );
 
         let unchanged_db = db
@@ -8273,6 +8098,7 @@ base_url = "https://new.example/v1"
         .expect("build stale unified config");
         let original_live = json!({
             "auth": {
+                "OPENAI_API_KEY": "other-key",
                 "auth_mode": "chatgpt",
                 "tokens": { "access_token": "official-oauth-token" }
             },
@@ -8289,6 +8115,7 @@ base_url = "https://new.example/v1"
         assert!(!config.contains("model_provider = \"custom\""));
         assert!(!config.contains("[model_providers.custom]"));
         assert!(config.contains("[mcp_servers.echo]"));
+        assert_eq!(snapshot["auth"], json!({}));
     }
 
     #[tokio::test]
@@ -8315,8 +8142,10 @@ base_url = "https://new.example/v1"
         db.save_failover_live_snapshot(
             "codex",
             &provider.id,
-            &serde_json::to_string(&json!({ "auth": {}, "config": stale_config }))
-                .expect("serialize stale snapshot"),
+            &serde_json::to_string(
+                &json!({ "auth": {"OPENAI_API_KEY": "other-key"}, "config": stale_config }),
+            )
+            .expect("serialize stale snapshot"),
         )
         .await
         .expect("seed stale snapshot");
@@ -8342,6 +8171,8 @@ base_url = "https://new.example/v1"
             .expect("normalized cache");
         let cached_value: Value =
             serde_json::from_str(&cached.config_json).expect("parse refreshed cache");
+        assert_eq!(normalized["auth"], json!({}));
+        assert_eq!(cached_value["auth"], json!({}));
         let cached_config = cached_value
             .get("config")
             .and_then(Value::as_str)
