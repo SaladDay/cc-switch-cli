@@ -70,7 +70,11 @@ fn merge_json_value(local: &mut Value, incoming: &Value) {
     }
 }
 
-fn merge_json_value_with_base(local: &mut Value, base: Option<&Value>, incoming: &Value) {
+pub(crate) fn merge_json_value_with_base(
+    local: &mut Value,
+    base: Option<&Value>,
+    incoming: &Value,
+) {
     if base.is_some_and(|base| base == incoming) {
         return;
     }

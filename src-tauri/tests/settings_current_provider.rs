@@ -164,7 +164,14 @@ mod error {
     }
 }
 
+#[path = "../src/services/provider/live_merge.rs"]
+pub mod live_merge;
+
 mod services {
+    pub mod provider {
+        pub use crate::live_merge;
+    }
+
     pub mod skill {
         use serde::{Deserialize, Serialize};
 

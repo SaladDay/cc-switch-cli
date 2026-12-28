@@ -167,7 +167,14 @@ mod error {
     }
 }
 
+#[path = "../src/services/provider/live_merge.rs"]
+pub mod live_merge;
+
 mod services {
+    pub mod provider {
+        pub use crate::live_merge;
+    }
+
     pub mod skill {
         use serde::{Deserialize, Serialize};
 
@@ -440,6 +447,59 @@ fn set_visible_apps_persists_visible_apps_as_camel_case_json() {
             "pi": false,
         })
     );
+}
+
+#[test]
+#[serial]
+fn shared_settings_only_apply_cli_changes() {
+    let home = HomeGuard::new();
+    let mut desktop = json!({
+        "preferredEditor": "vim",
+        "language": "ja",
+        "sessionAutoSyncEnabled": false,
+        "visibleApps": {"claude": true, "claude-desktop": false},
+        "localMigrations": {"codexQuotaProtectionDefaultOnV1": true},
+        "webdavSync": {"encryptionKey": "test-only"},
+        "s3Sync": {"bucket": "test", "preset": "minio", "encryptionKey": "test-only"}
+    });
+    write_settings_json(&home, desktop.clone());
+    reload_test_settings();
+    settings_impl::mark_codex_provider_template_migrated(
+        settings_impl::CodexProviderTemplateMigration {
+            completed_at: "2026-01-01T00:00:00Z".into(),
+            migrated_provider_ids: Vec::new(),
+        },
+    )
+    .unwrap();
+    desktop["localMigrations"]["codexProviderTemplateV2"] =
+        json!({"completedAt":"2026-01-01T00:00:00Z"});
+    assert_eq!(read_settings_json(&home), desktop);
+
+    desktop["currentProviderCodex"] = json!("changed-by-desktop");
+    write_settings_json(&home, desktop.clone());
+    let mut settings = get_settings();
+    settings.preferred_editor = None;
+    settings.visible_apps.claude = false;
+    settings.webdav_sync.as_mut().unwrap().auto_sync = true;
+    update_settings(settings).unwrap();
+    desktop.as_object_mut().unwrap().remove("preferredEditor");
+    desktop["visibleApps"]["claude"] = json!(false);
+    desktop["webdavSync"]["autoSync"] = json!(true);
+    assert_eq!(read_settings_json(&home), desktop);
+    assert_eq!(
+        get_settings().current_provider_codex.as_deref(),
+        Some("changed-by-desktop")
+    );
+}
+
+#[test]
+#[serial]
+fn invalid_shared_settings_are_not_overwritten_with_defaults() {
+    let home = HomeGuard::new();
+    write_settings_json(&home, json!({"visibleApps": null, "language": "zh"}));
+    let original = fs::read(settings_path(&home)).unwrap();
+    assert!(AppSettings::load().save().is_err());
+    assert_eq!(fs::read(settings_path(&home)).unwrap(), original);
 }
 
 #[test]
