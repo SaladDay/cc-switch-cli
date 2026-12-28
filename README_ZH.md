@@ -448,6 +448,20 @@ cc-switch sessions delete <id>       # 删除会话
 cc-switch sessions sync-usage --all  # 同步本地日志到用量统计
 ```
 
+### ☁️ S3 兼容同步
+
+在 TUI 中打开 **配置 → 云同步 → S3 Compatible → 配置**。使用已有的存储桶和能读取、写入及查询桶内对象的凭据。AWS S3 使用存储桶所在区域。MinIO、Cloudflare R2 等兼容服务还需填写服务端点，端点无需包含存储桶名或对象路径。
+
+保存配置并检查连接，然后启用同步。需要共享快照的设备应使用相同的存储桶、远端根目录及 Profile。使用不同的 Profile 可隔离快照。
+
+配置好后，也可通过命令行执行相同的操作。
+
+```bash
+cc-switch config s3 check-connection
+cc-switch config s3 upload
+cc-switch config s3 download
+```
+
 ### ⚙️ 配置管理
 
 管理配置文件的备份、导入和导出。
