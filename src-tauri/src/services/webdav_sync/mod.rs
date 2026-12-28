@@ -20,16 +20,17 @@ use crate::settings::{
 use super::sync_protocol::{
     apply_snapshot_with_restore_guard, build_local_snapshot, localized,
     project_current_restored_state_best_effort, run_with_sync_lock, sha256_hex,
-    validate_artifact_size_limit, validate_manifest_compat, verify_artifact, ArtifactMeta,
-    RemoteLayout, SyncManifest, DB_COMPAT_VERSION, MAX_MANIFEST_BYTES, MAX_SYNC_ARTIFACT_BYTES,
-    PROTOCOL_FORMAT, PROTOCOL_VERSION, REMOTE_DB_SQL, REMOTE_MANIFEST, REMOTE_SKILLS_ZIP,
+    validate_artifact_size_limit, validate_manifest_compat, validate_plaintext_upload,
+    verify_artifact, ArtifactMeta, RemoteLayout, RemoteSnapshot, DB_COMPAT_VERSION,
+    MAX_MANIFEST_BYTES, MAX_SYNC_ARTIFACT_BYTES, PROTOCOL_FORMAT, PROTOCOL_VERSION, REMOTE_DB_SQL,
+    REMOTE_MANIFEST, REMOTE_SKILLS_ZIP,
 };
 
 #[cfg(test)]
 use super::sync_protocol::{
     apply_snapshot, compute_snapshot_id, detect_system_device_name, effective_db_compat_version,
     extract_sql_user_version, normalize_device_name, validate_sql_user_version_for_import,
-    LEGACY_DB_COMPAT_VERSION, MAX_DEVICE_NAME_LEN,
+    SyncManifest, LEGACY_DB_COMPAT_VERSION, MAX_DEVICE_NAME_LEN,
 };
 
 #[cfg(test)]
@@ -51,13 +52,6 @@ pub enum SyncDecision {
 pub struct WebDavSyncSummary {
     pub decision: SyncDecision,
     pub message: String,
-}
-
-struct RemoteSnapshot {
-    layout: RemoteLayout,
-    manifest: SyncManifest,
-    manifest_bytes: Vec<u8>,
-    manifest_etag: Option<String>,
 }
 
 #[cfg(test)]
@@ -122,9 +116,19 @@ async fn check_connection() -> Result<(), AppError> {
     Ok(())
 }
 
+async fn check_upload_target(
+    settings: &WebDavSyncSettings,
+    auth: &webdav::WebDavAuth,
+) -> Result<(), AppError> {
+    let existing = fetch_remote_snapshot(settings, auth, RemoteLayout::Current).await?;
+    validate_plaintext_upload("webdavSync", existing.as_ref())
+}
+
 async fn upload() -> Result<WebDavSyncSummary, AppError> {
     let mut settings = load_webdav_settings(true)?;
     let auth = webdav::auth_from_credentials(&settings.username, &settings.password);
+
+    check_upload_target(&settings, &auth).await?;
 
     let dir_segments = remote_dir_segments(&settings, RemoteLayout::Current);
     webdav::ensure_remote_directories(&settings.base_url, &dir_segments, &auth).await?;
@@ -277,24 +281,8 @@ async fn fetch_remote_snapshot(
     layout: RemoteLayout,
 ) -> Result<Option<RemoteSnapshot>, AppError> {
     let manifest_url = build_artifact_url(settings, layout, REMOTE_MANIFEST)?;
-    let Some((manifest_bytes, manifest_etag)) =
-        webdav::get_bytes(&manifest_url, auth, Some(MAX_MANIFEST_BYTES as u64)).await?
-    else {
-        return Ok(None);
-    };
-
-    let manifest: SyncManifest =
-        serde_json::from_slice(&manifest_bytes).map_err(|e| AppError::Json {
-            path: REMOTE_MANIFEST.to_string(),
-            source: e,
-        })?;
-
-    Ok(Some(RemoteSnapshot {
-        layout,
-        manifest,
-        manifest_bytes,
-        manifest_etag,
-    }))
+    let response = webdav::get_bytes(&manifest_url, auth, Some(MAX_MANIFEST_BYTES as u64)).await?;
+    RemoteSnapshot::parse(layout, response)
 }
 
 // ---------------------------------------------------------------------------
@@ -541,6 +529,9 @@ async fn migrate_v1_to_v2() -> Result<(WebDavSyncSummary, Option<String>), AppEr
         )
     })?;
 
+    // Fail before replacing local data. Upload rechecks after the V1 restore.
+    check_upload_target(&settings, &auth).await?;
+
     // 2. 下载 V1 artifacts（V1 的 settings_sync 不迁移，V2 不再同步该数据）
     let db_sql = download_v1_artifact(
         &settings,
@@ -698,6 +689,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_string(),
             artifacts: BTreeMap::new(),
             snapshot_id: "id".to_string(),
+            encryption: None,
         }
     }
 
@@ -1107,6 +1099,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_string(),
             artifacts: BTreeMap::new(),
             snapshot_id: "snap-1".to_string(),
+            encryption: None,
         };
         let value = serde_json::to_value(&manifest).expect("serialize manifest");
         assert!(

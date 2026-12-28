@@ -1,4 +1,4 @@
-use crate::config::write_json_file;
+use crate::config::{config_path_from_env, get_home_dir, write_json_file};
 use crate::error::AppError;
 use crate::provider::OpenCodeProviderConfig;
 use crate::services::provider::live_merge;
@@ -9,18 +9,25 @@ use std::path::PathBuf;
 
 pub const OPENCODE_DEFAULT_NPM: &str = "@ai-sdk/openai-compatible";
 
-pub fn get_opencode_dir() -> PathBuf {
-    if let Some(override_dir) = get_opencode_override_dir() {
-        return override_dir;
-    }
+fn default_opencode_dir() -> PathBuf {
+    config_path_from_env("OPENCODE_CONFIG_DIR").unwrap_or_else(|| {
+        config_path_from_env("XDG_CONFIG_HOME")
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| get_home_dir().join(".config"))
+            .join("opencode")
+    })
+}
 
-    dirs::home_dir()
-        .map(|home| home.join(".config").join("opencode"))
-        .unwrap_or_else(|| PathBuf::from(".config").join("opencode"))
+pub fn get_opencode_dir() -> PathBuf {
+    get_opencode_override_dir().unwrap_or_else(default_opencode_dir)
 }
 
 pub fn get_opencode_config_path() -> PathBuf {
-    get_opencode_dir().join("opencode.json")
+    if let Some(dir) = get_opencode_override_dir() {
+        return dir.join("opencode.json");
+    }
+    config_path_from_env("OPENCODE_CONFIG")
+        .unwrap_or_else(|| default_opencode_dir().join("opencode.json"))
 }
 
 pub fn get_opencode_base_dir() -> PathBuf {
@@ -192,14 +199,15 @@ pub fn write_prepared_config(config: &Value) -> Result<(), AppError> {
 }
 
 pub fn remove_provider(id: &str) -> Result<(), AppError> {
-    let mut full_config = read_opencode_config()?;
-    if let Some(providers) = full_config
+    let mut config = read_opencode_config()?;
+    let removed = config
         .get_mut("provider")
         .and_then(Value::as_object_mut)
-    {
-        providers.remove(id);
+        .and_then(|providers| providers.remove(id));
+    if removed.is_some() {
+        write_opencode_config(&config)?;
     }
-    write_opencode_config(&full_config)
+    Ok(())
 }
 
 pub fn get_typed_providers() -> Result<IndexMap<String, OpenCodeProviderConfig>, AppError> {
@@ -272,13 +280,7 @@ pub fn set_mcp_server(id: &str, server: Value) -> Result<(), AppError> {
 }
 
 pub fn remove_mcp_server(id: &str) -> Result<(), AppError> {
-    let mut config = read_opencode_config()?;
-
-    if let Some(mcp) = config.get_mut("mcp").and_then(Value::as_object_mut) {
-        mcp.remove(id);
-    }
-
-    write_opencode_config(&config)
+    sync_mcp_servers_batch(&[], &[id])
 }
 
 pub fn sync_mcp_servers_batch(

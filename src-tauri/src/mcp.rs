@@ -334,7 +334,7 @@ pub fn set_enabled_flag_for(
     Ok(true)
 }
 
-/// 将 config.json 中 enabled==true 的项投影写入 ~/.claude.json
+/// 将 config.json 中 enabled==true 的项投影写入 .claude.json
 pub fn sync_enabled_to_claude(config: &MultiAppConfig) -> Result<(), AppError> {
     if !crate::sync_policy::should_sync_live(&AppType::Claude) {
         return Ok(());
@@ -411,18 +411,18 @@ where
     changed
 }
 
-/// 从 ~/.claude.json 导入 mcpServers 到统一结构（v3.7.0+）
+/// 从 .claude.json 导入 mcpServers 到统一结构（v3.7.0+）
 /// 已存在的服务器将启用 Claude 应用，不覆盖其他字段和应用状态
 pub fn import_from_claude(config: &mut MultiAppConfig) -> Result<usize, AppError> {
-    let Some(text) = crate::claude_mcp::read_mcp_json()? else {
+    let map = crate::claude_mcp::read_mcp_servers_map().map_err(|err| match err {
+        AppError::Json { path, source } => {
+            AppError::McpValidation(format!("解析 {path} 失败: {source}"))
+        }
+        other => other,
+    })?;
+    if map.is_empty() {
         return Ok(0);
-    };
-
-    let v: Value = serde_json::from_str(&text)
-        .map_err(|e| AppError::McpValidation(format!("解析 ~/.claude.json 失败: {e}")))?;
-    let Some(map) = v.get("mcpServers").and_then(|x| x.as_object()) else {
-        return Ok(0);
-    };
+    }
 
     Ok(import_json_mcp_entries(
         config,

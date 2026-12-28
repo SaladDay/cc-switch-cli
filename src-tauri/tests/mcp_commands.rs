@@ -152,6 +152,68 @@ fn import_mcp_from_claude_creates_config_and_enables_servers() {
 }
 
 #[test]
+fn claude_mcp_import_sync_and_toggle_stay_in_the_selected_profile() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let home = ensure_test_home();
+    let state = state_from_config(MultiAppConfig::default());
+    let default = home.join(".claude.json");
+    let profile = home.join(".claude/work");
+    let selected = profile.join(".claude.json");
+    fs::create_dir_all(&profile).unwrap();
+    let config = |label: &str| {
+        json!({
+            "label": label,
+            "mcpServers": {"shared": {"command": "echo", "args": [label]}}
+        })
+        .to_string()
+    };
+    let personal = config("personal");
+    fs::write(&default, &personal).unwrap();
+    fs::write(&selected, config("work")).unwrap();
+    std::env::set_var("CLAUDE_CONFIG_DIR", &profile);
+
+    assert_eq!(McpService::import_from_claude(&state).unwrap(), 1);
+    let servers = McpService::get_all_servers(&state).unwrap();
+    assert_eq!(servers["shared"].server["args"], json!(["work"]));
+    assert_eq!(fs::read_to_string(&default).unwrap(), personal);
+    let read = || cc_switch_lib::read_json_file::<serde_json::Value>(&selected).unwrap();
+    McpService::toggle_app(&state, "shared", AppType::Claude, false).unwrap();
+    assert!(read()["mcpServers"].get("shared").is_none());
+    McpService::toggle_app(&state, "shared", AppType::Claude, true).unwrap();
+    assert_eq!(read()["mcpServers"]["shared"]["args"], json!(["work"]));
+    fs::write(&selected, r#"{"label":"work"}"#).unwrap();
+    McpService::sync_enabled_for_app(&state, &AppType::Claude).unwrap();
+    assert_eq!(read()["mcpServers"]["shared"]["args"], json!(["work"]));
+    assert_eq!(read()["label"], "work");
+    assert_eq!(fs::read_to_string(&default).unwrap(), personal);
+}
+
+#[test]
+fn empty_claude_profile_does_not_import_or_copy_personal_settings() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let home = ensure_test_home();
+    let state = state_from_config(MultiAppConfig::default());
+    std::env::remove_var("CLAUDE_CONFIG_DIR");
+    let profile = home.join(".claude/work");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(
+        home.join(".claude.json"),
+        r#"{"mcpServers":{"personal":{"command":"echo"}}}"#,
+    )
+    .unwrap();
+    cc_switch_lib::update_settings(cc_switch_lib::AppSettings {
+        claude_config_dir: Some(profile.to_string_lossy().into_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(McpService::import_from_claude(&state).unwrap(), 0);
+    assert!(!profile.join(".claude.json").exists());
+    assert!(!profile.with_extension("json").exists());
+}
+
+#[test]
 fn import_mcp_from_claude_invalid_json_preserves_state() {
     let _guard = lock_test_mutex();
     reset_test_fs();
@@ -167,7 +229,7 @@ fn import_mcp_from_claude_invalid_json_preserves_state() {
         McpService::import_from_claude(&state).expect_err("invalid json should bubble up error");
     match err {
         AppError::McpValidation(msg) => assert!(
-            msg.contains("解析 ~/.claude.json 失败"),
+            msg.contains(&format!("解析 {} 失败", mcp_path.display())),
             "unexpected error message: {msg}"
         ),
         other => panic!("unexpected error variant: {other:?}"),

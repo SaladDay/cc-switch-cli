@@ -14,9 +14,10 @@ use super::s3::{self, S3Credentials};
 use super::sync_protocol::{
     apply_snapshot_with_restore_guard, build_local_snapshot, localized,
     project_current_restored_state_best_effort, run_with_sync_lock, sha256_hex,
-    validate_artifact_size_limit, validate_manifest_compat, verify_artifact, ArtifactMeta,
-    RemoteLayout, SyncManifest, DB_COMPAT_VERSION, MAX_MANIFEST_BYTES, MAX_SYNC_ARTIFACT_BYTES,
-    PROTOCOL_VERSION, REMOTE_DB_SQL, REMOTE_MANIFEST, REMOTE_SKILLS_ZIP,
+    validate_artifact_size_limit, validate_manifest_compat, validate_plaintext_upload,
+    verify_artifact, ArtifactMeta, RemoteLayout, RemoteSnapshot, DB_COMPAT_VERSION,
+    MAX_MANIFEST_BYTES, MAX_SYNC_ARTIFACT_BYTES, PROTOCOL_VERSION, REMOTE_DB_SQL, REMOTE_MANIFEST,
+    REMOTE_SKILLS_ZIP,
 };
 use super::webdav_sync::SyncDecision;
 
@@ -89,10 +90,21 @@ impl S3SyncService {
     }
 }
 
+async fn fetch_remote_snapshot(
+    settings: &S3SyncSettings,
+    credentials: &S3Credentials,
+) -> Result<Option<RemoteSnapshot>, AppError> {
+    let key = s3_key(settings, REMOTE_MANIFEST);
+    let response = s3::get_object(credentials, &key, MAX_MANIFEST_BYTES).await?;
+    RemoteSnapshot::parse(RemoteLayout::Current, response)
+}
+
 async fn upload() -> Result<S3SyncSummary, AppError> {
     let mut settings = load_s3_settings(true)?;
     settings.validate()?;
     let credentials = credentials_for(&settings);
+    let existing = fetch_remote_snapshot(&settings, &credentials).await?;
+    validate_plaintext_upload("s3Sync", existing.as_ref())?;
     let snapshot = build_local_snapshot()?;
 
     let database_key = s3_key(&settings, REMOTE_DB_SQL);
@@ -142,8 +154,12 @@ async fn download() -> Result<S3SyncSummary, AppError> {
     let mut settings = load_s3_settings(true)?;
     settings.validate()?;
     let credentials = credentials_for(&settings);
-    let manifest_key = s3_key(&settings, REMOTE_MANIFEST);
-    let (manifest_bytes, etag) = s3::get_object(&credentials, &manifest_key, MAX_MANIFEST_BYTES)
+    let RemoteSnapshot {
+        manifest,
+        manifest_bytes,
+        manifest_etag: etag,
+        ..
+    } = fetch_remote_snapshot(&settings, &credentials)
         .await?
         .ok_or_else(|| {
             localized(
@@ -151,11 +167,6 @@ async fn download() -> Result<S3SyncSummary, AppError> {
                 "远端没有可下载的同步数据",
                 "No downloadable sync data found on the remote.",
             )
-        })?;
-    let manifest: SyncManifest =
-        serde_json::from_slice(&manifest_bytes).map_err(|source| AppError::Json {
-            path: REMOTE_MANIFEST.to_string(),
-            source,
         })?;
     validate_manifest_compat(&manifest, RemoteLayout::Current)?;
 
@@ -183,16 +194,10 @@ async fn fetch_remote_info() -> Result<Option<S3RemoteInfo>, AppError> {
     let settings = load_s3_settings(true)?;
     settings.validate()?;
     let credentials = credentials_for(&settings);
-    let manifest_key = s3_key(&settings, REMOTE_MANIFEST);
-    let Some((bytes, _)) = s3::get_object(&credentials, &manifest_key, MAX_MANIFEST_BYTES).await?
-    else {
+    let Some(snapshot) = fetch_remote_snapshot(&settings, &credentials).await? else {
         return Ok(None);
     };
-    let manifest: SyncManifest =
-        serde_json::from_slice(&bytes).map_err(|source| AppError::Json {
-            path: REMOTE_MANIFEST.to_string(),
-            source,
-        })?;
+    let manifest = snapshot.manifest;
     let compatible = validate_manifest_compat(&manifest, RemoteLayout::Current).is_ok();
     let artifacts = manifest.artifacts.keys().cloned().collect();
 

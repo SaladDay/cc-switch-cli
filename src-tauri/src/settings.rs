@@ -1354,6 +1354,21 @@ pub fn set_skill_storage_location(
     update_settings(settings)
 }
 
+/// Read the latest desktop preference without exposing the key in CLI settings.
+pub(crate) fn sync_encryption_enabled(section: &str) -> Result<bool, AppError> {
+    let settings: serde_json::Value = crate::config::read_json_file(&AppSettings::settings_path())?;
+    let local = settings[section].as_object().ok_or_else(|| {
+        AppError::localized(
+            "sync.settings_missing",
+            "同步设置已变更，请重新加载。",
+            "Reload the changed sync settings.",
+        )
+    })?;
+    Ok(local
+        .get("encryptionKey")
+        .is_some_and(|key| key.as_str().is_none_or(|key| !key.trim().is_empty())))
+}
+
 pub fn get_webdav_sync_settings() -> Option<WebDavSyncSettings> {
     settings_store()
         .read()
