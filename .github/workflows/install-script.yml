@@ -6,6 +6,8 @@ on:
       - main
     paths:
       - "install.ps1"
+      - "install.sh"
+      - "tests/install/test_unix_target.sh"
       - "README.md"
       - "README_ZH.md"
       - "README_JA.md"
@@ -13,6 +15,8 @@ on:
   pull_request:
     paths:
       - "install.ps1"
+      - "install.sh"
+      - "tests/install/test_unix_target.sh"
       - "README.md"
       - "README_ZH.md"
       - "README_JA.md"
@@ -27,6 +31,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  unix-install-sh:
+    name: install.sh target validation
+    runs-on: ubuntu-22.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test existing installation targets
+        working-directory: src-tauri
+        run: bash ../tests/install/test_unix_target.sh
+
   windows-install-ps1:
     name: install.ps1 (${{ matrix.shell }})
     strategy:
