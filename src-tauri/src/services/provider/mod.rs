@@ -3045,11 +3045,7 @@ impl ProviderService {
 
         let backup = Self::capture_live_snapshot(&app_type)?;
         match &app_type {
-            AppType::OpenCode => {
-                if crate::opencode_config::get_opencode_dir().exists() {
-                    crate::opencode_config::remove_provider(provider_id)?;
-                }
-            }
+            AppType::OpenCode => crate::opencode_config::remove_provider(provider_id)?,
             AppType::Hermes => {
                 if crate::hermes_config::get_hermes_dir().exists() {
                     crate::hermes_config::remove_provider(provider_id)?;
@@ -4147,11 +4143,7 @@ impl ProviderService {
 
         if app_type.is_additive_mode() {
             match app_type {
-                AppType::OpenCode => {
-                    if crate::opencode_config::get_opencode_dir().exists() {
-                        crate::opencode_config::remove_provider(provider_id)?;
-                    }
-                }
+                AppType::OpenCode => crate::opencode_config::remove_provider(provider_id)?,
                 AppType::Hermes => {
                     if crate::hermes_config::get_hermes_dir().exists() {
                         crate::hermes_config::remove_provider(provider_id)?;

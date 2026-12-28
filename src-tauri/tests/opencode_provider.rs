@@ -479,6 +479,38 @@ fn opencode_update_saved_only_provider_does_not_add_to_live_config() {
 }
 
 #[test]
+fn opencode_removals_use_the_explicit_file_without_a_default_directory() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let home = ensure_test_home();
+    let state = state_from_config(MultiAppConfig::default());
+    let path = home.join(".config/custom.json");
+    std::env::set_var("OPENCODE_CONFIG", &path);
+    for id in ["remove", "delete", "keep"] {
+        ProviderService::add(
+            &state,
+            AppType::OpenCode,
+            opencode_provider(id, id, "https://example.com/v1"),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        read_opencode_live(&path)["provider"]
+            .as_object()
+            .unwrap()
+            .len(),
+        3
+    );
+    ProviderService::remove_from_live_config(&state, AppType::OpenCode, "remove").unwrap();
+    ProviderService::delete(&state, AppType::OpenCode, "delete").unwrap();
+    let live = read_opencode_live(&path);
+    assert!(live["provider"].get("remove").is_none());
+    assert!(live["provider"].get("delete").is_none());
+    assert!(live["provider"].get("keep").is_some());
+    assert!(!opencode_config_path(home).exists());
+}
+
+#[test]
 fn opencode_remove_from_live_config_marks_db_only_until_readded() {
     let _guard = lock_test_mutex();
     reset_test_fs();

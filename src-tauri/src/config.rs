@@ -31,49 +31,34 @@ pub fn get_home_dir() -> PathBuf {
     })
 }
 
-/// 获取 Claude Code 配置目录路径
-///
-/// Priority: `CLAUDE_CONFIG_DIR` env var > cc-switch settings override > `$HOME/.claude`
-pub fn get_claude_config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
-        let dir = PathBuf::from(dir);
-        if !dir.as_os_str().is_empty() && !dir.to_string_lossy().trim().is_empty() {
-            return dir;
-        }
-    }
-    if let Some(custom) = crate::settings::get_claude_override_dir() {
-        return custom;
-    }
+pub(crate) fn config_path_from_env(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|path| !path.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+}
 
+fn default_claude_config_dir() -> PathBuf {
     home_dir().expect("无法获取用户主目录").join(".claude")
 }
 
-/// 默认 Claude MCP 配置文件路径 (~/.claude.json)
+// Claude Code treats an explicit CLAUDE_CONFIG_DIR as a separate profile even
+// when it points at ~/.claude. Selecting the default in CC Switch does not.
+fn claude_profile_dir() -> Option<PathBuf> {
+    config_path_from_env("CLAUDE_CONFIG_DIR").or_else(|| {
+        crate::settings::get_claude_override_dir().filter(|dir| *dir != default_claude_config_dir())
+    })
+}
+
+pub fn get_claude_config_dir() -> PathBuf {
+    claude_profile_dir().unwrap_or_else(default_claude_config_dir)
+}
+
 pub fn get_default_claude_mcp_path() -> PathBuf {
     home_dir().expect("无法获取用户主目录").join(".claude.json")
 }
 
-fn derive_mcp_path_from_override(dir: &Path) -> Option<PathBuf> {
-    let file_name = dir
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())?
-        .trim()
-        .to_string();
-    if file_name.is_empty() {
-        return None;
-    }
-    let parent = dir.parent().unwrap_or_else(|| Path::new(""));
-    Some(parent.join(format!("{file_name}.json")))
-}
-
-/// 获取 Claude MCP 配置文件路径，若设置了目录覆盖则与覆盖目录同级
 pub fn get_claude_mcp_path() -> PathBuf {
-    if let Some(custom_dir) = crate::settings::get_claude_override_dir() {
-        if let Some(path) = derive_mcp_path_from_override(&custom_dir) {
-            return path;
-        }
-    }
-    get_default_claude_mcp_path()
+    claude_profile_dir().map_or_else(get_default_claude_mcp_path, |dir| dir.join(".claude.json"))
 }
 
 /// 获取 Claude Code 主配置文件路径
@@ -920,33 +905,59 @@ mod tests {
     }
 
     #[test]
-    fn derive_mcp_path_from_override_preserves_folder_name() {
-        let override_dir = PathBuf::from("/tmp/profile/.claude");
-        let derived = derive_mcp_path_from_override(&override_dir)
-            .expect("should derive path for nested dir");
-        assert_eq!(derived, PathBuf::from("/tmp/profile/.claude.json"));
+    fn claude_mcp_keeps_default_location_unless_env_is_explicit() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestEnvGuard::isolated(home.path());
+        let dir = home.path().join(".claude");
+        let _settings = SettingsGuard::with_claude_config_dir(dir.to_str());
+        let _env = ConfigDirEnvGuard::new("CLAUDE_CONFIG_DIR", None);
+        assert_eq!(get_claude_mcp_path(), home.path().join(".claude.json"));
+        let _explicit = ConfigDirEnvGuard::new("CLAUDE_CONFIG_DIR", dir.to_str());
+        assert_eq!(get_claude_mcp_path(), dir.join(".claude.json"));
     }
 
     #[test]
-    fn derive_mcp_path_from_override_handles_non_hidden_folder() {
-        let override_dir = PathBuf::from("/data/claude-config");
-        let derived = derive_mcp_path_from_override(&override_dir)
-            .expect("should derive path for standard dir");
-        assert_eq!(derived, PathBuf::from("/data/claude-config.json"));
+    fn claude_mcp_uses_selected_profile_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestEnvGuard::isolated(home.path());
+        let _settings = SettingsGuard::with_claude_config_dir(Some("~/work"));
+        let _env = ConfigDirEnvGuard::new("CLAUDE_CONFIG_DIR", Some("  "));
+        assert_eq!(get_claude_mcp_path(), home.path().join("work/.claude.json"));
+        let _env = ConfigDirEnvGuard::new("CLAUDE_CONFIG_DIR", Some("other"));
+        assert_eq!(get_claude_mcp_path(), PathBuf::from("other/.claude.json"));
     }
 
     #[test]
-    fn derive_mcp_path_from_override_supports_relative_rootless_dir() {
-        let override_dir = PathBuf::from("claude");
-        let derived = derive_mcp_path_from_override(&override_dir)
-            .expect("should derive path for single segment");
-        assert_eq!(derived, PathBuf::from("claude.json"));
+    fn gemini_cli_home_is_the_parent_of_the_config_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestEnvGuard::isolated(home.path());
+        let dir = home.path().join("work");
+        let _env = ConfigDirEnvGuard::new("GEMINI_CLI_HOME", dir.to_str());
+        assert_eq!(
+            crate::gemini_config::get_gemini_settings_path(),
+            dir.join(".gemini/settings.json")
+        );
     }
 
     #[test]
-    fn derive_mcp_path_from_root_like_dir_returns_none() {
-        let override_dir = PathBuf::from("/");
-        assert!(derive_mcp_path_from_override(&override_dir).is_none());
+    fn opencode_prefers_explicit_file_then_config_dir_then_xdg() {
+        use crate::opencode_config::get_opencode_config_path;
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestEnvGuard::isolated(home.path());
+        let dir = home.path().join("work");
+        let _xdg = ConfigDirEnvGuard::new("XDG_CONFIG_HOME", dir.to_str());
+        assert_eq!(
+            get_opencode_config_path(),
+            dir.join("opencode/opencode.json")
+        );
+        let _dir = ConfigDirEnvGuard::new("OPENCODE_CONFIG_DIR", dir.to_str());
+        assert_eq!(get_opencode_config_path(), dir.join("opencode.json"));
+        let file = home.path().join("custom.json");
+        let _file = ConfigDirEnvGuard::new("OPENCODE_CONFIG", file.to_str());
+        assert_eq!(get_opencode_config_path(), file);
+        assert!(crate::sync_policy::should_sync_live(
+            &crate::app_config::AppType::OpenCode
+        ));
     }
 
     #[test]
