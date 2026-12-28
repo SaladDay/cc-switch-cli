@@ -379,7 +379,7 @@ async fn app_state_try_new_recovers_stale_takeover_from_backup() {
 
 #[tokio::test]
 #[serial]
-async fn disabling_claude_takeover_without_backup_restores_synced_live_token() {
+async fn disabling_claude_takeover_without_backup_restores_saved_provider_token() {
     let _guard = lock_test_mutex();
     reset_test_fs();
     let _home = ensure_test_home();
@@ -428,13 +428,8 @@ async fn disabling_claude_takeover_without_backup_restores_synced_live_token() {
         read_json_file(&get_claude_settings_path()).expect("read restored claude live config");
     assert_eq!(
         claude_token(&restored),
-        Some("fresh-live-token"),
-        "fallback restore should use the live Claude token captured when takeover started, not the stale provider token"
-    );
-    assert_ne!(
-        claude_token(&restored),
         Some("stale-provider-token"),
-        "fallback restore must not regress to the stale provider credential when the backup is missing"
+        "without the backup, restore the saved provider rather than importing a live token"
     );
 }
 
