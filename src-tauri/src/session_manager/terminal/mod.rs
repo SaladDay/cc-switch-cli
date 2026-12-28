@@ -10,22 +10,32 @@ pub fn launch_terminal(
         return Err("Resume command is empty".to_string());
     }
 
-    if !cfg!(target_os = "macos") {
-        return Err("Terminal resume is only supported on macOS".to_string());
+    #[cfg(target_os = "macos")]
+    {
+        match target {
+            "terminal" => launch_macos_terminal(command, cwd),
+            "iTerm" | "iterm" => launch_iterm(command, cwd),
+            "ghostty" => launch_ghostty(command, cwd),
+            "kitty" => launch_kitty(command, cwd),
+            "wezterm" => launch_wezterm(command, cwd),
+            "kaku" => launch_kaku(command, cwd),
+            "alacritty" => launch_alacritty(command, cwd),
+            #[cfg(unix)]
+            "warp" => launch_warp(command, cwd),
+            "custom" => launch_custom(command, cwd, custom_config),
+            _ => Err(format!("Unsupported terminal target: {target}")),
+        }
     }
 
-    match target {
-        "terminal" => launch_macos_terminal(command, cwd),
-        "iTerm" | "iterm" => launch_iterm(command, cwd),
-        "ghostty" => launch_ghostty(command, cwd),
-        "kitty" => launch_kitty(command, cwd),
-        "wezterm" => launch_wezterm(command, cwd),
-        "kaku" => launch_kaku(command, cwd),
-        "alacritty" => launch_alacritty(command, cwd),
-        #[cfg(unix)]
-        "warp" => launch_warp(command, cwd),
-        "custom" => launch_custom(command, cwd, custom_config),
-        _ => Err(format!("Unsupported terminal target: {target}")),
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (target, custom_config);
+        handoff_linux_terminal(command, cwd)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err("Terminal resume is only supported on macOS and Linux".to_string())
     }
 }
 
@@ -304,6 +314,21 @@ fn launch_custom(
     } else {
         Err("Custom terminal execution returned error code".to_string())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn handoff_linux_terminal(command: &str, cwd: Option<&str>) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+
+    let mut shell = Command::new("/bin/sh");
+    if let Some(cwd) = cwd.filter(|path| !path.trim().is_empty()) {
+        shell.current_dir(cwd);
+    }
+    let exec_err = shell.arg("-c").arg(format!("exec {command}")).exec();
+
+    Err(format!(
+        "Failed to resume session in current terminal: {exec_err}"
+    ))
 }
 
 fn build_shell_command(command: &str, cwd: Option<&str>) -> String {
