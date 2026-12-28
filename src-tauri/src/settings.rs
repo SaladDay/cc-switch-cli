@@ -1,6 +1,7 @@
 use crate::app_config::AppType;
 use crate::config::{get_app_config_dir, home_dir, write_json_file};
 use crate::error::AppError;
+use crate::services::provider::live_merge::merge_json_value_with_base;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -827,13 +828,40 @@ impl AppSettings {
     }
 
     pub fn save(&self) -> Result<(), AppError> {
-        let mut normalized = self.clone();
-        normalized.normalize_common();
-        normalized.validate()?;
-        let path = Self::settings_path();
+        self.clone().save_changes(None)
+    }
 
-        write_json_file(&path, &normalized)?;
-        Ok(())
+    fn save_changes(&mut self, previous: Option<&Self>) -> Result<(), AppError> {
+        self.normalize_common();
+        self.validate()?;
+        let path = Self::settings_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return write_json_file(&path, self);
+            }
+            Err(err) => return Err(AppError::io(&path, err)),
+        };
+
+        // Only apply changes made by the CLI to the latest shared document. A full
+        // serialization would drop desktop settings, including nested sync options.
+        let invalid =
+            |err: serde_json::Error| AppError::Config(format!("{}: {err}", path.display()));
+        let mut disk = serde_json::Value::Object(serde_json::from_slice(&bytes).map_err(invalid)?);
+        let decode = |value: &serde_json::Value| -> Result<Self, AppError> {
+            let mut settings = Self::deserialize(value).map_err(invalid)?;
+            settings.normalize_loaded();
+            Ok(settings)
+        };
+        let encode = |settings: &Self| {
+            serde_json::to_value(settings).map_err(|source| AppError::JsonSerialize { source })
+        };
+        let stored = decode(&disk)?;
+        let base = encode(previous.unwrap_or(&stored))?;
+        merge_json_value_with_base(&mut disk, Some(&base), &encode(self)?);
+        // Keep the cache in step with edits made by the desktop app since the last load.
+        *self = decode(&disk)?;
+        write_json_file(&path, &disk)
     }
 }
 
@@ -878,10 +906,8 @@ pub fn get_settings() -> AppSettings {
 }
 
 pub fn update_settings(mut new_settings: AppSettings) -> Result<(), AppError> {
-    let existing_migrations = settings_store()
-        .read()
-        .ok()
-        .and_then(|settings| settings.local_migrations.clone());
+    let mut guard = settings_store().write().expect("写入设置锁失败");
+    let existing_migrations = guard.local_migrations.clone();
     if new_settings.local_migrations.is_none() {
         new_settings.local_migrations = existing_migrations;
     } else if let (Some(incoming_migrations), Some(existing_migrations)) =
@@ -917,11 +943,7 @@ pub fn update_settings(mut new_settings: AppSettings) -> Result<(), AppError> {
                 existing_migrations.codex_official_history_unify_v1;
         }
     }
-    new_settings.normalize_common();
-    new_settings.validate()?;
-    new_settings.save()?;
-
-    let mut guard = settings_store().write().expect("写入设置锁失败");
+    new_settings.save_changes(Some(&guard))?;
     *guard = new_settings;
     Ok(())
 }
@@ -936,9 +958,7 @@ where
     });
     let mut next = guard.clone();
     mutator(&mut next);
-    next.normalize_common();
-    next.validate()?;
-    next.save()?;
+    next.save_changes(Some(&guard))?;
     *guard = next;
     Ok(())
 }
