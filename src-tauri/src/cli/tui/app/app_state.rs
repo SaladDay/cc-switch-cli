@@ -265,7 +265,11 @@ pub enum Action {
     ConfigS3FetchRemoteInfo {
         intent: CloudSyncTransferIntent,
     },
-    ConfigS3Upload,
+    ConfigS3Upload {
+        /// Set only after the user confirms replacing encrypted remote data
+        /// with plaintext (desktop `allowPlaintextOverwrite`).
+        allow_plaintext_overwrite: bool,
+    },
     ConfigS3Download,
     ConfigS3SetEnabled {
         enabled: bool,

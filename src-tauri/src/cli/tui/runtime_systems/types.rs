@@ -523,7 +523,9 @@ pub(crate) enum WebDavReqKind {
     S3FetchRemoteInfo {
         intent: crate::cli::tui::app::CloudSyncTransferIntent,
     },
-    S3Upload,
+    S3Upload {
+        allow_plaintext_overwrite: bool,
+    },
     S3Download,
 }
 

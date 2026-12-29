@@ -80,7 +80,14 @@ fn render_webdav_fields(
         .map(|(idx, (field, (label, value)))| {
             let editing = form.text_edit_target() == Some(*field);
             let display = if editing {
-                let (visible, x) = inline_input_window(form.input(*field), value_width);
+                let masked;
+                let input = if *field == form::WebDavSyncField::EncryptionKey {
+                    masked = masked_encryption_key_input(form.input(*field));
+                    &masked
+                } else {
+                    form.input(*field)
+                };
+                let (visible, x) = inline_input_window(input, value_width);
                 if idx == selected_idx {
                     cursor_x = Some(x);
                 }
@@ -138,8 +145,17 @@ pub(crate) fn webdav_field_label_and_value(
         form::WebDavSyncField::Password => texts::tui_webdav_password(),
         form::WebDavSyncField::RemoteRoot => texts::tui_s3_remote_root(),
         form::WebDavSyncField::Profile => texts::tui_s3_profile(),
+        form::WebDavSyncField::EncryptionKey => texts::tui_sync_encryption_key(),
     };
-    let value = bounded_trimmed_text_for_display(&form.input(field).value);
+    let value = if field == form::WebDavSyncField::EncryptionKey {
+        if form.input(field).value.trim().is_empty() {
+            String::new()
+        } else {
+            ENCRYPTION_KEY_MASK.to_string()
+        }
+    } else {
+        bounded_trimmed_text_for_display(&form.input(field).value)
+    };
     (
         label.to_string(),
         if value.is_empty() {
@@ -163,5 +179,24 @@ mod tests {
         let form = form::WebDavSyncFormState::from_settings(Some(&settings));
         let (_, value) = webdav_field_label_and_value(&form, form::WebDavSyncField::Password);
         assert_eq!(value, "plain-password");
+    }
+
+    #[test]
+    fn encryption_key_is_never_displayed() {
+        let settings = crate::settings::WebDavSyncSettings {
+            encryption_key: "very-secret-sync-key".to_string(),
+            ..crate::settings::WebDavSyncSettings::default()
+        };
+        let form = form::WebDavSyncFormState::from_settings(Some(&settings));
+        let (_, value) = webdav_field_label_and_value(&form, form::WebDavSyncField::EncryptionKey);
+        assert_eq!(value, ENCRYPTION_KEY_MASK);
+
+        let blank = form::WebDavSyncFormState::from_settings(None);
+        let (_, value) = webdav_field_label_and_value(&blank, form::WebDavSyncField::EncryptionKey);
+        assert_eq!(value, texts::tui_na());
+
+        let masked = masked_encryption_key_input(&form.encryption_key);
+        assert!(!masked.value.contains("secret"));
+        assert_eq!(masked.value.len(), "very-secret-sync-key".len());
     }
 }

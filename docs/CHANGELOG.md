@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [5.13.1] - 2026-12-28
 
+### Added
+
+- **WebDAV / S3 / Encryption**: Support CC Switch desktop v4.0.47 cloud data encryption. Restore encrypted WebDAV and S3 snapshots uploaded by the desktop app, fixing `artifact db.sql size mismatch (expected: 163570, got: 163629)`, and upload snapshots the desktop app can read with the same key. Snapshots use the desktop format (AES-256-GCM, PBKDF2-HMAC-SHA256 key derivation) and manifest key check. Set the key with `config webdav set --encryption-key <KEY>` or `config s3 set --encryption-key <KEY>`, clear it with `--clear-encryption-key`, or use the masked TUI field. The key is never displayed. Uploads and restores with a mismatched key are refused before remote data changes. Replacing encrypted remote data with plaintext requires `upload --allow-plaintext-overwrite`, or confirming the S3 TUI prompt.
+
 ### Fixed
 
 - Turning on **proxy takeover or automatic failover** preserves saved provider credentials. Codex failover uses the credentials of the selected provider. [#646](https://github.com/SaladDay/cc-switch-cli/pull/646)

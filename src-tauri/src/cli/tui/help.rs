@@ -510,6 +510,13 @@ fn s3_field_help(field: S3SyncField) -> HelpContent {
                 "Snapshot namespace under the same remote root, defaulting to `default`. Devices that share one configuration should use the same profile; use different values to isolate them.",
             ),
         ),
+        S3SyncField::EncryptionKey => HelpContent::new(
+            texts::tui_sync_encryption_key(),
+            help_lines(
+                "可选。填写后，上传前会在本机用 AES-256-GCM 加密数据库和 Skills 压缩包，云端只保存密文；下载时用同一密钥解密，格式与 CC Switch 桌面版一致。所有设备必须使用相同密钥：密钥不一致的设备无法上传或解密；远端已加密而本机未填密钥时会阻止明文覆盖。留空则不加密。密钥不会显示，请自行妥善保存，遗失后无法恢复云端数据。",
+                "Optional. When set, the database and Skills archive are encrypted locally with AES-256-GCM before upload, so the cloud only stores ciphertext; downloads decrypt with the same key. The format matches the CC Switch desktop app. Every device must use the same key: a device with a different key cannot upload or decrypt, and an encrypted remote is never replaced with plaintext from a device without a key. Leave empty to disable. The key is never displayed; keep your own copy, because a lost key cannot recover cloud data.",
+            ),
+        ),
     }
 }
 
@@ -548,6 +555,13 @@ fn webdav_field_help(field: WebDavSyncField) -> HelpContent {
             help_lines(
                 "快照命名空间，默认 `default`。需要共享配置的设备应使用相同 Profile。",
                 "Snapshot namespace, defaulting to `default`. Devices sharing one configuration should use the same profile.",
+            ),
+        ),
+        WebDavSyncField::EncryptionKey => HelpContent::new(
+            texts::tui_sync_encryption_key(),
+            help_lines(
+                "可选。填写后，上传前会在本机用 AES-256-GCM 加密数据库和 Skills 压缩包，云端只保存密文；下载时用同一密钥解密，格式与 CC Switch 桌面版一致。所有设备必须使用相同密钥：密钥不一致的设备无法上传或解密；远端已加密而本机未填密钥时会阻止明文覆盖。留空则不加密。密钥不会显示，请自行妥善保存，遗失后无法恢复云端数据。",
+                "Optional. When set, the database and Skills archive are encrypted locally with AES-256-GCM before upload, so the cloud only stores ciphertext; downloads decrypt with the same key. The format matches the CC Switch desktop app. Every device must use the same key: a device with a different key cannot upload or decrypt, and an encrypted remote is never replaced with plaintext from a device without a key. Leave empty to disable. The key is never displayed; keep your own copy, because a lost key cannot recover cloud data.",
             ),
         ),
     }

@@ -18,12 +18,14 @@ use crate::settings::{
 };
 
 use super::sync_protocol::{
-    apply_snapshot_with_restore_guard, build_local_snapshot, localized,
-    project_current_restored_state_best_effort, run_with_sync_lock, sha256_hex,
-    validate_artifact_size_limit, validate_manifest_compat, validate_plaintext_upload,
-    verify_artifact, ArtifactMeta, RemoteLayout, RemoteSnapshot, DB_COMPAT_VERSION,
-    MAX_MANIFEST_BYTES, MAX_SYNC_ARTIFACT_BYTES, PROTOCOL_FORMAT, PROTOCOL_VERSION, REMOTE_DB_SQL,
-    REMOTE_MANIFEST, REMOTE_SKILLS_ZIP,
+    apply_snapshot_with_restore_guard, build_local_snapshot, decrypt_artifact_from_download,
+    encrypt_artifact_for_upload, localized, project_current_restored_state_best_effort,
+    run_with_sync_lock, sha256_hex, validate_artifact_size_limit,
+    validate_download_against_remote_encryption, validate_manifest_compat,
+    validate_upload_against_remote_encryption, verify_artifact, ArtifactMeta, RemoteLayout,
+    RemoteSnapshot, DB_COMPAT_VERSION, MAX_MANIFEST_BYTES, MAX_SYNC_ARTIFACT_BYTES,
+    MAX_SYNC_DOWNLOAD_BYTES, PROTOCOL_FORMAT, PROTOCOL_VERSION, REMOTE_DB_SQL, REMOTE_MANIFEST,
+    REMOTE_SKILLS_ZIP,
 };
 
 #[cfg(test)]
@@ -71,7 +73,16 @@ impl WebDavSyncService {
     }
 
     pub fn upload() -> Result<WebDavSyncSummary, AppError> {
-        run_http(run_with_sync_lock(upload()))
+        Self::upload_with_options(false)
+    }
+
+    /// Upload the local snapshot. `allow_plaintext_overwrite` must only be
+    /// `true` after the user explicitly confirmed replacing an encrypted
+    /// remote snapshot with plaintext; a mismatched key is always refused.
+    pub fn upload_with_options(
+        allow_plaintext_overwrite: bool,
+    ) -> Result<WebDavSyncSummary, AppError> {
+        run_http(run_with_sync_lock(upload(allow_plaintext_overwrite)))
     }
 
     pub fn download() -> Result<WebDavSyncSummary, AppError> {
@@ -116,31 +127,38 @@ async fn check_connection() -> Result<(), AppError> {
     Ok(())
 }
 
-async fn check_upload_target(
-    settings: &WebDavSyncSettings,
-    auth: &webdav::WebDavAuth,
-) -> Result<(), AppError> {
-    let existing = fetch_remote_snapshot(settings, auth, RemoteLayout::Current).await?;
-    validate_plaintext_upload("webdavSync", existing.as_ref())
-}
-
-async fn upload() -> Result<WebDavSyncSummary, AppError> {
+async fn upload(allow_plaintext_overwrite: bool) -> Result<WebDavSyncSummary, AppError> {
     let mut settings = load_webdav_settings(true)?;
     let auth = webdav::auth_from_credentials(&settings.username, &settings.password);
+    let enc_key = settings.encryption_key.trim().to_string();
 
-    check_upload_target(&settings, &auth).await?;
+    // Check the existing remote manifest before writing anything so a device
+    // without the key (or with a mismatched key) never overwrites an
+    // encrypted snapshot.
+    let existing_remote = fetch_remote_snapshot(&settings, &auth, RemoteLayout::Current).await?;
+    validate_upload_against_remote_encryption(
+        existing_remote.as_ref().map(|snapshot| &snapshot.manifest),
+        &enc_key,
+        allow_plaintext_overwrite,
+    )?;
 
     let dir_segments = remote_dir_segments(&settings, RemoteLayout::Current);
     webdav::ensure_remote_directories(&settings.base_url, &dir_segments, &auth).await?;
 
-    let snapshot = build_local_snapshot()?;
+    let snapshot = build_local_snapshot(&enc_key)?;
+
+    // The manifest records plaintext sizes/hashes; artifacts are sealed after.
+    let (db_bytes, db_mime) =
+        encrypt_artifact_for_upload(snapshot.db_sql, "application/sql", &enc_key)?;
+    let (skills_bytes, skills_mime) =
+        encrypt_artifact_for_upload(snapshot.skills_zip, "application/zip", &enc_key)?;
 
     // 上传 artifacts
     let db_url = build_artifact_url(&settings, RemoteLayout::Current, REMOTE_DB_SQL)?;
-    webdav::put_bytes(&db_url, &auth, snapshot.db_sql, "application/sql").await?;
+    webdav::put_bytes(&db_url, &auth, db_bytes, db_mime).await?;
 
     let skills_url = build_artifact_url(&settings, RemoteLayout::Current, REMOTE_SKILLS_ZIP)?;
-    webdav::put_bytes(&skills_url, &auth, snapshot.skills_zip, "application/zip").await?;
+    webdav::put_bytes(&skills_url, &auth, skills_bytes, skills_mime).await?;
 
     // 上传 manifest（最后上传，确保 artifacts 已就绪）
     let manifest_url = build_artifact_url(&settings, RemoteLayout::Current, REMOTE_MANIFEST)?;
@@ -175,6 +193,10 @@ async fn download() -> Result<WebDavSyncSummary, AppError> {
 
     if let Some(snapshot) = find_remote_snapshot(&settings, &auth).await? {
         validate_manifest_compat(&snapshot.manifest, snapshot.layout)?;
+        validate_download_against_remote_encryption(
+            &snapshot.manifest,
+            settings.encryption_key.trim(),
+        )?;
 
         let manifest_hash = sha256_hex(&snapshot.manifest_bytes);
         let db_sql = download_and_verify(
@@ -307,7 +329,7 @@ async fn download_and_verify(
     validate_artifact_size_limit(artifact_name, meta.size)?;
 
     let url = build_artifact_url(settings, layout, artifact_name)?;
-    let (bytes, _) = webdav::get_bytes(&url, auth, Some(MAX_SYNC_ARTIFACT_BYTES))
+    let (bytes, _) = webdav::get_bytes(&url, auth, Some(MAX_SYNC_DOWNLOAD_BYTES as u64))
         .await?
         .ok_or_else(|| {
             localized(
@@ -316,6 +338,10 @@ async fn download_and_verify(
                 format!("Remote artifact file missing: {artifact_name}"),
             )
         })?;
+
+    // Manifest sizes/hashes describe the plaintext, so open before verifying.
+    let bytes =
+        decrypt_artifact_from_download(bytes, settings.encryption_key.trim(), artifact_name)?;
 
     verify_artifact(&bytes, artifact_name, meta)?;
     Ok(bytes)
@@ -530,8 +556,12 @@ async fn migrate_v1_to_v2() -> Result<(WebDavSyncSummary, Option<String>), AppEr
     })?;
 
     // Fail before replacing local data. Upload rechecks after the V1 restore.
-    check_upload_target(&settings, &auth).await?;
-
+    let existing_remote = fetch_remote_snapshot(&settings, &auth, RemoteLayout::Current).await?;
+    validate_upload_against_remote_encryption(
+        existing_remote.as_ref().map(|snapshot| &snapshot.manifest),
+        settings.encryption_key.trim(),
+        false,
+    )?;
     // 2. 下载 V1 artifacts（V1 的 settings_sync 不迁移，V2 不再同步该数据）
     let db_sql = download_v1_artifact(
         &settings,
@@ -553,7 +583,8 @@ async fn migrate_v1_to_v2() -> Result<(WebDavSyncSummary, Option<String>), AppEr
     let warning = project_current_restored_state_best_effort("WebDAV V1 migration");
 
     // 4. 重新上传为 V2 格式（upload 内部会 best-effort 清理 V1 远端数据）
-    upload().await?;
+    // Never downgrade an encrypted V2 snapshot to plaintext implicitly.
+    upload(false).await?;
 
     Ok((
         WebDavSyncSummary {
@@ -581,6 +612,7 @@ mod tests {
             username: "demo".to_string(),
             password: "secret".to_string(),
             auto_sync: false,
+            encryption_key: String::new(),
             status: WebDavSyncStatus::default(),
         }
     }

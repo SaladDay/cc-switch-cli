@@ -1590,17 +1590,57 @@ pub(crate) fn handle_webdav_msg(
                         app.push_toast(texts::tui_toast_s3_connection_ok(), ToastKind::Success);
                     }
                     WebDavDone::S3RemoteInfoFetched { intent, info } => {
+                        let transfer = ConfirmAction::CloudSyncTransfer {
+                            backend: CloudSyncBackend::S3Compatible,
+                            intent,
+                        };
+                        // Mirrors the desktop preflight: encryption problems are
+                        // reported before any confirmation is offered.
+                        let encryption_status = info
+                            .as_ref()
+                            .map(|remote| remote.encryption_status.as_str());
                         let confirmation = match intent {
-                            CloudSyncTransferIntent::Upload => Some((
-                                texts::tui_s3_confirm_upload_title(),
-                                texts::tui_s3_confirm_upload_message(
-                                    info.as_ref(),
-                                    &s3_display_target(
-                                        data,
-                                        info.as_ref().map(|remote| remote.remote_path.as_str()),
-                                    ),
-                                ),
-                            )),
+                            CloudSyncTransferIntent::Upload => match encryption_status {
+                                Some("key_mismatch") => {
+                                    app.push_toast(
+                                        texts::tui_toast_sync_encryption_key_mismatch(),
+                                        ToastKind::Error,
+                                    );
+                                    None
+                                }
+                                Some("unsupported_version" | "malformed") => {
+                                    app.push_toast(
+                                        texts::tui_toast_sync_encryption_unsupported(),
+                                        ToastKind::Error,
+                                    );
+                                    None
+                                }
+                                status => {
+                                    let message = texts::tui_s3_confirm_upload_message(
+                                        info.as_ref(),
+                                        &s3_display_target(
+                                            data,
+                                            info.as_ref().map(|remote| remote.remote_path.as_str()),
+                                        ),
+                                    );
+                                    if status == Some("missing_key") {
+                                        Some((
+                                            texts::tui_sync_plaintext_overwrite_title(),
+                                            format!(
+                                                "{}\n\n{message}",
+                                                texts::tui_sync_plaintext_overwrite_warning()
+                                            ),
+                                            ConfirmAction::S3PlaintextOverwrite,
+                                        ))
+                                    } else {
+                                        Some((
+                                            texts::tui_s3_confirm_upload_title(),
+                                            message,
+                                            transfer,
+                                        ))
+                                    }
+                                }
+                            },
                             CloudSyncTransferIntent::Restore => match info.as_ref() {
                                 None => {
                                     app.push_toast(
@@ -1616,23 +1656,47 @@ pub(crate) fn handle_webdav_msg(
                                     );
                                     None
                                 }
+                                Some(remote) if remote.encryption_status == "missing_key" => {
+                                    app.push_toast(
+                                        texts::tui_toast_sync_encryption_missing_key(),
+                                        ToastKind::Error,
+                                    );
+                                    None
+                                }
+                                Some(remote) if remote.encryption_status == "key_mismatch" => {
+                                    app.push_toast(
+                                        texts::tui_toast_sync_encryption_key_mismatch(),
+                                        ToastKind::Error,
+                                    );
+                                    None
+                                }
+                                Some(remote)
+                                    if matches!(
+                                        remote.encryption_status.as_str(),
+                                        "unsupported_version" | "malformed"
+                                    ) =>
+                                {
+                                    app.push_toast(
+                                        texts::tui_toast_sync_encryption_unsupported(),
+                                        ToastKind::Error,
+                                    );
+                                    None
+                                }
                                 Some(remote) => Some((
                                     texts::tui_s3_confirm_restore_title(),
                                     texts::tui_s3_confirm_restore_message(
                                         remote,
                                         &s3_display_target(data, Some(&remote.remote_path)),
                                     ),
+                                    transfer,
                                 )),
                             },
                         };
-                        if let Some((title, message)) = confirmation {
+                        if let Some((title, message, action)) = confirmation {
                             app.overlay = Overlay::Confirm(ConfirmOverlay {
                                 title: title.to_string(),
                                 message,
-                                action: ConfirmAction::CloudSyncTransfer {
-                                    backend: CloudSyncBackend::S3Compatible,
-                                    intent,
-                                },
+                                action,
                             });
                         }
                     }
@@ -1675,7 +1739,7 @@ pub(crate) fn handle_webdav_msg(
                     &req,
                     WebDavReqKind::S3CheckConnection
                         | WebDavReqKind::S3FetchRemoteInfo { .. }
-                        | WebDavReqKind::S3Upload
+                        | WebDavReqKind::S3Upload { .. }
                         | WebDavReqKind::S3Download
                 ) {
                     update_s3_last_error(Some(error_detail));
@@ -1753,7 +1817,7 @@ pub(crate) fn handle_webdav_msg(
                         };
                         texts::tui_toast_s3_action_failed(action, &webdav_error_message(err))
                     }
-                    WebDavReqKind::S3Upload => texts::tui_toast_s3_action_failed(
+                    WebDavReqKind::S3Upload { .. } => texts::tui_toast_s3_action_failed(
                         texts::tui_s3_loading_title_upload(),
                         &webdav_error_message(err),
                     ),
@@ -2309,6 +2373,8 @@ mod tests {
             artifacts: vec!["db.sql".to_string(), "skills.zip".to_string()],
             layout: "v2/db-v6".to_string(),
             remote_path: "cc-switch/v2/db-v6/default".to_string(),
+            encrypted: false,
+            encryption_status: "none".to_string(),
         };
 
         let invalidation = handle_webdav_msg(
@@ -2346,6 +2412,100 @@ mod tests {
         assert!(message.contains("test-device"));
         assert!(message.contains("db.sql"));
         assert!(message.contains("skills.zip"));
+    }
+
+    fn s3_preflight_overlay(
+        intent: CloudSyncTransferIntent,
+        encryption_status: &str,
+    ) -> (App, Option<String>) {
+        let mut app = App::new(Some(AppType::Claude));
+        let mut data = UiData::default();
+        let mut requests = RequestTracker::default();
+        let request_id = requests.start();
+        let remote = crate::services::S3RemoteInfo {
+            device_name: "desktop".to_string(),
+            created_at: "2026-12-02T00:00:00Z".to_string(),
+            snapshot_id: "snapshot-1".to_string(),
+            version: 2,
+            protocol_version: 2,
+            db_compat_version: Some(6),
+            compatible: true,
+            artifacts: vec!["db.sql".to_string(), "skills.zip".to_string()],
+            layout: "v2/db-v6".to_string(),
+            remote_path: "cc-switch/v2/db-v6/default".to_string(),
+            encrypted: encryption_status != "none",
+            encryption_status: encryption_status.to_string(),
+        };
+        handle_webdav_msg(
+            &mut app,
+            &mut data,
+            &mut requests,
+            WebDavMsg::Finished {
+                request_id,
+                req: WebDavReqKind::S3FetchRemoteInfo { intent },
+                result: Ok(WebDavDone::S3RemoteInfoFetched {
+                    intent,
+                    info: Some(remote),
+                }),
+            },
+        )
+        .expect("S3 preflight result");
+        let toast = app.toast.as_ref().map(|toast| toast.message.clone());
+        (app, toast)
+    }
+
+    #[test]
+    fn s3_upload_preflight_follows_desktop_encryption_rules() {
+        let (app, _) = s3_preflight_overlay(CloudSyncTransferIntent::Upload, "matched");
+        assert!(matches!(
+            app.overlay,
+            Overlay::Confirm(ConfirmOverlay {
+                action: ConfirmAction::CloudSyncTransfer {
+                    backend: CloudSyncBackend::S3Compatible,
+                    intent: CloudSyncTransferIntent::Upload,
+                },
+                ..
+            })
+        ));
+
+        let (app, _) = s3_preflight_overlay(CloudSyncTransferIntent::Upload, "missing_key");
+        let Overlay::Confirm(ConfirmOverlay {
+            message,
+            action: ConfirmAction::S3PlaintextOverwrite,
+            ..
+        }) = &app.overlay
+        else {
+            panic!("expected plaintext overwrite prompt, got {:?}", app.overlay);
+        };
+        assert!(message.starts_with(texts::tui_sync_plaintext_overwrite_warning()));
+
+        for status in ["key_mismatch", "unsupported_version", "malformed"] {
+            let (app, toast) = s3_preflight_overlay(CloudSyncTransferIntent::Upload, status);
+            assert!(
+                !matches!(app.overlay, Overlay::Confirm(_)),
+                "{status}: upload must not be offered"
+            );
+            assert!(toast.is_some(), "{status}: expected an error toast");
+        }
+    }
+
+    #[test]
+    fn s3_restore_preflight_requires_the_matching_encryption_key() {
+        for status in [
+            "missing_key",
+            "key_mismatch",
+            "unsupported_version",
+            "malformed",
+        ] {
+            let (app, toast) = s3_preflight_overlay(CloudSyncTransferIntent::Restore, status);
+            assert!(
+                !matches!(app.overlay, Overlay::Confirm(_)),
+                "{status}: restore must not be offered"
+            );
+            assert!(toast.is_some(), "{status}: expected an error toast");
+        }
+        let (app, _) = s3_preflight_overlay(CloudSyncTransferIntent::Restore, "matched");
+        assert!(matches!(app.overlay, Overlay::Confirm(_)));
     }
 
     #[test]

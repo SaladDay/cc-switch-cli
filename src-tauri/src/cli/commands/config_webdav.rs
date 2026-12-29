@@ -40,6 +40,16 @@ pub enum WebDavCommand {
 
         #[arg(long, conflicts_with = "auto_sync")]
         no_auto_sync: bool,
+
+        /// Cloud data encryption key. When set, uploads are encrypted locally
+        /// with AES-256-GCM (same format as the CC Switch desktop app) and
+        /// downloads are decrypted with it. Never printed back.
+        #[arg(long, value_name = "KEY", conflicts_with = "clear_encryption_key")]
+        encryption_key: Option<String>,
+
+        /// Remove the stored cloud data encryption key (future uploads are plaintext)
+        #[arg(long, conflicts_with = "encryption_key")]
+        clear_encryption_key: bool,
     },
 
     /// Clear stored WebDAV sync settings
@@ -70,7 +80,12 @@ pub enum WebDavCommand {
     CheckConnection,
 
     /// Upload the current local snapshot to WebDAV
-    Upload,
+    Upload {
+        /// Explicitly confirm replacing an encrypted remote snapshot with
+        /// plaintext when no encryption key is configured on this device
+        #[arg(long)]
+        allow_plaintext_overwrite: bool,
+    },
 
     /// Download the current remote snapshot from WebDAV
     Download,
@@ -92,6 +107,8 @@ pub fn execute(cmd: WebDavCommand) -> Result<(), AppError> {
             disable,
             auto_sync,
             no_auto_sync,
+            encryption_key,
+            clear_encryption_key,
         } => set(
             base_url,
             remote_root,
@@ -102,6 +119,7 @@ pub fn execute(cmd: WebDavCommand) -> Result<(), AppError> {
             disable,
             auto_sync,
             no_auto_sync,
+            encryption_key_update(encryption_key, clear_encryption_key),
         ),
         WebDavCommand::Clear => clear(),
         WebDavCommand::Jianguoyun {
@@ -120,7 +138,9 @@ pub fn execute(cmd: WebDavCommand) -> Result<(), AppError> {
             no_auto_sync,
         ),
         WebDavCommand::CheckConnection => check_connection(),
-        WebDavCommand::Upload => upload(),
+        WebDavCommand::Upload {
+            allow_plaintext_overwrite,
+        } => upload(allow_plaintext_overwrite),
         WebDavCommand::Download => download(),
         WebDavCommand::MigrateV1ToV2 => migrate_v1_to_v2(),
     }
@@ -147,6 +167,10 @@ fn show() -> Result<(), AppError> {
     println!("Username:     {}", blank_as_na(&settings.username));
     println!("Password:     {}", blank_as_na(&settings.password));
     println!("Auto Sync:    {}", yes_no(settings.auto_sync));
+    println!(
+        "Encryption:   {}",
+        encryption_label(&settings.encryption_key)
+    );
     println!(
         "Last Sync:    {}",
         settings
@@ -179,6 +203,7 @@ fn set(
     disable: bool,
     auto_sync: bool,
     no_auto_sync: bool,
+    encryption_key: Option<String>,
 ) -> Result<(), AppError> {
     let mut settings = merged_settings(
         get_webdav_sync_settings(),
@@ -191,6 +216,7 @@ fn set(
         disable,
         auto_sync,
         no_auto_sync,
+        encryption_key,
     );
     settings.normalize();
     set_webdav_sync_settings(Some(settings))?;
@@ -262,8 +288,9 @@ fn check_connection() -> Result<(), AppError> {
     Ok(())
 }
 
-fn upload() -> Result<(), AppError> {
-    let summary = WebDavSyncService::upload()?;
+fn upload(allow_plaintext_overwrite: bool) -> Result<(), AppError> {
+    let summary = WebDavSyncService::upload_with_options(allow_plaintext_overwrite)
+        .map_err(with_plaintext_overwrite_hint)?;
     println!("{}", success(&summary.message));
     Ok(())
 }
@@ -302,6 +329,7 @@ fn merged_settings(
     disable: bool,
     auto_sync: bool,
     no_auto_sync: bool,
+    encryption_key: Option<String>,
 ) -> WebDavSyncSettings {
     let mut settings = current.unwrap_or_default();
 
@@ -332,8 +360,45 @@ fn merged_settings(
     if no_auto_sync {
         settings.auto_sync = false;
     }
+    if let Some(encryption_key) = encryption_key {
+        settings.encryption_key = encryption_key;
+    }
 
     settings
+}
+
+pub(super) fn encryption_key_update(encryption_key: Option<String>, clear: bool) -> Option<String> {
+    if clear {
+        Some(String::new())
+    } else {
+        encryption_key
+    }
+}
+
+/// Describes the sync encryption state without ever revealing the key.
+pub(super) fn encryption_label(key: &str) -> &'static str {
+    if key.trim().is_empty() {
+        "disabled"
+    } else {
+        "enabled (key set)"
+    }
+}
+
+/// The shared guard error speaks in GUI terms; point CLI users at the flag that
+/// confirms replacing encrypted cloud data with plaintext.
+pub(super) fn with_plaintext_overwrite_hint(error: AppError) -> AppError {
+    match error {
+        AppError::Localized {
+            key: key @ "sync.encryption.remote_encrypted_missing_key",
+            zh,
+            en,
+        } => AppError::Localized {
+            key,
+            zh: format!("{zh}如确需用明文覆盖远端加密数据，请使用 --allow-plaintext-overwrite 重新上传。"),
+            en: format!("{en} To replace the encrypted remote data with plaintext anyway, rerun upload with --allow-plaintext-overwrite."),
+        },
+        other => other,
+    }
 }
 
 fn yes_no(value: bool) -> &'static str {
@@ -368,6 +433,7 @@ mod tests {
             username: "demo".to_string(),
             password: "secret".to_string(),
             auto_sync: false,
+            encryption_key: "shared-key".to_string(),
             status: WebDavSyncStatus {
                 last_error: Some("boom".to_string()),
                 ..WebDavSyncStatus::default()
@@ -385,6 +451,7 @@ mod tests {
             false,
             true,
             false,
+            None,
         );
 
         assert!(merged.enabled);
@@ -394,6 +461,66 @@ mod tests {
         assert_eq!(merged.username, "demo");
         assert_eq!(merged.password, "secret");
         assert!(merged.auto_sync);
+        assert_eq!(merged.encryption_key, "shared-key");
         assert_eq!(merged.status.last_error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn merged_settings_sets_and_clears_encryption_key() {
+        let set = merged_settings(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            super::encryption_key_update(Some("k1".to_string()), false),
+        );
+        assert_eq!(set.encryption_key, "k1");
+
+        let cleared = merged_settings(
+            Some(set),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            super::encryption_key_update(None, true),
+        );
+        assert!(cleared.encryption_key.is_empty());
+        assert_eq!(super::encryption_label(&cleared.encryption_key), "disabled");
+        assert!(!super::encryption_label("k1").contains("k1"));
+    }
+
+    #[test]
+    fn missing_key_upload_refusal_points_to_the_confirmation_flag() {
+        use crate::error::AppError;
+
+        let hinted = super::with_plaintext_overwrite_hint(AppError::localized(
+            "sync.encryption.remote_encrypted_missing_key",
+            "zh",
+            "en",
+        ));
+        let AppError::Localized { key, zh, en } = hinted else {
+            panic!("expected localized error");
+        };
+        assert_eq!(key, "sync.encryption.remote_encrypted_missing_key");
+        assert!(zh.contains("--allow-plaintext-overwrite"));
+        assert!(en.contains("--allow-plaintext-overwrite"));
+
+        let mismatch = super::with_plaintext_overwrite_hint(AppError::localized(
+            "sync.encryption.key_mismatch",
+            "zh",
+            "en",
+        ));
+        assert!(!mismatch.to_string().contains("--allow-plaintext-overwrite"));
     }
 }

@@ -67,10 +67,11 @@ pub enum S3SyncField {
     Endpoint,
     RemoteRoot,
     Profile,
+    EncryptionKey,
 }
 
 impl S3SyncField {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Preset,
         Self::Region,
         Self::Bucket,
@@ -79,6 +80,7 @@ impl S3SyncField {
         Self::Endpoint,
         Self::RemoteRoot,
         Self::Profile,
+        Self::EncryptionKey,
     ];
 }
 
@@ -91,6 +93,7 @@ struct S3SyncFormSnapshot {
     endpoint: String,
     remote_root: String,
     profile: String,
+    encryption_key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +109,7 @@ pub struct S3SyncFormState {
     pub endpoint: TextInput,
     pub remote_root: TextInput,
     pub profile: TextInput,
+    pub encryption_key: TextInput,
     pub secret_touched: bool,
     original_enabled: bool,
     original_secret: String,
@@ -124,6 +128,7 @@ impl S3SyncFormState {
             endpoint: settings.endpoint.clone(),
             remote_root: settings.remote_root.clone(),
             profile: settings.profile.clone(),
+            encryption_key: settings.encryption_key.clone(),
         };
         Self {
             field_idx: 0,
@@ -137,6 +142,7 @@ impl S3SyncFormState {
             endpoint: TextInput::new(settings.endpoint),
             remote_root: TextInput::new(settings.remote_root),
             profile: TextInput::new(settings.profile),
+            encryption_key: TextInput::new(settings.encryption_key),
             secret_touched: false,
             original_enabled: settings.enabled,
             original_secret: settings.secret_access_key,
@@ -166,6 +172,7 @@ impl S3SyncFormState {
             S3SyncField::Endpoint => Some(&self.endpoint),
             S3SyncField::RemoteRoot => Some(&self.remote_root),
             S3SyncField::Profile => Some(&self.profile),
+            S3SyncField::EncryptionKey => Some(&self.encryption_key),
         }
     }
 
@@ -179,6 +186,7 @@ impl S3SyncFormState {
             S3SyncField::Endpoint => Some(&mut self.endpoint),
             S3SyncField::RemoteRoot => Some(&mut self.remote_root),
             S3SyncField::Profile => Some(&mut self.profile),
+            S3SyncField::EncryptionKey => Some(&mut self.encryption_key),
         }
     }
 
@@ -276,6 +284,7 @@ impl S3SyncFormState {
             endpoint: self.endpoint.value.clone(),
             remote_root: self.remote_root.value.clone(),
             profile: self.profile.value.clone(),
+            encryption_key: self.encryption_key.value.clone(),
             status: self.original_status.clone(),
         }
     }
@@ -289,6 +298,7 @@ impl S3SyncFormState {
             endpoint: self.endpoint.value.clone(),
             remote_root: self.remote_root.value.clone(),
             profile: self.profile.value.clone(),
+            encryption_key: self.encryption_key.value.clone(),
         }
     }
 }
@@ -340,5 +350,20 @@ mod tests {
         };
         let form = S3SyncFormState::from_settings(Some(&settings));
         assert!(!form.to_settings().auto_sync);
+    }
+
+    #[test]
+    fn encryption_key_round_trips_and_can_be_cleared() {
+        let settings = S3SyncSettings {
+            encryption_key: "shared-key".to_string(),
+            ..S3SyncSettings::default()
+        };
+        let mut form = S3SyncFormState::from_settings(Some(&settings));
+        assert!(!form.has_unsaved_changes());
+        assert_eq!(form.to_settings().encryption_key, "shared-key");
+
+        form.encryption_key.set("");
+        assert!(form.has_unsaved_changes());
+        assert!(form.to_settings().encryption_key.is_empty());
     }
 }

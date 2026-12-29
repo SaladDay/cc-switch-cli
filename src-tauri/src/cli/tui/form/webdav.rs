@@ -9,15 +9,17 @@ pub enum WebDavSyncField {
     Password,
     RemoteRoot,
     Profile,
+    EncryptionKey,
 }
 
 impl WebDavSyncField {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::BaseUrl,
         Self::Username,
         Self::Password,
         Self::RemoteRoot,
         Self::Profile,
+        Self::EncryptionKey,
     ];
 }
 
@@ -28,6 +30,7 @@ struct WebDavFormSnapshot {
     password: String,
     remote_root: String,
     profile: String,
+    encryption_key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +43,7 @@ pub struct WebDavSyncFormState {
     pub password: TextInput,
     pub remote_root: TextInput,
     pub profile: TextInput,
+    pub encryption_key: TextInput,
     pub password_touched: bool,
     original_enabled: bool,
     original_password: String,
@@ -56,6 +60,7 @@ impl WebDavSyncFormState {
             password: settings.password.clone(),
             remote_root: settings.remote_root.clone(),
             profile: settings.profile.clone(),
+            encryption_key: settings.encryption_key.clone(),
         };
         Self {
             field_idx: 0,
@@ -66,6 +71,7 @@ impl WebDavSyncFormState {
             password: TextInput::new(settings.password.clone()),
             remote_root: TextInput::new(settings.remote_root),
             profile: TextInput::new(settings.profile),
+            encryption_key: TextInput::new(settings.encryption_key),
             password_touched: false,
             original_enabled: settings.enabled,
             original_password: settings.password,
@@ -96,6 +102,7 @@ impl WebDavSyncFormState {
             WebDavSyncField::Password => &self.password,
             WebDavSyncField::RemoteRoot => &self.remote_root,
             WebDavSyncField::Profile => &self.profile,
+            WebDavSyncField::EncryptionKey => &self.encryption_key,
         }
     }
 
@@ -106,6 +113,7 @@ impl WebDavSyncFormState {
             WebDavSyncField::Password => &mut self.password,
             WebDavSyncField::RemoteRoot => &mut self.remote_root,
             WebDavSyncField::Profile => &mut self.profile,
+            WebDavSyncField::EncryptionKey => &mut self.encryption_key,
         }
     }
 
@@ -184,6 +192,7 @@ impl WebDavSyncFormState {
             password,
             remote_root: self.remote_root.value.clone(),
             profile: self.profile.value.clone(),
+            encryption_key: self.encryption_key.value.clone(),
             status: self.original_status.clone(),
         }
     }
@@ -195,6 +204,7 @@ impl WebDavSyncFormState {
             password: self.password.value.clone(),
             remote_root: self.remote_root.value.clone(),
             profile: self.profile.value.clone(),
+            encryption_key: self.encryption_key.value.clone(),
         }
     }
 }
@@ -216,5 +226,20 @@ mod tests {
         let saved = WebDavSyncFormState::from_settings(Some(&settings)).to_settings();
         assert!(!saved.auto_sync);
         assert_eq!(saved.status.last_error.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn encryption_key_round_trips_and_can_be_cleared() {
+        let settings = WebDavSyncSettings {
+            encryption_key: "shared-key".to_string(),
+            ..WebDavSyncSettings::default()
+        };
+        let mut form = WebDavSyncFormState::from_settings(Some(&settings));
+        assert!(!form.has_unsaved_changes());
+        assert_eq!(form.to_settings().encryption_key, "shared-key");
+
+        form.encryption_key.set("");
+        assert!(form.has_unsaved_changes());
+        assert!(form.to_settings().encryption_key.is_empty());
     }
 }

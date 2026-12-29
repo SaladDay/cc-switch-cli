@@ -1,5 +1,8 @@
 use clap::Subcommand;
 
+use super::config_webdav::{
+    encryption_key_update, encryption_label, with_plaintext_overwrite_hint,
+};
 use crate::cli::ui::{highlight, info, success, warning};
 use crate::error::AppError;
 use crate::services::S3SyncService;
@@ -38,6 +41,16 @@ pub enum S3Command {
 
         #[arg(long, conflicts_with = "enable")]
         disable: bool,
+
+        /// Cloud data encryption key. When set, uploads are encrypted locally
+        /// with AES-256-GCM (same format as the CC Switch desktop app) and
+        /// downloads are decrypted with it. Never printed back.
+        #[arg(long, value_name = "KEY", conflicts_with = "clear_encryption_key")]
+        encryption_key: Option<String>,
+
+        /// Remove the stored cloud data encryption key (future uploads are plaintext)
+        #[arg(long, conflicts_with = "encryption_key")]
+        clear_encryption_key: bool,
     },
 
     /// Clear stored S3 sync settings
@@ -47,7 +60,12 @@ pub enum S3Command {
     CheckConnection,
 
     /// Upload the current local snapshot to S3
-    Upload,
+    Upload {
+        /// Explicitly confirm replacing an encrypted remote snapshot with
+        /// plaintext when no encryption key is configured on this device
+        #[arg(long)]
+        allow_plaintext_overwrite: bool,
+    },
 
     /// Download the current remote snapshot from S3
     Download,
@@ -66,6 +84,8 @@ pub fn execute(command: S3Command) -> Result<(), AppError> {
             profile,
             enable,
             disable,
+            encryption_key,
+            clear_encryption_key,
         } => set(
             region,
             bucket,
@@ -76,10 +96,13 @@ pub fn execute(command: S3Command) -> Result<(), AppError> {
             profile,
             enable,
             disable,
+            encryption_key_update(encryption_key, clear_encryption_key),
         ),
         S3Command::Clear => clear(),
         S3Command::CheckConnection => check_connection(),
-        S3Command::Upload => upload(),
+        S3Command::Upload {
+            allow_plaintext_overwrite,
+        } => upload(allow_plaintext_overwrite),
         S3Command::Download => download(),
     }
 }
@@ -113,6 +136,10 @@ fn show() -> Result<(), AppError> {
     println!("Remote Root:       {}", settings.remote_root);
     println!("Profile:           {}", settings.profile);
     println!(
+        "Encryption:        {}",
+        encryption_label(&settings.encryption_key)
+    );
+    println!(
         "Last Sync:         {}",
         settings
             .status
@@ -143,6 +170,7 @@ fn set(
     profile: Option<String>,
     enable: bool,
     disable: bool,
+    encryption_key: Option<String>,
 ) -> Result<(), AppError> {
     let settings = merged_settings(
         get_s3_sync_settings(),
@@ -155,6 +183,7 @@ fn set(
         profile,
         enable,
         disable,
+        encryption_key,
     );
     set_s3_sync_settings(Some(settings))?;
     println!(
@@ -182,8 +211,9 @@ fn check_connection() -> Result<(), AppError> {
     Ok(())
 }
 
-fn upload() -> Result<(), AppError> {
-    let summary = S3SyncService::upload()?;
+fn upload(allow_plaintext_overwrite: bool) -> Result<(), AppError> {
+    let summary = S3SyncService::upload_with_options(allow_plaintext_overwrite)
+        .map_err(with_plaintext_overwrite_hint)?;
     println!("{}", success(&summary.message));
     Ok(())
 }
@@ -211,6 +241,7 @@ fn merged_settings(
     profile: Option<String>,
     enable: bool,
     disable: bool,
+    encryption_key: Option<String>,
 ) -> S3SyncSettings {
     let mut settings = current.unwrap_or_default();
     if let Some(value) = region {
@@ -239,6 +270,9 @@ fn merged_settings(
     }
     if disable {
         settings.enabled = false;
+    }
+    if let Some(value) = encryption_key {
+        settings.encryption_key = value;
     }
     // A CLI process is not resident, so this release must not persist a toggle
     // that has no worker behind it.
@@ -289,6 +323,7 @@ mod tests {
             endpoint: String::new(),
             remote_root: "sync-root".to_string(),
             profile: "default".to_string(),
+            encryption_key: "shared-key".to_string(),
             status: WebDavSyncStatus {
                 last_error: Some("old error".to_string()),
                 ..WebDavSyncStatus::default()
@@ -306,6 +341,7 @@ mod tests {
             None,
             true,
             false,
+            None,
         );
 
         assert!(merged.enabled);
@@ -314,6 +350,22 @@ mod tests {
         assert_eq!(merged.bucket, "new-bucket");
         assert_eq!(merged.secret_access_key, "SECRET");
         assert_eq!(merged.endpoint, "https://s3.example.com");
+        assert_eq!(merged.encryption_key, "shared-key");
         assert_eq!(merged.status.last_error.as_deref(), Some("old error"));
+
+        let cleared = merged_settings(
+            Some(merged),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            super::encryption_key_update(None, true),
+        );
+        assert!(cleared.encryption_key.is_empty());
     }
 }

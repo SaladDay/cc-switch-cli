@@ -848,6 +848,12 @@ pub mod texts {
         tui_s3_secret_key_required => ("Secret Access Key 不能为空", "Secret Access Key is required.");
         tui_webdav_username => ("用户名", "Username");
         tui_webdav_password => ("密码", "Password");
+        tui_sync_encryption_key => ("云数据加密密钥", "Encryption Key");
+        tui_sync_plaintext_overwrite_title => ("用明文覆盖远端加密数据？", "Overwrite Encrypted Remote Data With Plaintext?");
+        tui_sync_plaintext_overwrite_warning => ("远端同步数据当前已加密，但本机未配置加密密钥。继续上传将用明文覆盖远端加密数据。", "Remote sync data is currently encrypted, but no encryption key is set on this device. Uploading now will overwrite it with unencrypted plaintext.");
+        tui_toast_sync_encryption_missing_key => ("远端同步数据已加密，请先填写云数据加密密钥。", "Remote sync data is encrypted. Enter your Cloud Data Encryption Key first.");
+        tui_toast_sync_encryption_key_mismatch => ("当前设备的云数据加密密钥与远端加密数据不匹配，请填写与其他设备一致的加密密钥。", "This device's Cloud Data Encryption Key does not match the encrypted remote snapshot. Enter the same key used on your other devices.");
+        tui_toast_sync_encryption_unsupported => ("远端同步数据使用了不受支持或无效的加密格式，请升级 CC Switch 后重试。", "Remote sync data uses an unsupported or invalid encryption format. Please upgrade CC Switch and try again.");
         tui_webdav_base_url_required => ("WebDAV 地址不能为空", "WebDAV URL is required.");
         tui_toast_s3_settings_saved => ("S3 配置已保存", "S3 settings saved.");
         tui_toast_s3_settings_cleared => ("S3 配置已清除", "S3 settings cleared.");
