@@ -38,7 +38,7 @@ pub(crate) struct TestEnvGuard {
     old_userprofile: Option<OsString>,
     old_test_home: Option<OsString>,
     old_cc_switch_config_dir: Option<OsString>,
-    old_claude_config_dir: Option<OsString>,
+    old_agent_paths: [(&'static str, Option<OsString>); 5],
     old_codex_home: Option<OsString>,
     old_hermes_home: Option<OsString>,
     old_localappdata: Option<OsString>,
@@ -52,7 +52,18 @@ impl TestEnvGuard {
         let old_userprofile = std::env::var_os("USERPROFILE");
         let old_test_home = std::env::var_os("CC_SWITCH_TEST_HOME");
         let old_cc_switch_config_dir = std::env::var_os("CC_SWITCH_CONFIG_DIR");
-        let old_claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
+        let old_agent_paths = [
+            "CLAUDE_CONFIG_DIR",
+            "GEMINI_CLI_HOME",
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_DIR",
+            "XDG_CONFIG_HOME",
+        ]
+        .map(|key| {
+            let old = std::env::var_os(key);
+            std::env::remove_var(key);
+            (key, old)
+        });
         let old_codex_home = std::env::var_os("CODEX_HOME");
         let old_hermes_home = std::env::var_os("HERMES_HOME");
         let old_localappdata = std::env::var_os("LOCALAPPDATA");
@@ -62,7 +73,6 @@ impl TestEnvGuard {
         std::env::set_var("USERPROFILE", home);
         std::env::set_var("CC_SWITCH_TEST_HOME", home);
         std::env::set_var("CC_SWITCH_CONFIG_DIR", home.join(".cc-switch"));
-        std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
         std::env::set_var("CODEX_HOME", home.join(".codex"));
         std::env::remove_var("HERMES_HOME");
         std::env::set_var("LOCALAPPDATA", home.join("AppData").join("Local"));
@@ -77,7 +87,7 @@ impl TestEnvGuard {
             old_userprofile,
             old_test_home,
             old_cc_switch_config_dir,
-            old_claude_config_dir,
+            old_agent_paths,
             old_codex_home,
             old_hermes_home,
             old_localappdata,
@@ -97,7 +107,9 @@ impl Drop for TestEnvGuard {
         restore_env("USERPROFILE", &self.old_userprofile);
         restore_env("CC_SWITCH_TEST_HOME", &self.old_test_home);
         restore_env("CC_SWITCH_CONFIG_DIR", &self.old_cc_switch_config_dir);
-        restore_env("CLAUDE_CONFIG_DIR", &self.old_claude_config_dir);
+        for (key, value) in &self.old_agent_paths {
+            restore_env(key, value);
+        }
         restore_env("CODEX_HOME", &self.old_codex_home);
         restore_env("HERMES_HOME", &self.old_hermes_home);
         restore_env("LOCALAPPDATA", &self.old_localappdata);

@@ -52,25 +52,36 @@ pub enum ProxyCommand {
 }
 
 pub fn execute(cmd: ProxyCommand, app: Option<AppType>) -> Result<(), AppError> {
+    execute_with_state(cmd, app, None)
+}
+
+pub fn execute_with_state(
+    cmd: ProxyCommand,
+    app: Option<AppType>,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     let app_type = app.unwrap_or(AppType::Claude);
     match cmd {
-        ProxyCommand::Show => show_proxy(),
-        ProxyCommand::Enable => set_proxy_enabled(app_type, true),
-        ProxyCommand::Disable => set_proxy_enabled(app_type, false),
+        ProxyCommand::Show => show_proxy(initial_state),
+        ProxyCommand::Enable => set_proxy_enabled(app_type, true, initial_state),
+        ProxyCommand::Disable => set_proxy_enabled(app_type, false, initial_state),
         ProxyCommand::Config {
             listen_address,
             listen_port,
-        } => configure_proxy(app_type, listen_address, listen_port),
+        } => configure_proxy(app_type, listen_address, listen_port, initial_state),
         ProxyCommand::Serve {
             listen_address,
             listen_port,
             takeovers,
-        } => serve_proxy(listen_address, listen_port, takeovers),
+        } => serve_proxy(listen_address, listen_port, takeovers, initial_state),
     }
 }
 
-fn get_state() -> Result<AppState, AppError> {
-    AppState::try_new()
+fn resolve_state(initial_state: Option<AppState>) -> Result<AppState, AppError> {
+    match initial_state {
+        Some(state) => Ok(state),
+        None => AppState::try_new(),
+    }
 }
 
 fn create_runtime() -> Result<tokio::runtime::Runtime, AppError> {
@@ -80,8 +91,8 @@ fn create_runtime() -> Result<tokio::runtime::Runtime, AppError> {
         .map_err(|e| AppError::Message(format!("failed to create async runtime: {e}")))
 }
 
-fn show_proxy() -> Result<(), AppError> {
-    let state = get_state()?;
+fn show_proxy(initial_state: Option<AppState>) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let runtime = create_runtime()?;
     let config = runtime.block_on(state.proxy_service.get_config())?;
     let status = runtime.block_on(state.proxy_service.get_status());
@@ -98,14 +109,21 @@ fn show_proxy() -> Result<(), AppError> {
     Ok(())
 }
 
-fn set_proxy_enabled(app_type: AppType, enabled: bool) -> Result<(), AppError> {
-    if !matches!(app_type, AppType::Claude | AppType::Codex | AppType::Gemini) {
+fn set_proxy_enabled(
+    app_type: AppType,
+    enabled: bool,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    if !matches!(
+        app_type,
+        AppType::Claude | AppType::Codex | AppType::Gemini | AppType::Agy
+    ) {
         return Err(AppError::InvalidInput(format!(
             "proxy takeover is not supported for {}",
             app_type.as_str()
         )));
     }
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let runtime = create_runtime()?;
     runtime
         .block_on(
@@ -136,9 +154,10 @@ fn configure_proxy(
     app_type: AppType,
     listen_address: Option<String>,
     listen_port: Option<u16>,
+    initial_state: Option<AppState>,
 ) -> Result<(), AppError> {
     if listen_address.is_none() && listen_port.is_none() {
-        return show_proxy();
+        return show_proxy(initial_state);
     }
     let listen_address = listen_address.map(|address| address.trim().to_string());
     if let Some(address) = &listen_address {
@@ -148,14 +167,17 @@ fn configure_proxy(
         validate_proxy_listen_port(port)?;
     }
     if listen_port.is_some()
-        && !matches!(app_type, AppType::Claude | AppType::Codex | AppType::Gemini)
+        && !matches!(
+            app_type,
+            AppType::Claude | AppType::Codex | AppType::Gemini | AppType::Agy
+        )
     {
         return Err(AppError::InvalidInput(format!(
             "proxy takeover is not supported for {}",
             app_type.as_str()
         )));
     }
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let runtime = create_runtime()?;
     let status = runtime.block_on(state.proxy_service.get_status());
     if listen_address.is_some() && status.running {
@@ -209,8 +231,9 @@ fn serve_proxy(
     listen_address: Option<String>,
     listen_port: Option<u16>,
     takeovers: Vec<AppType>,
+    initial_state: Option<AppState>,
 ) -> Result<(), AppError> {
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let runtime = create_runtime()?;
 
     runtime.block_on(async move {
@@ -403,7 +426,7 @@ async fn apply_takeovers(
 ) -> Result<(), String> {
     for app in takeovers {
         match app {
-            AppType::Claude | AppType::Codex | AppType::Gemini => {
+            AppType::Claude | AppType::Codex | AppType::Gemini | AppType::Agy => {
                 service.set_takeover_for_app(app.as_str(), true).await?;
             }
             _ => {
@@ -434,15 +457,20 @@ fn apply_overrides(
 }
 
 fn load_proxy_app_ports(state: &AppState) -> Result<Vec<(AppType, u16)>, AppError> {
-    [AppType::Claude, AppType::Codex, AppType::Gemini]
-        .into_iter()
-        .map(|app| {
-            state
-                .db
-                .get_app_proxy_preferred_port(app.as_str())
-                .map(|port| (app, port))
-        })
-        .collect()
+    [
+        AppType::Claude,
+        AppType::Codex,
+        AppType::Gemini,
+        AppType::Agy,
+    ]
+    .into_iter()
+    .map(|app| {
+        state
+            .db
+            .get_app_proxy_preferred_port(app.as_str())
+            .map(|port| (app, port))
+    })
+    .collect()
 }
 
 fn build_proxy_route_lines(
@@ -455,6 +483,7 @@ fn build_proxy_route_lines(
         (AppType::Claude, "Claude", takeovers.claude),
         (AppType::Codex, "Codex", takeovers.codex),
         (AppType::Gemini, "Gemini", takeovers.gemini),
+        (AppType::Agy, "Antigravity", takeovers.agy),
     ]
     .into_iter()
     .map(|(app, label, enabled)| {
@@ -537,7 +566,7 @@ fn build_proxy_overview_lines(
             }
         ),
         format!(
-            "{}: Claude={}, Codex={}, Gemini={}",
+            "{}: Claude={}, Codex={}, Gemini={}, Agy={}",
             crate::t!("Active routes", "活动路由"),
             if takeovers.claude {
                 crate::t!("on", "开启")
@@ -550,6 +579,11 @@ fn build_proxy_overview_lines(
                 crate::t!("off", "关闭")
             },
             if takeovers.gemini {
+                crate::t!("on", "开启")
+            } else {
+                crate::t!("off", "关闭")
+            },
+            if takeovers.agy {
                 crate::t!("on", "开启")
             } else {
                 crate::t!("off", "关闭")
@@ -653,6 +687,7 @@ fn build_auto_failover_status_lines(state: &AppState) -> Vec<String> {
         (AppType::Claude, "Claude"),
         (AppType::Codex, "Codex"),
         (AppType::Gemini, "Gemini"),
+        (AppType::Agy, "Antigravity"),
     ]
     .into_iter()
     .map(|(app, label)| {
@@ -754,6 +789,7 @@ mod tests {
             claude: true,
             codex: false,
             gemini: true,
+            agy: false,
         };
 
         let lines = build_proxy_overview_lines(&state, &config, &status, &app_ports, &takeover);

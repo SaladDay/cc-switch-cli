@@ -52,6 +52,7 @@ pub struct PreparedResponse {
     pub estimated_output_tokens: u64,
     pub upstream_error_summary: Option<String>,
     pub body_bytes: Option<Bytes>,
+    pub force_response_model: Option<String>,
 }
 
 impl PreparedResponse {
@@ -67,6 +68,7 @@ impl PreparedResponse {
             estimated_output_tokens,
             upstream_error_summary,
             body_bytes: Some(body_bytes),
+            force_response_model: None,
         }
     }
 
@@ -77,7 +79,61 @@ impl PreparedResponse {
             estimated_output_tokens: 0,
             upstream_error_summary: None,
             body_bytes: None,
+            force_response_model: None,
         }
+    }
+
+    pub(crate) fn with_claude_response_model_rewrite(
+        mut self,
+        status: reqwest::StatusCode,
+        client_model: Option<&str>,
+    ) -> Self {
+        let Some(client_model) = client_model
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
+            .filter(|_| status.is_success())
+        else {
+            return self;
+        };
+
+        let has_content_encoding = self
+            .response
+            .headers()
+            .get(http::header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.trim().to_ascii_lowercase())
+            .is_some_and(|value| !value.is_empty() && value != "identity");
+        if has_content_encoding {
+            return self;
+        }
+
+        if self.stream_completion.is_some() {
+            self.force_response_model = Some(client_model.to_string());
+            self.response
+                .headers_mut()
+                .remove(http::header::CONTENT_LENGTH);
+            return self;
+        }
+
+        if let Some(raw_bytes) = self.body_bytes.as_ref() {
+            if let Ok(mut json_value) = serde_json::from_slice::<Value>(raw_bytes) {
+                if super::model_mapper::rewrite_anthropic_response_model(
+                    &mut json_value,
+                    client_model,
+                ) {
+                    if let Ok(rewritten) = serde_json::to_vec(&json_value) {
+                        let rewritten_bytes = Bytes::from(rewritten);
+                        self.estimated_output_tokens = estimate_tokens_from_bytes(&rewritten_bytes);
+                        *self.response.body_mut() = Body::from(rewritten_bytes);
+                        self.response
+                            .headers_mut()
+                            .remove(http::header::CONTENT_LENGTH);
+                    }
+                }
+            }
+        }
+
+        self
     }
 }
 

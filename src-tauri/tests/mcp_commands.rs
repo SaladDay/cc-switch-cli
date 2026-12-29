@@ -152,6 +152,68 @@ fn import_mcp_from_claude_creates_config_and_enables_servers() {
 }
 
 #[test]
+fn claude_mcp_import_sync_and_toggle_stay_in_the_selected_profile() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let home = ensure_test_home();
+    let state = state_from_config(MultiAppConfig::default());
+    let default = home.join(".claude.json");
+    let profile = home.join(".claude/work");
+    let selected = profile.join(".claude.json");
+    fs::create_dir_all(&profile).unwrap();
+    let config = |label: &str| {
+        json!({
+            "label": label,
+            "mcpServers": {"shared": {"command": "echo", "args": [label]}}
+        })
+        .to_string()
+    };
+    let personal = config("personal");
+    fs::write(&default, &personal).unwrap();
+    fs::write(&selected, config("work")).unwrap();
+    std::env::set_var("CLAUDE_CONFIG_DIR", &profile);
+
+    assert_eq!(McpService::import_from_claude(&state).unwrap(), 1);
+    let servers = McpService::get_all_servers(&state).unwrap();
+    assert_eq!(servers["shared"].server["args"], json!(["work"]));
+    assert_eq!(fs::read_to_string(&default).unwrap(), personal);
+    let read = || cc_switch_lib::read_json_file::<serde_json::Value>(&selected).unwrap();
+    McpService::toggle_app(&state, "shared", AppType::Claude, false).unwrap();
+    assert!(read()["mcpServers"].get("shared").is_none());
+    McpService::toggle_app(&state, "shared", AppType::Claude, true).unwrap();
+    assert_eq!(read()["mcpServers"]["shared"]["args"], json!(["work"]));
+    fs::write(&selected, r#"{"label":"work"}"#).unwrap();
+    McpService::sync_enabled_for_app(&state, &AppType::Claude).unwrap();
+    assert_eq!(read()["mcpServers"]["shared"]["args"], json!(["work"]));
+    assert_eq!(read()["label"], "work");
+    assert_eq!(fs::read_to_string(&default).unwrap(), personal);
+}
+
+#[test]
+fn empty_claude_profile_does_not_import_or_copy_personal_settings() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let home = ensure_test_home();
+    let state = state_from_config(MultiAppConfig::default());
+    std::env::remove_var("CLAUDE_CONFIG_DIR");
+    let profile = home.join(".claude/work");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(
+        home.join(".claude.json"),
+        r#"{"mcpServers":{"personal":{"command":"echo"}}}"#,
+    )
+    .unwrap();
+    cc_switch_lib::update_settings(cc_switch_lib::AppSettings {
+        claude_config_dir: Some(profile.to_string_lossy().into_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(McpService::import_from_claude(&state).unwrap(), 0);
+    assert!(!profile.join(".claude.json").exists());
+    assert!(!profile.with_extension("json").exists());
+}
+
+#[test]
 fn import_mcp_from_claude_invalid_json_preserves_state() {
     let _guard = lock_test_mutex();
     reset_test_fs();
@@ -167,7 +229,7 @@ fn import_mcp_from_claude_invalid_json_preserves_state() {
         McpService::import_from_claude(&state).expect_err("invalid json should bubble up error");
     match err {
         AppError::McpValidation(msg) => assert!(
-            msg.contains("解析 ~/.claude.json 失败"),
+            msg.contains(&format!("解析 {} 失败", mcp_path.display())),
             "unexpected error message: {msg}"
         ),
         other => panic!("unexpected error variant: {other:?}"),
@@ -331,6 +393,7 @@ fn set_mcp_enabled_for_codex_writes_live_config() {
                 gemini: false,
                 opencode: false,
                 hermes: false,
+                agy: false,
             },
             description: None,
             homepage: None,
@@ -419,6 +482,7 @@ fn set_mcp_enabled_for_codex_writes_remote_headers_once_as_http_headers() {
                 gemini: false,
                 opencode: false,
                 hermes: false,
+                agy: false,
             },
             description: None,
             homepage: None,
@@ -554,6 +618,7 @@ fn upsert_server_skips_live_sync_when_gemini_uninitialized() {
             gemini: true,
             opencode: false,
             hermes: false,
+            agy: false,
         },
         description: None,
         homepage: None,
@@ -623,6 +688,7 @@ fn upsert_server_disables_app_removes_from_gemini_live() {
                 gemini: true,
                 opencode: false,
                 hermes: false,
+                agy: false,
             },
             description: None,
             homepage: None,
@@ -647,6 +713,7 @@ fn upsert_server_disables_app_removes_from_gemini_live() {
             gemini: false,
             opencode: false,
             hermes: false,
+            agy: false,
         },
         description: None,
         homepage: None,
@@ -710,6 +777,7 @@ fn sync_all_enabled_removes_disabled_gemini_server_from_live_config() {
                 gemini: false,
                 opencode: false,
                 hermes: false,
+                agy: false,
             },
             description: None,
             homepage: None,
@@ -886,5 +954,95 @@ fn set_apps_replaces_matrix_and_syncs_opencode_live_config() {
             .and_then(|mcp| mcp.as_object())
             .is_none_or(|mcp| !mcp.contains_key("matrix-server")),
         "disabling OpenCode should remove the live MCP config, got: {opencode_text}"
+    );
+}
+
+#[test]
+fn agy_sse_validation_rejects_before_mutating_state_or_db() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+    let _home = ensure_test_home();
+
+    let mut config = MultiAppConfig::default();
+    config.mcp.servers = Some(Default::default());
+    let state = state_from_config(config);
+
+    let sse_server = McpServer {
+        id: "sse-for-agy".to_string(),
+        name: "SSE For Agy".to_string(),
+        server: json!({
+            "type": "sse",
+            "url": "http://127.0.0.1:4321/sse"
+        }),
+        apps: McpApps {
+            agy: true,
+            ..Default::default()
+        },
+        description: None,
+        homepage: None,
+        docs: None,
+        tags: Vec::new(),
+    };
+    assert!(
+        McpService::upsert_server(&state, sse_server.clone()).is_err(),
+        "upsert_server must reject SSE enabled for agy"
+    );
+    assert!(
+        McpService::get_all_servers(&state)
+            .unwrap()
+            .get("sse-for-agy")
+            .is_none(),
+        "failed upsert must not leave server in config state"
+    );
+    assert!(
+        state
+            .db
+            .get_all_mcp_servers()
+            .unwrap()
+            .get("sse-for-agy")
+            .is_none(),
+        "failed upsert must not persist server to SQLite"
+    );
+
+    let mut claude_only_sse = sse_server;
+    claude_only_sse.apps.agy = false;
+    claude_only_sse.apps.claude = true;
+    McpService::upsert_server(&state, claude_only_sse).expect("claude allows sse");
+
+    assert!(
+        McpService::toggle_app(&state, "sse-for-agy", AppType::Agy, true).is_err(),
+        "toggle_app must reject enabling agy on SSE server"
+    );
+    assert!(
+        !state
+            .db
+            .get_all_mcp_servers()
+            .unwrap()
+            .get("sse-for-agy")
+            .unwrap()
+            .apps
+            .agy,
+        "failed toggle_app must not enable agy in SQLite"
+    );
+
+    let next_apps = McpApps {
+        agy: true,
+        claude: true,
+        ..Default::default()
+    };
+    assert!(
+        McpService::set_apps(&state, "sse-for-agy", next_apps).is_err(),
+        "set_apps must reject enabling agy on SSE server"
+    );
+    let stored = state
+        .db
+        .get_all_mcp_servers()
+        .unwrap()
+        .get("sse-for-agy")
+        .unwrap()
+        .clone();
+    assert!(
+        !stored.apps.agy,
+        "failed set_apps must not enable agy in SQLite"
     );
 }

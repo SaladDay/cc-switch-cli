@@ -1,6 +1,7 @@
 use crate::app_config::AppType;
 use crate::config::{get_app_config_dir, home_dir, write_json_file};
 use crate::error::AppError;
+use crate::services::provider::live_merge::merge_json_value_with_base;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -24,6 +25,8 @@ pub struct VisibleApps {
     pub openclaw: bool,
     #[serde(default = "default_visible_app_pi")]
     pub pi: bool,
+    #[serde(default = "default_visible_app_agy")]
+    pub agy: bool,
 }
 
 fn default_visible_app_claude() -> bool {
@@ -54,6 +57,10 @@ fn default_visible_app_pi() -> bool {
     true
 }
 
+fn default_visible_app_agy() -> bool {
+    true
+}
+
 pub fn default_visible_apps() -> VisibleApps {
     VisibleApps {
         claude: true,
@@ -63,6 +70,7 @@ pub fn default_visible_apps() -> VisibleApps {
         hermes: true,
         openclaw: true,
         pi: true,
+        agy: true,
     }
 }
 
@@ -130,6 +138,7 @@ impl VisibleApps {
             AppType::Hermes => self.hermes,
             AppType::OpenClaw => self.openclaw,
             AppType::Pi => self.pi,
+            AppType::Agy => self.agy,
         }
     }
 
@@ -142,6 +151,7 @@ impl VisibleApps {
             AppType::Hermes => self.hermes = enabled,
             AppType::OpenClaw => self.openclaw = enabled,
             AppType::Pi => self.pi = enabled,
+            AppType::Agy => self.agy = enabled,
         }
     }
 
@@ -162,7 +172,7 @@ impl VisibleApps {
     }
 }
 
-fn app_order() -> [AppType; 7] {
+fn app_order() -> [AppType; 8] {
     [
         AppType::Claude,
         AppType::Codex,
@@ -171,6 +181,7 @@ fn app_order() -> [AppType; 7] {
         AppType::Hermes,
         AppType::OpenClaw,
         AppType::Pi,
+        AppType::Agy,
     ]
 }
 
@@ -553,6 +564,8 @@ pub struct AppSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_config_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_config_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_provider_claude: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_provider_codex: Option<String>,
@@ -564,6 +577,8 @@ pub struct AppSettings {
     pub current_provider_hermes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_provider_openclaw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_provider_agy: Option<String>,
     #[serde(default = "default_visible_apps")]
     pub visible_apps: VisibleApps,
     #[serde(default = "migrated_visible_apps_settings")]
@@ -655,12 +670,14 @@ impl Default for AppSettings {
             hermes_config_dir: None,
             openclaw_config_dir: None,
             pi_config_dir: None,
+            agy_config_dir: None,
             current_provider_claude: None,
             current_provider_codex: None,
             current_provider_gemini: None,
             current_provider_opencode: None,
             current_provider_hermes: None,
             current_provider_openclaw: None,
+            current_provider_agy: None,
             visible_apps: default_visible_apps(),
             visible_apps_settings: VisibleAppsSettings::default(),
             language: None,
@@ -743,6 +760,13 @@ impl AppSettings {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
 
+        self.agy_config_dir = self
+            .agy_config_dir
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
         self.language = self
             .language
             .as_ref()
@@ -814,13 +838,40 @@ impl AppSettings {
     }
 
     pub fn save(&self) -> Result<(), AppError> {
-        let mut normalized = self.clone();
-        normalized.normalize_common();
-        normalized.validate()?;
-        let path = Self::settings_path();
+        self.clone().save_changes(None)
+    }
 
-        write_json_file(&path, &normalized)?;
-        Ok(())
+    fn save_changes(&mut self, previous: Option<&Self>) -> Result<(), AppError> {
+        self.normalize_common();
+        self.validate()?;
+        let path = Self::settings_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return write_json_file(&path, self);
+            }
+            Err(err) => return Err(AppError::io(&path, err)),
+        };
+
+        // Only apply changes made by the CLI to the latest shared document. A full
+        // serialization would drop desktop settings, including nested sync options.
+        let invalid =
+            |err: serde_json::Error| AppError::Config(format!("{}: {err}", path.display()));
+        let mut disk = serde_json::Value::Object(serde_json::from_slice(&bytes).map_err(invalid)?);
+        let decode = |value: &serde_json::Value| -> Result<Self, AppError> {
+            let mut settings = Self::deserialize(value).map_err(invalid)?;
+            settings.normalize_loaded();
+            Ok(settings)
+        };
+        let encode = |settings: &Self| {
+            serde_json::to_value(settings).map_err(|source| AppError::JsonSerialize { source })
+        };
+        let stored = decode(&disk)?;
+        let base = encode(previous.unwrap_or(&stored))?;
+        merge_json_value_with_base(&mut disk, Some(&base), &encode(self)?);
+        // Keep the cache in step with edits made by the desktop app since the last load.
+        *self = decode(&disk)?;
+        write_json_file(&path, &disk)
     }
 }
 
@@ -865,10 +916,8 @@ pub fn get_settings() -> AppSettings {
 }
 
 pub fn update_settings(mut new_settings: AppSettings) -> Result<(), AppError> {
-    let existing_migrations = settings_store()
-        .read()
-        .ok()
-        .and_then(|settings| settings.local_migrations.clone());
+    let mut guard = settings_store().write().expect("写入设置锁失败");
+    let existing_migrations = guard.local_migrations.clone();
     if new_settings.local_migrations.is_none() {
         new_settings.local_migrations = existing_migrations;
     } else if let (Some(incoming_migrations), Some(existing_migrations)) =
@@ -904,11 +953,7 @@ pub fn update_settings(mut new_settings: AppSettings) -> Result<(), AppError> {
                 existing_migrations.codex_official_history_unify_v1;
         }
     }
-    new_settings.normalize_common();
-    new_settings.validate()?;
-    new_settings.save()?;
-
-    let mut guard = settings_store().write().expect("写入设置锁失败");
+    new_settings.save_changes(Some(&guard))?;
     *guard = new_settings;
     Ok(())
 }
@@ -923,9 +968,7 @@ where
     });
     let mut next = guard.clone();
     mutator(&mut next);
-    next.normalize_common();
-    next.validate()?;
-    next.save()?;
+    next.save_changes(Some(&guard))?;
     *guard = next;
     Ok(())
 }
@@ -1142,6 +1185,14 @@ pub fn get_pi_override_dir() -> Option<PathBuf> {
         .map(|path| resolve_override_path(path))
 }
 
+pub fn get_agy_override_dir() -> Option<PathBuf> {
+    let settings = settings_store().read().ok()?;
+    settings
+        .agy_config_dir
+        .as_ref()
+        .map(|path| resolve_override_path(path))
+}
+
 pub fn get_current_provider(app_type: &AppType) -> Option<String> {
     let settings = settings_store().read().ok()?;
     match app_type {
@@ -1152,6 +1203,7 @@ pub fn get_current_provider(app_type: &AppType) -> Option<String> {
         AppType::Hermes => settings.current_provider_hermes.clone(),
         AppType::OpenClaw => settings.current_provider_openclaw.clone(),
         AppType::Pi => None,
+        AppType::Agy => settings.current_provider_agy.clone(),
     }
 }
 
@@ -1166,6 +1218,7 @@ pub fn set_current_provider(app_type: &AppType, id: Option<&str>) -> Result<(), 
         AppType::Hermes => settings.current_provider_hermes = id.map(|value| value.to_string()),
         AppType::OpenClaw => settings.current_provider_openclaw = id.map(|value| value.to_string()),
         AppType::Pi => {}
+        AppType::Agy => settings.current_provider_agy = id.map(|value| value.to_string()),
     }
 
     update_settings(settings)

@@ -19,7 +19,9 @@ pub(super) fn toggle(
     enabled: bool,
 ) -> Result<(), AppError> {
     SkillService::toggle_app(&directory, &ctx.app.app_type, enabled)?;
-    *ctx.data = super::super::data::UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         texts::tui_toast_skill_toggled(&directory, enabled),
         ToastKind::Success,
@@ -55,7 +57,9 @@ pub(super) fn set_apps(
         SkillService::toggle_app(&directory, &app_type, next_enabled)?;
     }
 
-    *ctx.data = super::super::data::UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     if changed {
         ctx.app
             .push_toast(texts::tui_toast_skill_apps_updated(), ToastKind::Success);
@@ -125,7 +129,9 @@ pub(super) fn uninstall(
     ctx.app
         .skill_updates
         .retain(|_, update| !update.directory.eq_ignore_ascii_case(&directory));
-    *ctx.data = super::super::data::UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         texts::tui_toast_skill_uninstalled(&directory),
         ToastKind::Success,
@@ -145,7 +151,9 @@ pub(super) fn sync(
     scope: Option<AppType>,
 ) -> Result<(), AppError> {
     SkillService::sync_all_enabled(scope.as_ref())?;
-    *ctx.data = super::super::data::UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app
         .push_toast(texts::tui_toast_skills_synced(), ToastKind::Success);
     Ok(())
@@ -156,7 +164,9 @@ pub(super) fn set_sync_method(
     method: SyncMethod,
 ) -> Result<(), AppError> {
     SkillService::set_sync_method(method)?;
-    *ctx.data = super::super::data::UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         texts::tui_toast_skills_sync_method_set(texts::tui_skills_sync_method_name(method)),
         ToastKind::Success,
@@ -239,7 +249,9 @@ pub(super) fn repo_add(ctx: &mut RuntimeActionContext<'_>, spec: String) -> Resu
     let repo = parse_repo_spec(&spec)?;
     SkillService::upsert_repo(repo)?;
     clear_repo_discover_state(ctx);
-    *ctx.data = super::super::data::UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app
         .push_toast(texts::tui_toast_repo_added(), ToastKind::Success);
     Ok(())
@@ -252,7 +264,9 @@ pub(super) fn repo_remove(
 ) -> Result<(), AppError> {
     SkillService::remove_repo(&owner, &name)?;
     clear_repo_discover_state(ctx);
-    *ctx.data = super::super::data::UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app
         .push_toast(texts::tui_toast_repo_removed(), ToastKind::Success);
     Ok(())
@@ -270,7 +284,9 @@ pub(super) fn repo_toggle_enabled(
         )));
     }
     clear_repo_discover_state(ctx);
-    *ctx.data = super::super::data::UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app
         .push_toast(texts::tui_toast_repo_toggled(enabled), ToastKind::Success);
     Ok(())

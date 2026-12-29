@@ -4,8 +4,10 @@
 //! either transport receives the same validation and restore guarantees.
 
 use std::collections::BTreeMap;
+use std::error::Error as _;
 use std::future::Future;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,51 @@ pub(crate) const MAX_SYNC_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 /// Download size cap allowing for encryption framing overhead on top of [`MAX_SYNC_ARTIFACT_BYTES`].
 pub(crate) const MAX_SYNC_DOWNLOAD_BYTES: usize =
     MAX_SYNC_ARTIFACT_BYTES as usize + sync_crypto::ENCRYPTION_OVERHEAD;
+
+// ─── Transfer timeouts ──────────────────────────────────────
+
+/// Floor of the overall timeout for large transfers (`db.sql`, `skills.zip`).
+const TRANSFER_BASE_TIMEOUT_SECS: u64 = 300;
+/// Slowest throughput the overall timeout still accommodates (16 KiB/s).
+const TRANSFER_MIN_BYTES_PER_SEC: u64 = 16 * 1024;
+/// A transfer making no progress for this long (headers or between body chunks) stalls.
+pub(crate) const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Overall timeout for transferring up to `len` bytes.
+pub(crate) fn transfer_timeout(len: u64) -> Duration {
+    Duration::from_secs(TRANSFER_BASE_TIMEOUT_SECS.saturating_add(len / TRANSFER_MIN_BYTES_PER_SEC))
+}
+
+fn describe_reqwest_error(err: reqwest::Error) -> String {
+    let err = err.without_url();
+    let mut parts = vec![err.to_string()];
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let msg = cause.to_string();
+        if !msg.is_empty() && parts.last().is_none_or(|prev| prev != &msg) {
+            parts.push(msg);
+        }
+        source = cause.source();
+    }
+    parts.join(": ")
+}
+
+/// Describe a WebDAV/S3 transport failure as `(zh, en)` with the underlying cause chain.
+pub(crate) fn transport_failure_reason(err: reqwest::Error) -> (String, String) {
+    let (zh, en) = if err.is_timeout() {
+        ("请求超时", "request timed out")
+    } else if err.is_connect() {
+        ("连接失败", "connection failed")
+    } else if err.is_builder() {
+        ("请求构造失败", "request build failed")
+    } else if err.is_request() {
+        ("发送失败", "failed to send")
+    } else {
+        ("网络请求失败", "network request failed")
+    };
+    let detail = describe_reqwest_error(err);
+    (format!("{zh}: {detail}"), format!("{en}: {detail}"))
+}
 
 pub(crate) const MAX_DEVICE_NAME_LEN: usize = 64;
 
@@ -335,6 +382,32 @@ impl RemoteLayout {
     }
 }
 
+pub(super) struct RemoteSnapshot {
+    pub layout: RemoteLayout,
+    pub manifest: SyncManifest,
+    pub manifest_bytes: Vec<u8>,
+    pub manifest_etag: Option<String>,
+}
+
+impl RemoteSnapshot {
+    pub(super) fn parse(
+        layout: RemoteLayout,
+        response: Option<(Vec<u8>, Option<String>)>,
+    ) -> Result<Option<Self>, AppError> {
+        let Some((manifest_bytes, manifest_etag)) = response else {
+            return Ok(None);
+        };
+        let manifest = serde_json::from_slice(&manifest_bytes)
+            .map_err(|e| AppError::json(REMOTE_MANIFEST, e))?;
+        Ok(Some(Self {
+            layout,
+            manifest,
+            manifest_bytes,
+            manifest_etag,
+        }))
+    }
+}
+
 pub(crate) fn build_local_snapshot(encryption_key: &str) -> Result<LocalSnapshot, AppError> {
     let db = Database::init()?;
     // Keep Skills database rows and the filesystem SSOT at one logical point
@@ -550,17 +623,27 @@ pub(crate) fn apply_snapshot(db_sql: &[u8], skills_zip: &[u8]) -> Result<(), App
     let skills_backup = SkillsBackup::backup_current_skills()?;
     restore_skills_zip(skills_zip)?;
 
-    if let Err(db_error) = Database::init().and_then(|db| db.import_sql_string_for_sync(sql)) {
-        if let Err(rollback_error) = skills_backup.restore() {
-            return Err(localized(
-                "sync.db_import_and_rollback_failed",
-                format!("导入数据库失败: {db_error}; 同时回滚 Skills 失败: {rollback_error}"),
-                format!(
-                    "Database import failed: {db_error}; skills rollback also failed: {rollback_error}"
-                ),
-            ));
+    let db = match Database::init().and_then(|db| db.import_sql_string_for_sync(sql).map(|_| db)) {
+        Ok(db) => db,
+        Err(db_error) => {
+            if let Err(rollback_error) = skills_backup.restore() {
+                return Err(localized(
+                    "sync.db_import_and_rollback_failed",
+                    format!("导入数据库失败: {db_error}; 同时回滚 Skills 失败: {rollback_error}"),
+                    format!(
+                        "Database import failed: {db_error}; skills rollback also failed: {rollback_error}"
+                    ),
+                ));
+            }
+            return Err(db_error);
         }
-        return Err(db_error);
+    };
+    if let Err(error) = crate::services::global_proxy::reload_global_proxy_from_db(&db) {
+        log::warn!("云同步导入后重建全局代理失败: {error}");
+    }
+    #[cfg(unix)]
+    if let Err(error) = crate::daemon::notify_outbound_proxy_reload() {
+        log::warn!("云同步导入后通知 daemon 重载全局代理失败: {error}");
     }
 
     Ok(())
@@ -1030,5 +1113,38 @@ mod tests {
         assert_eq!(db_meta.size, sealed.db_sql.len() as u64);
         assert_eq!(db_meta.sha256, sha256_hex(&sealed.db_sql));
         assert!(!String::from_utf8_lossy(&sealed.manifest_bytes).contains("shared-key"));
+    }
+
+    #[test]
+    fn transfer_timeout_scales_above_base_for_large_payloads() {
+        assert_eq!(transfer_timeout(0), Duration::from_secs(300));
+        assert_eq!(transfer_timeout(16 * 1024 * 100), Duration::from_secs(400));
+    }
+
+    #[tokio::test]
+    async fn transport_failure_reason_reports_send_failure_with_cause() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+
+        let err = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .put(format!(
+                "http://127.0.0.1:{port}/dav/db.sql?token=secret-token"
+            ))
+            .body(vec![0u8; 64 * 1024])
+            .send()
+            .await
+            .expect_err("connection is dropped before a response");
+        let (zh, en) = transport_failure_reason(err);
+        assert!(zh.starts_with("发送失败: "), "unexpected zh: {zh}");
+        assert!(en.starts_with("failed to send: "), "unexpected en: {en}");
+        assert!(!en.contains("secret-token"), "url secret leaked: {en}");
     }
 }

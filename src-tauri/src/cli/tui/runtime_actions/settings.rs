@@ -65,7 +65,9 @@ pub(super) fn set_proxy_enabled(
         )
         .map_err(AppError::Message)?;
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         if enabled {
             crate::t!("Local proxy enabled.", "本地代理已开启。")
@@ -101,7 +103,9 @@ pub(super) fn set_proxy_listen_port(
         .iter()
         .any(|worker| worker.app_type == ctx.app.app_type.as_str());
     if app_running {
-        *ctx.data = UiData::load(&ctx.app.app_type)?;
+        *ctx.data = ctx
+            .data
+            .reload_preserving_usage_pricing(&ctx.app.app_type)?;
         ctx.app.push_toast(
             texts::tui_toast_proxy_settings_stop_app_route_before_edit_port(),
             super::super::app::ToastKind::Info,
@@ -113,7 +117,9 @@ pub(super) fn set_proxy_listen_port(
         .db
         .set_app_proxy_preferred_port(ctx.app.app_type.as_str(), port)?;
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         texts::tui_toast_proxy_settings_saved(),
         super::super::app::ToastKind::Success,
@@ -155,7 +161,9 @@ pub(super) fn set_proxy_auto_failover(
             .map_err(AppError::Message)?;
     }
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         if enabled {
             crate::t!("Automatic failover enabled.", "自动故障转移已开启。")
@@ -188,7 +196,9 @@ pub(super) fn enable_proxy_and_auto_failover(
         })
         .map_err(AppError::Message)?;
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         crate::t!(
             "Proxy routing and automatic failover enabled.",
@@ -214,7 +224,9 @@ pub(super) fn set_openclaw_config_dir(
         None
     };
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         texts::tui_toast_openclaw_config_dir_saved(),
         super::super::app::ToastKind::Success,
@@ -239,7 +251,7 @@ pub(super) fn set_pi_config_dir(
     ctx: &mut RuntimeActionContext<'_>,
     path: Option<String>,
 ) -> Result<(), AppError> {
-    let path = validate_pi_config_dir(path)?;
+    let path = validate_override_config_dir("Pi", path)?;
     let mut settings = crate::settings::get_settings();
     settings.pi_config_dir = path;
     crate::settings::update_settings(settings)?;
@@ -248,7 +260,9 @@ pub(super) fn set_pi_config_dir(
     let import_result =
         crate::services::ProviderService::import_pi_providers_from_live(&state).err();
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         texts::tui_toast_pi_config_dir_saved(),
         super::super::app::ToastKind::Success,
@@ -263,7 +277,30 @@ pub(super) fn set_pi_config_dir(
     Ok(())
 }
 
-fn validate_pi_config_dir(path: Option<String>) -> Result<Option<String>, AppError> {
+pub(super) fn set_agy_config_dir(
+    ctx: &mut RuntimeActionContext<'_>,
+    path: Option<String>,
+) -> Result<(), AppError> {
+    let path = validate_override_config_dir("Antigravity", path)?;
+    let mut settings = crate::settings::get_settings();
+    settings.agy_config_dir = path;
+    crate::settings::update_settings(settings)?;
+
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
+    ctx.app.push_toast(
+        texts::tui_toast_agy_config_dir_saved(),
+        super::super::app::ToastKind::Success,
+    );
+
+    Ok(())
+}
+
+fn validate_override_config_dir(
+    label: &str,
+    path: Option<String>,
+) -> Result<Option<String>, AppError> {
     let path = path
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
@@ -271,12 +308,17 @@ fn validate_pi_config_dir(path: Option<String>) -> Result<Option<String>, AppErr
         let resolved = crate::settings::resolve_override_path(raw);
         if !resolved.is_absolute() {
             return Err(AppError::InvalidInput(format!(
-                "Pi config directory must resolve to an absolute path: {}",
+                "{label} config directory must resolve to an absolute path: {}",
                 resolved.display()
             )));
         }
     }
     Ok(path)
+}
+
+#[cfg(test)]
+fn validate_pi_config_dir(path: Option<String>) -> Result<Option<String>, AppError> {
+    validate_override_config_dir("Pi", path)
 }
 
 #[cfg(test)]
@@ -650,7 +692,9 @@ fn update_proxy_config(
 
     let status = runtime.block_on(state.proxy_service.get_status());
     if status.running {
-        *ctx.data = UiData::load(&ctx.app.app_type)?;
+        *ctx.data = ctx
+            .data
+            .reload_preserving_usage_pricing(&ctx.app.app_type)?;
         ctx.app.push_toast(
             texts::tui_toast_proxy_settings_stop_proxy_before_edit_address(),
             super::super::app::ToastKind::Info,
@@ -662,7 +706,9 @@ fn update_proxy_config(
     mutate(&mut config);
     runtime.block_on(state.proxy_service.update_config(&config))?;
 
-    *ctx.data = UiData::load(&ctx.app.app_type)?;
+    *ctx.data = ctx
+        .data
+        .reload_preserving_usage_pricing(&ctx.app.app_type)?;
     ctx.app.push_toast(
         texts::tui_toast_proxy_settings_saved(),
         super::super::app::ToastKind::Success,

@@ -12,6 +12,14 @@ pub struct DeeplinkCommand {
 }
 
 pub fn execute(cmd: DeeplinkCommand, app: Option<AppType>) -> Result<(), AppError> {
+    execute_with_state(cmd, app, None)
+}
+
+pub fn execute_with_state(
+    cmd: DeeplinkCommand,
+    app: Option<AppType>,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     if app.is_some() {
         return Err(AppError::InvalidInput(
             "`--app` cannot be used with `deeplink`; target app(s) must be encoded in the URL via `app` or `apps`."
@@ -20,7 +28,10 @@ pub fn execute(cmd: DeeplinkCommand, app: Option<AppType>) -> Result<(), AppErro
     }
 
     let request = crate::parse_deeplink_url(&cmd.url)?;
-    let state = AppState::try_new()?;
+    let state = match initial_state {
+        Some(state) => state,
+        None => AppState::try_new()?,
+    };
 
     match request.resource.as_str() {
         "provider" => import_provider(&state, request),

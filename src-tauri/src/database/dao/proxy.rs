@@ -16,6 +16,7 @@ fn default_app_preferred_port(app_type: &str) -> u16 {
         "claude" => 15721,
         "codex" => 15722,
         "gemini" => 15723,
+        "agy" => 15724,
         _ => 15724,
     }
 }
@@ -106,8 +107,8 @@ impl Database {
         }
     }
 
-    /// 获取全局代理配置，不存在时返回默认值但不写入数据库。
-    pub async fn get_global_proxy_config_or_default(&self) -> Result<GlobalProxyConfig, AppError> {
+    /// 获取全局代理配置，不存在时返回默认值但不写入数据库（同步版本）。
+    pub fn get_global_proxy_config_or_default_sync(&self) -> Result<GlobalProxyConfig, AppError> {
         let result = {
             let conn = lock_conn!(self.conn);
             conn.query_row(
@@ -130,6 +131,11 @@ impl Database {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(default_global_proxy_config()),
             Err(e) => Err(AppError::Database(e.to_string())),
         }
+    }
+
+    /// 获取全局代理配置，不存在时返回默认值但不写入数据库。
+    pub async fn get_global_proxy_config_or_default(&self) -> Result<GlobalProxyConfig, AppError> {
+        self.get_global_proxy_config_or_default_sync()
     }
 
     /// 更新全局代理配置（镜像写三行）
@@ -210,8 +216,8 @@ impl Database {
         }
     }
 
-    /// 获取默认成本倍率，不存在时返回默认值但不写入数据库。
-    pub async fn get_default_cost_multiplier_or_default(
+    /// 获取默认成本倍率，不存在时返回默认值但不写入数据库（同步版本）。
+    pub fn get_default_cost_multiplier_or_default_sync(
         &self,
         app_type: &str,
     ) -> Result<String, AppError> {
@@ -229,6 +235,14 @@ impl Database {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok("1".to_string()),
             Err(e) => Err(AppError::Database(e.to_string())),
         }
+    }
+
+    /// 获取默认成本倍率，不存在时返回默认值但不写入数据库。
+    pub async fn get_default_cost_multiplier_or_default(
+        &self,
+        app_type: &str,
+    ) -> Result<String, AppError> {
+        self.get_default_cost_multiplier_or_default_sync(app_type)
     }
 
     /// 设置默认成本倍率
@@ -368,8 +382,8 @@ impl Database {
         }
     }
 
-    /// 获取应用级代理配置，不存在时返回默认值但不写入数据库。
-    pub async fn get_proxy_config_for_app_or_default(
+    /// 获取应用级代理配置，不存在时返回默认值但不写入数据库（同步版本）。
+    pub fn get_proxy_config_for_app_or_default_sync(
         &self,
         app_type: &str,
     ) -> Result<AppProxyConfig, AppError> {
@@ -411,12 +425,30 @@ impl Database {
         }
     }
 
+    /// 获取应用级代理配置，不存在时返回默认值但不写入数据库。
+    pub async fn get_proxy_config_for_app_or_default(
+        &self,
+        app_type: &str,
+    ) -> Result<AppProxyConfig, AppError> {
+        self.get_proxy_config_for_app_or_default_sync(app_type)
+    }
+
     /// 更新应用级代理配置
     pub async fn update_proxy_config_for_app(
         &self,
         config: AppProxyConfig,
     ) -> Result<(), AppError> {
+        use rusqlite::OptionalExtension;
+
         let conn = lock_conn!(self.conn);
+        let previous_failover = conn
+            .query_row(
+                "SELECT auto_failover_enabled != 0 FROM proxy_config WHERE app_type = ?1",
+                [&config.app_type],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(|e| AppError::Database(e.to_string()))?;
         let auto_failover_enabled = Self::should_persist_auto_failover(
             &conn,
             &config.app_type,
@@ -456,6 +488,13 @@ impl Database {
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+        if let (true, Ok(app)) = (
+            previous_failover.is_some_and(|previous| previous != auto_failover_enabled),
+            config.app_type.parse::<crate::app_config::AppType>(),
+        ) {
+            self.advance_route_revision(&app);
+        }
+
         Ok(())
     }
 
@@ -474,7 +513,7 @@ impl Database {
                 "claude" => (6, 90, 180, 8, 3, 90, 0.7, 15),
                 "codex" => (3, 60, 120, 4, 2, 60, 0.6, 10),
                 "gemini" => (5, 60, 120, 4, 2, 60, 0.6, 10),
-                "grokbuild" => (3, 60, 120, 4, 2, 60, 0.6, 10),
+                "grokbuild" | "agy" => (3, 60, 120, 4, 2, 60, 0.6, 10),
                 _ => (3, 60, 120, 4, 2, 60, 0.6, 10), // 默认值
             };
 
@@ -553,6 +592,18 @@ impl Database {
                 circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
                 circuit_error_rate_threshold, circuit_min_requests
             ) VALUES ('grokbuild', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
+            [],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        // agy: Antigravity passthrough proxy defaults.
+        conn.execute(
+            "INSERT OR IGNORE INTO proxy_config (
+                app_type, max_retries,
+                streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
+                circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
+                circuit_error_rate_threshold, circuit_min_requests
+            ) VALUES ('agy', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
             [],
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -769,7 +820,7 @@ impl Database {
     /// 与 [`Self::get_provider_health`] 不同，这个批量查询不会为缺少记录的
     /// Provider 合成“健康”状态。调用方因此可以区分“尚无请求记录”和
     /// “已有成功记录且当前健康”，同时避免为列表中的每一项单独查询。
-    pub async fn list_provider_health_for_app(
+    pub fn list_provider_health_for_app_sync(
         &self,
         app_type: &str,
     ) -> Result<Vec<ProviderHealth>, AppError> {
@@ -799,6 +850,13 @@ impl Database {
 
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    pub async fn list_provider_health_for_app(
+        &self,
+        app_type: &str,
+    ) -> Result<Vec<ProviderHealth>, AppError> {
+        self.list_provider_health_for_app_sync(app_type)
     }
 
     /// 更新Provider健康状态
@@ -1034,8 +1092,7 @@ impl Database {
         Ok(count > 0)
     }
 
-    /// 获取 Live 配置备份
-    pub async fn get_live_backup(&self, app_type: &str) -> Result<Option<LiveBackup>, AppError> {
+    pub fn get_live_backup_sync(&self, app_type: &str) -> Result<Option<LiveBackup>, AppError> {
         let conn = lock_conn!(self.conn);
 
         let result = conn.query_row(
@@ -1055,6 +1112,24 @@ impl Database {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(AppError::Database(e.to_string())),
         }
+    }
+
+    pub fn has_any_proxy_takeover_or_failover_state_sync(&self) -> Result<bool, AppError> {
+        let conn = lock_conn!(self.conn);
+        conn.query_row(
+            "SELECT
+                EXISTS(SELECT 1 FROM proxy_config WHERE app_type IN ('claude', 'codex', 'gemini', 'agy') AND (enabled != 0 OR auto_failover_enabled != 0))
+                OR EXISTS(SELECT 1 FROM proxy_live_backup WHERE app_type IN ('claude', 'codex', 'gemini', 'agy'))
+                OR EXISTS(SELECT 1 FROM proxy_failover_live_snapshots WHERE app_type IN ('claude', 'codex', 'gemini', 'agy'))",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// 获取 Live 配置备份
+    pub async fn get_live_backup(&self, app_type: &str) -> Result<Option<LiveBackup>, AppError> {
+        self.get_live_backup_sync(app_type)
     }
 
     /// 删除 Live 配置备份

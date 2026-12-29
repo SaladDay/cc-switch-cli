@@ -202,6 +202,18 @@ pub fn desktop_profile_floor(key: &str) -> bool {
 pub const DESKTOP_PROFILE_SEED: &[&str] =
     &["disableDeploymentModeChooser", "coworkEgressAllowedHosts"];
 
+/// `~/.gemini/config/config.json` 中 Antigravity 网关的关键顶级字段。
+/// 只放 `gateway` 与 `models` 两个对象；用户的 `plugins`、`sidecars`、`userSettings`
+/// 等保留字段不入表，也不被默认覆盖。
+pub const AGY_FLOOR_TOP: &[&str] = &["gateway", "models"];
+
+pub fn agy_floor_top(key: &str) -> bool {
+    AGY_FLOOR_TOP.contains(&key)
+}
+
+/// 由特定供应商独占、切走即清零且通用配置片段不能覆盖的 Antigravity 顶级字段。
+pub const AGY_EXCLUSIVE_TOP: &[&str] = &["caCertPath"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +276,18 @@ mod tests {
         }
         for key in CODEX_EXCLUSIVE_TOP {
             assert!(!CODEX_FLOOR_TOP.contains(key), "{key} is listed twice");
+        }
+        for key in AGY_EXCLUSIVE_TOP {
+            assert!(!AGY_FLOOR_TOP.contains(key), "{key} is listed twice");
+        }
+    }
+
+    #[test]
+    fn agy_floor_keeps_user_keys() {
+        assert!(agy_floor_top("gateway"));
+        assert!(agy_floor_top("models"));
+        for key in ["plugins", "sidecars", "userSettings", "caCertPath"] {
+            assert!(!agy_floor_top(key), "{key} must stay outside agy floor");
         }
     }
 

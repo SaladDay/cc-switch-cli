@@ -29,6 +29,13 @@ fn decide_interactive_path(
 }
 
 pub fn run(app: Option<AppType>) -> Result<(), AppError> {
+    run_with_state(app, None)
+}
+
+pub fn run_with_state(
+    app: Option<AppType>,
+    startup_state: Option<crate::store::AppState>,
+) -> Result<(), AppError> {
     let path = decide_interactive_path(
         std::env::var("CC_SWITCH_LEGACY_TUI").ok().as_deref() == Some("1"),
         std::io::stdin().is_terminal(),
@@ -36,7 +43,7 @@ pub fn run(app: Option<AppType>) -> Result<(), AppError> {
     )?;
 
     match path {
-        InteractivePath::Ratatui => crate::cli::tui::run(app),
+        InteractivePath::Ratatui => crate::cli::tui::run_with_state(app, startup_state),
     }
 }
 

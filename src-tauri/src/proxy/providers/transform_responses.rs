@@ -43,6 +43,8 @@ fn anthropic_document_to_responses_part(block: &Value) -> Option<Value> {
         .and_then(Value::as_str)
         .unwrap_or("document.pdf");
     match source.get("type").and_then(Value::as_str) {
+        Some("text") => super::transform::anthropic_text_document_as_text(block)
+            .map(|text| json!({"type":"input_text","text":text})),
         Some("url") => source
             .get("url")
             .and_then(Value::as_str)
@@ -730,6 +732,59 @@ pub fn responses_to_anthropic(body: Value) -> Result<Value, ProxyError> {
     }))
 }
 
+pub(crate) fn demote_mid_conversation_system_messages(result: &mut Value) {
+    fn has_role(item: &Value, role: &str) -> bool {
+        item.get("role").and_then(Value::as_str) == Some(role)
+    }
+
+    fn is_function_call_output(item: &Value) -> bool {
+        item.get("type").and_then(Value::as_str) == Some("function_call_output")
+    }
+
+    fn is_empty_content(item: &Value) -> bool {
+        match item.get("content") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(text)) => text.is_empty(),
+            Some(Value::Array(parts)) => {
+                parts.is_empty()
+                    || parts.iter().all(|part| {
+                        part.get("type").and_then(Value::as_str) == Some("input_text")
+                            && part.get("text").and_then(Value::as_str) == Some("")
+                    })
+            }
+            Some(_) => false,
+        }
+    }
+
+    let Some(input) = result.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let leading = input
+        .iter()
+        .take_while(|item| has_role(item, "system"))
+        .count();
+    if !input[leading..].iter().any(|item| has_role(item, "system")) {
+        return;
+    }
+
+    let tail = input.split_off(leading);
+    let mut deferred = Vec::new();
+    for mut item in tail {
+        if has_role(&item, "system") {
+            if !is_empty_content(&item) {
+                item["role"] = json!("user");
+                deferred.push(item);
+            }
+            continue;
+        }
+        if !is_function_call_output(&item) {
+            input.append(&mut deferred);
+        }
+        input.push(item);
+    }
+    input.append(&mut deferred);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,5 +1281,88 @@ mod tests {
             anthropic_to_responses(input, None, false, false).expect("transform responses");
 
         assert_eq!(result["input"][0]["arguments"], "{\"a\":1,\"b\":2}");
+    }
+
+    #[test]
+    fn test_anthropic_to_responses_keeps_text_document_body_and_title() {
+        let input = json!({
+            "model":"gpt-5",
+            "messages":[{"role":"user","content":[
+                {"type":"document","title":"attachment-test.log","source":{
+                    "type":"text","media_type":"text/plain",
+                    "data":"ATTACHMENT_MARKER_7F3A\nThis is a plain-text attachment.\n"
+                }},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"abc123"}},
+                {"type":"text","text":"Return the marker."}
+            ]}]
+        });
+
+        let result = anthropic_to_responses(input, None, false, false).unwrap();
+        let content = result["input"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 3);
+        assert_eq!(
+            content[0],
+            json!({
+                "type":"input_text",
+                "text":"<document title=\"attachment-test.log\">\nATTACHMENT_MARKER_7F3A\nThis is a plain-text attachment.\n</document>"
+            })
+        );
+        assert_eq!(content[1]["type"], "input_image");
+        assert_eq!(content[2]["text"], "Return the marker.");
+    }
+
+    #[test]
+    fn test_anthropic_to_responses_tool_result_text_document_becomes_text() {
+        let input = json!({
+            "model":"gpt-5",
+            "messages":[{"role":"user","content":[{
+                "type":"tool_result",
+                "tool_use_id":"call_1",
+                "is_error":true,
+                "content":[
+                    {"type":"document","source":{"type":"text","media_type":"text/plain","data":"line one"}}
+                ]
+            }]}]
+        });
+
+        let result = anthropic_to_responses(input, None, false, false).unwrap();
+        let output = result["input"][0]["output"].as_array().unwrap();
+        assert_eq!(
+            output[1],
+            json!({"type":"input_text","text":"<document>\nline one\n</document>"})
+        );
+    }
+
+    #[test]
+    fn demote_mid_conversation_system_messages_keeps_leading_and_tool_outputs_adjacent() {
+        let mut result = json!({
+            "model": "gemini-4-hydrogen",
+            "instructions": "You are Claude Code.",
+            "input": [
+                { "role": "system", "content": [{ "type": "input_text", "text": "leading" }] },
+                { "role": "user", "content": [{ "type": "input_text", "text": "hello" }] },
+                { "type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{}" },
+                { "role": "system", "content": [{ "type": "input_text", "text": "between" }] },
+                { "type": "function_call_output", "call_id": "call_1", "output": "ok" },
+                { "role": "system", "content": [{ "type": "input_text", "text": "" }] },
+                { "role": "system", "content": "" },
+                { "role": "system", "content": [{ "type": "input_text", "text": "tail" }] }
+            ]
+        });
+
+        demote_mid_conversation_system_messages(&mut result);
+
+        assert_eq!(result["instructions"], "You are Claude Code.");
+        assert_eq!(
+            result["input"],
+            json!([
+                { "role": "system", "content": [{ "type": "input_text", "text": "leading" }] },
+                { "role": "user", "content": [{ "type": "input_text", "text": "hello" }] },
+                { "type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{}" },
+                { "type": "function_call_output", "call_id": "call_1", "output": "ok" },
+                { "role": "user", "content": [{ "type": "input_text", "text": "between" }] },
+                { "role": "user", "content": [{ "type": "input_text", "text": "tail" }] }
+            ])
+        );
     }
 }

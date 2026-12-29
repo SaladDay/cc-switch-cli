@@ -353,6 +353,9 @@ pub enum Action {
     SetPiConfigDir {
         path: Option<String>,
     },
+    SetAgyConfigDir {
+        path: Option<String>,
+    },
     SetPreferredEditor {
         command: Option<String>,
     },
@@ -493,7 +496,8 @@ impl ConfigItem {
 
     pub(crate) fn listed_in_config_menu(&self, app_type: &AppType) -> bool {
         self.visible_for_app(app_type)
-            && !(matches!(app_type, AppType::Claude) && matches!(self, ConfigItem::CommonSnippet))
+            && !(matches!(app_type, AppType::Claude | AppType::Agy)
+                && matches!(self, ConfigItem::CommonSnippet))
             && !matches!(
                 self,
                 ConfigItem::OpenClawWorkspace
@@ -535,6 +539,7 @@ pub enum SettingsItem {
     SkillsSyncMethod,
     OpenClawConfigDir,
     PiConfigDir,
+    AgyConfigDir,
     ManagedAccounts,
     SkipClaudeOnboarding,
     ClaudePluginIntegration,
@@ -546,7 +551,7 @@ pub enum SettingsItem {
 }
 
 impl SettingsItem {
-    pub const ALL: [SettingsItem; 18] = [
+    pub const ALL: [SettingsItem; 19] = [
         SettingsItem::ManagedAccounts,
         SettingsItem::Language,
         SettingsItem::Theme,
@@ -558,6 +563,7 @@ impl SettingsItem {
         SettingsItem::SkillsSyncMethod,
         SettingsItem::OpenClawConfigDir,
         SettingsItem::PiConfigDir,
+        SettingsItem::AgyConfigDir,
         SettingsItem::SkipClaudeOnboarding,
         SettingsItem::ClaudePluginIntegration,
         SettingsItem::PreserveCodexOfficialAuth,
@@ -819,4 +825,16 @@ pub struct App {
     pub managed_auth_status: Option<crate::services::ManagedAuthStatus>,
     pub managed_auth_loading: bool,
     pub managed_auth_login: Option<ManagedAuthLoginState>,
+}
+
+#[cfg(test)]
+mod config_menu_tests {
+    use super::*;
+
+    #[test]
+    fn common_snippet_is_hidden_for_claude_and_agy() {
+        assert!(!ConfigItem::CommonSnippet.listed_in_config_menu(&AppType::Agy));
+        assert!(!ConfigItem::CommonSnippet.listed_in_config_menu(&AppType::Claude));
+        assert!(ConfigItem::CommonSnippet.listed_in_config_menu(&AppType::Codex));
+    }
 }

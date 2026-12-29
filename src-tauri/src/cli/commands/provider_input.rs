@@ -152,7 +152,9 @@ pub fn common_snippet_has_effective_config(
             .ok()
             .and_then(|value| value.as_object().cloned())
             .is_some_and(|obj| !obj.is_empty()),
-        AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => false,
+        AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi | AppType::Agy => {
+            false
+        }
     }
 }
 
@@ -215,6 +217,16 @@ pub fn provider_add_template_choices(app_type: &AppType) -> Vec<ProviderAddTempl
             ProviderAddTemplateChoice {
                 template: ProviderAddTemplate::GoogleOauth,
                 label: "Google OAuth",
+            },
+        ],
+        AppType::Agy => vec![
+            ProviderAddTemplateChoice {
+                template: ProviderAddTemplate::Custom,
+                label: "Custom",
+            },
+            ProviderAddTemplateChoice {
+                template: ProviderAddTemplate::GoogleOauth,
+                label: "Antigravity Official",
             },
         ],
         AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => {
@@ -539,7 +551,11 @@ fn build_provider_template_settings_config(
         })),
         ProviderAddTemplate::OpenaiOfficial => build_codex_official_settings_config(None),
         ProviderAddTemplate::Deepseek => Ok(build_codex_deepseek_settings_config()),
-        ProviderAddTemplate::GoogleOauth => Ok(json!({ "env": {} })),
+        ProviderAddTemplate::GoogleOauth => Ok(if matches!(app_type, AppType::Agy) {
+            json!({})
+        } else {
+            json!({ "env": {} })
+        }),
         ProviderAddTemplate::Claudeapi
         | ProviderAddTemplate::Packycode
         | ProviderAddTemplate::Runapi
@@ -596,6 +612,14 @@ fn build_sponsor_template_settings_config(
             "env": {
                 "GOOGLE_GEMINI_BASE_URL": preset.gemini_base_url,
                 "GEMINI_MODEL": GEMINI_DEFAULT_MODEL,
+            }
+        })),
+        AppType::Agy => Ok(json!({
+            "env": {
+                "GOOGLE_GEMINI_BASE_URL": preset.gemini_base_url,
+            },
+            "gateway": {
+                "wireProtocol": crate::live::project::agy::WIRE_GENAI,
             }
         })),
         AppType::OpenCode => {
@@ -758,10 +782,12 @@ pub fn apply_additive_template_field_overrides(
             }
             Ok(updated)
         }
-        AppType::Claude | AppType::Codex | AppType::Gemini => Err(AppError::InvalidInput(format!(
-            "{} does not use additive provider settings",
-            app_type.as_str()
-        ))),
+        AppType::Claude | AppType::Codex | AppType::Gemini | AppType::Agy => {
+            Err(AppError::InvalidInput(format!(
+                "{} does not use additive provider settings",
+                app_type.as_str()
+            )))
+        }
     }
 }
 
@@ -927,7 +953,7 @@ env_key = "OLD_API_KEY"
             .get("config")
             .and_then(Value::as_str)
             .expect("config should be present");
-        assert!(config.contains("model = \"gpt-6.1-sol\""));
+        assert!(config.contains("model = \"gpt-6.2-sol\""));
         assert!(config.contains("base_url = \"https://api.example.com/v1\""));
     }
 
@@ -1387,7 +1413,7 @@ requires_openai_auth = true
         );
         assert_eq!(
             provider.settings_config["env"]["ANTHROPIC_MODEL"],
-            "gpt-6.1-sol"
+            "gpt-6.2-sol"
         );
         assert_eq!(
             provider.settings_config["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"],
@@ -1482,7 +1508,7 @@ requires_openai_auth = true
         let config = codex.settings_config["config"]
             .as_str()
             .expect("PatewayAI Codex config should be TOML");
-        assert!(config.contains("model = \"gpt-6.1-sol\""));
+        assert!(config.contains("model = \"gpt-6.2-sol\""));
         assert!(config.contains("base_url = \"https://api.pateway.ai/v1\""));
         assert!(config.contains("name = \"patewayai\""));
         assert!(config.contains("wire_api = \"responses\""));
@@ -1925,7 +1951,7 @@ requires_openai_auth = true
             .expect("Codex sponsor config should be TOML string");
         assert_eq!(codex.name, "PackyCode");
         assert!(codex_config.contains("base_url = \"https://www.packyapi.ai/v1\""));
-        assert!(codex_config.contains("model = \"gpt-6.1-sol\""));
+        assert!(codex_config.contains("model = \"gpt-6.2-sol\""));
         assert!(codex_config.contains("wire_api = \"responses\""));
         assert_eq!(
             codex
@@ -2077,7 +2103,7 @@ requires_openai_auth = true
         let codex_config = codex.settings_config["config"]
             .as_str()
             .expect("OpenModel Codex config should be TOML");
-        assert!(codex_config.contains("model = \"gpt-6.1-sol\""));
+        assert!(codex_config.contains("model = \"gpt-6.2-sol\""));
         assert!(codex_config.contains("base_url = \"https://api.openmodel.ai/v1\""));
         assert!(codex_config.contains("wire_api = \"responses\""));
         assert!(codex_config.contains("requires_openai_auth = true"));
@@ -3960,6 +3986,7 @@ pub fn prompt_settings_config(
             }
         }
         AppType::Gemini => prompt_gemini_config(current).map(SettingsConfigPromptResult::new),
+        AppType::Agy => prompt_agy_config(current).map(SettingsConfigPromptResult::new),
         AppType::OpenCode => prompt_opencode_config(current).map(SettingsConfigPromptResult::new),
         AppType::Hermes => prompt_hermes_config(current).map(SettingsConfigPromptResult::new),
         AppType::OpenClaw => prompt_openclaw_config(current).map(SettingsConfigPromptResult::new),
@@ -4337,7 +4364,7 @@ fn prompt_codex_config(current: Option<&Value>, provider_name: &str) -> Result<V
     let model = if let Some(current) = current_model.as_deref() {
         Text::new(&format!("{}:", texts::model_label()))
             .with_initial_value(current)
-            .with_help_message("Model name (e.g., gpt-6.1-sol, o3)")
+            .with_help_message("Model name (e.g., gpt-6.2-sol, o3)")
             .prompt()
             .map_err(|e| AppError::Message(texts::input_failed_error(&e.to_string())))?
     } else {
@@ -4455,6 +4482,100 @@ fn prompt_gemini_config(current: Option<&Value>) -> Result<Value, AppError> {
             current, &api_key, &base_url, &model,
         ))
     }
+}
+
+fn prompt_agy_config(current: Option<&Value>) -> Result<Value, AppError> {
+    let official_label = if crate::cli::i18n::is_chinese() {
+        "Antigravity 官方登录"
+    } else {
+        "Antigravity Official"
+    };
+    let gateway_label = texts::generic_api_key();
+    let is_currently_official = current.is_some_and(|v| {
+        v.pointer("/env/GEMINI_API_KEY")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+    });
+    let auth_options = vec![official_label.to_string(), gateway_label.to_string()];
+    let default_index = if is_currently_official { 0 } else { 1 };
+    let selected = Select::new(texts::auth_type_label(), auth_options)
+        .with_starting_cursor(default_index)
+        .prompt()
+        .map_err(|e| AppError::Message(texts::input_failed_error(&e.to_string())))?;
+
+    if selected == official_label {
+        return Ok(json!({}));
+    }
+
+    let current_key = current
+        .and_then(|v| v.pointer("/env/GEMINI_API_KEY"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let api_key = Text::new(texts::gemini_api_key_label())
+        .with_initial_value(current_key)
+        .with_help_message(texts::generic_api_key_help())
+        .prompt()
+        .map_err(|e| AppError::Message(texts::input_failed_error(&e.to_string())))?;
+
+    let current_url = current
+        .and_then(|v| v.pointer("/env/GOOGLE_GEMINI_BASE_URL"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::live::project::agy::GOOGLE_GEMINI_API_URL);
+    let base_url = Text::new(texts::gemini_base_url_label())
+        .with_initial_value(current_url)
+        .with_help_message(texts::gemini_base_url_help())
+        .prompt()
+        .map_err(|e| AppError::Message(texts::input_failed_error(&e.to_string())))?;
+
+    let current_protocol = current
+        .and_then(|v| v.pointer("/gateway/wireProtocol"))
+        .and_then(Value::as_str)
+        .unwrap_or(crate::live::project::agy::WIRE_GENAI);
+    let protocol_options = vec![
+        crate::live::project::agy::WIRE_GENAI,
+        crate::live::project::agy::WIRE_OPENAI,
+    ];
+    let protocol_idx = usize::from(current_protocol == crate::live::project::agy::WIRE_OPENAI);
+    let wire_protocol = Select::new("Wire protocol:", protocol_options)
+        .with_starting_cursor(protocol_idx)
+        .prompt()
+        .map_err(|e| AppError::Message(texts::input_failed_error(&e.to_string())))?;
+
+    let current_model = current
+        .and_then(|v| v.pointer("/gateway/defaultModel"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let default_model = Text::new(&format!("{}:", texts::model_label()))
+        .with_initial_value(current_model)
+        .prompt()
+        .map_err(|e| AppError::Message(texts::input_failed_error(&e.to_string())))?;
+
+    let mut env = serde_json::Map::new();
+    if !api_key.trim().is_empty() {
+        env.insert("GEMINI_API_KEY".into(), json!(api_key.trim()));
+    }
+    if !base_url.trim().is_empty() {
+        env.insert("GOOGLE_GEMINI_BASE_URL".into(), json!(base_url.trim()));
+    }
+    let mut gateway = current
+        .and_then(|v| v.get("gateway"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    gateway.insert("wireProtocol".into(), json!(wire_protocol));
+    if !default_model.trim().is_empty() {
+        let model = default_model.trim();
+        gateway.insert("defaultModel".into(), json!(model));
+        crate::live::project::agy::ensure_gateway_models_contain(&mut gateway, model);
+    } else {
+        gateway.remove("defaultModel");
+    }
+
+    Ok(json!({
+        "env": env,
+        "gateway": gateway,
+    }))
 }
 
 /// 收集可选字段
@@ -4725,6 +4846,44 @@ pub fn display_provider_summary(provider: &Provider, app_type: &AppType) {
                 .and_then(Value::as_array)
             {
                 println!("  {}: {}", texts::model_label(), models.len());
+            }
+        }
+        AppType::Agy => {
+            if let Some(api_key) = provider.configured_api_key(app_type) {
+                println!("  {}: {}", texts::api_key_display_label(), api_key);
+            } else {
+                println!(
+                    "  {}: Antigravity Official",
+                    texts::auth_type_label().trim_end_matches(&[':', '：'][..])
+                );
+            }
+            if let Some(base_url) = provider
+                .settings_config
+                .pointer("/env/GOOGLE_GEMINI_BASE_URL")
+                .and_then(Value::as_str)
+            {
+                println!("  {}: {}", texts::base_url_display_label(), base_url);
+            }
+            if let Some(wire) = provider
+                .settings_config
+                .pointer("/gateway/wireProtocol")
+                .and_then(Value::as_str)
+            {
+                println!("  Wire protocol: {wire}");
+            }
+            if let Some(model) = provider
+                .settings_config
+                .pointer("/gateway/defaultModel")
+                .and_then(Value::as_str)
+            {
+                println!("  {}: {}", texts::model_label(), model);
+            }
+            if let Some(models) = provider
+                .settings_config
+                .pointer("/gateway/models")
+                .and_then(Value::as_array)
+            {
+                println!("  Models: {}", models.len());
             }
         }
     }

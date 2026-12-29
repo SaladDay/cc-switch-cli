@@ -1,4 +1,5 @@
 mod adapter;
+pub mod agy;
 mod auth;
 mod claude;
 mod codex;
@@ -20,6 +21,8 @@ pub mod streaming_responses;
 pub mod transform;
 pub mod transform_codex_anthropic;
 pub mod transform_codex_chat;
+pub mod transform_codex_chat_gemini_schema;
+pub mod transform_codex_responses_reorder;
 pub mod transform_gemini;
 pub mod transform_responses;
 
@@ -28,6 +31,7 @@ use crate::provider::Provider;
 use serde::{Deserialize, Serialize};
 
 pub use adapter::ProviderAdapter;
+pub use agy::AgyAdapter;
 pub use auth::{AuthInfo, AuthStrategy};
 #[allow(unused_imports)]
 pub use claude::{
@@ -36,6 +40,7 @@ pub use claude::{
     transform_claude_request_for_api_format, transform_claude_request_for_api_format_with_shadow,
     transform_gemini_response_for_provider, ClaudeAdapter,
 };
+pub(crate) use codex::has_explicit_codex_third_party_upstream;
 pub use codex::CodexAdapter;
 #[allow(unused_imports)]
 pub use codex::{
@@ -146,9 +151,11 @@ impl ProviderType {
                 }
                 ProviderType::Gemini
             }
-            AppType::OpenCode | AppType::Hermes | AppType::OpenClaw | AppType::Pi => {
-                ProviderType::Codex
-            }
+            AppType::OpenCode
+            | AppType::Hermes
+            | AppType::OpenClaw
+            | AppType::Pi
+            | AppType::Agy => ProviderType::Codex,
         }
     }
 
@@ -197,6 +204,7 @@ pub fn get_adapter(app_type: &AppType) -> Option<Box<dyn ProviderAdapter>> {
         AppType::Claude => Box::new(ClaudeAdapter::new()),
         AppType::Codex => Box::new(CodexAdapter::new()),
         AppType::Gemini => Box::new(GeminiAdapter::new()),
+        AppType::Agy => Box::new(AgyAdapter::new()),
         AppType::OpenCode => Box::new(CodexAdapter::new()),
         AppType::Hermes => Box::new(CodexAdapter::new()),
         AppType::OpenClaw => Box::new(CodexAdapter::new()),

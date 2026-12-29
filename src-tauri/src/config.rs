@@ -31,49 +31,34 @@ pub fn get_home_dir() -> PathBuf {
     })
 }
 
-/// 获取 Claude Code 配置目录路径
-///
-/// Priority: `CLAUDE_CONFIG_DIR` env var > cc-switch settings override > `$HOME/.claude`
-pub fn get_claude_config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
-        let dir = PathBuf::from(dir);
-        if !dir.as_os_str().is_empty() && !dir.to_string_lossy().trim().is_empty() {
-            return dir;
-        }
-    }
-    if let Some(custom) = crate::settings::get_claude_override_dir() {
-        return custom;
-    }
+pub(crate) fn config_path_from_env(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|path| !path.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+}
 
+fn default_claude_config_dir() -> PathBuf {
     home_dir().expect("无法获取用户主目录").join(".claude")
 }
 
-/// 默认 Claude MCP 配置文件路径 (~/.claude.json)
+// Claude Code treats an explicit CLAUDE_CONFIG_DIR as a separate profile even
+// when it points at ~/.claude. Selecting the default in CC Switch does not.
+fn claude_profile_dir() -> Option<PathBuf> {
+    config_path_from_env("CLAUDE_CONFIG_DIR").or_else(|| {
+        crate::settings::get_claude_override_dir().filter(|dir| *dir != default_claude_config_dir())
+    })
+}
+
+pub fn get_claude_config_dir() -> PathBuf {
+    claude_profile_dir().unwrap_or_else(default_claude_config_dir)
+}
+
 pub fn get_default_claude_mcp_path() -> PathBuf {
     home_dir().expect("无法获取用户主目录").join(".claude.json")
 }
 
-fn derive_mcp_path_from_override(dir: &Path) -> Option<PathBuf> {
-    let file_name = dir
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())?
-        .trim()
-        .to_string();
-    if file_name.is_empty() {
-        return None;
-    }
-    let parent = dir.parent().unwrap_or_else(|| Path::new(""));
-    Some(parent.join(format!("{file_name}.json")))
-}
-
-/// 获取 Claude MCP 配置文件路径，若设置了目录覆盖则与覆盖目录同级
 pub fn get_claude_mcp_path() -> PathBuf {
-    if let Some(custom_dir) = crate::settings::get_claude_override_dir() {
-        if let Some(path) = derive_mcp_path_from_override(&custom_dir) {
-            return path;
-        }
-    }
-    get_default_claude_mcp_path()
+    claude_profile_dir().map_or_else(get_default_claude_mcp_path, |dir| dir.join(".claude.json"))
 }
 
 /// 获取 Claude Code 主配置文件路径
@@ -323,11 +308,128 @@ pub fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), AppError> {
     atomic_write_with_privacy(path, data, true)
 }
 
+fn lexical_or_canonical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+fn is_under_any_prefix(path: &Path, prefixes: &[PathBuf]) -> bool {
+    let normalized = lexical_or_canonical(path);
+    let canonical = fs::canonicalize(path).ok();
+    prefixes.iter().any(|prefix| {
+        let norm_prefix = lexical_or_canonical(prefix);
+        if path.starts_with(prefix)
+            || normalized.starts_with(&norm_prefix)
+            || canonical
+                .as_ref()
+                .is_some_and(|c| c.starts_with(prefix) || c.starts_with(&norm_prefix))
+        {
+            return true;
+        }
+        if let Ok(canon_prefix) = fs::canonicalize(prefix) {
+            return path.starts_with(&canon_prefix)
+                || normalized.starts_with(&canon_prefix)
+                || canonical
+                    .as_ref()
+                    .is_some_and(|c| c.starts_with(&canon_prefix));
+        }
+        false
+    })
+}
+
+fn test_sandbox_allowed_roots() -> Vec<PathBuf> {
+    let mut roots = vec![
+        env::temp_dir(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/var/folders"),
+        PathBuf::from("/private/var/folders"),
+    ];
+    if let Ok(canon_tmp) = fs::canonicalize(env::temp_dir()) {
+        roots.push(canon_tmp);
+    }
+    if let Some(test_home) = env::var_os("CC_SWITCH_TEST_HOME") {
+        let p = PathBuf::from(test_home);
+        if !p.as_os_str().is_empty() {
+            roots.push(p);
+        }
+    }
+    #[cfg(test)]
+    if let Some(override_home) = crate::test_support::test_home_override() {
+        roots.push(override_home);
+    }
+    roots
+}
+
+fn host_protected_config_paths(allowed_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut host_homes = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        if !is_under_any_prefix(&home, allowed_roots) {
+            host_homes.push(home);
+        }
+    }
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        if !home.as_os_str().is_empty()
+            && !is_under_any_prefix(&home, allowed_roots)
+            && !host_homes.contains(&home)
+        {
+            host_homes.push(home);
+        }
+    }
+    let mut protected = Vec::new();
+    for home in host_homes {
+        for sub in [
+            ".cc-switch",
+            ".claude",
+            ".claude.json",
+            ".codex",
+            ".gemini",
+            ".openclaw",
+            ".hermes",
+            ".pi",
+        ] {
+            protected.push(home.join(sub));
+        }
+        protected.push(home.join(".config").join("opencode"));
+    }
+    protected
+}
+
+/// Guard against tests or sandboxed runs mutating real host config directories.
+pub(crate) fn assert_safe_test_write_path(path: &Path) {
+    let enforce = cfg!(test) || env::var_os("CC_SWITCH_ENFORCE_TEST_SANDBOX").is_some();
+    if !enforce {
+        return;
+    }
+    let allowed_roots = test_sandbox_allowed_roots();
+    if is_under_any_prefix(path, &allowed_roots) {
+        return;
+    }
+    let protected = host_protected_config_paths(&allowed_roots);
+    assert!(
+        !is_under_any_prefix(path, &protected),
+        "Refusing to mutate host config path outside test sandbox: {}",
+        path.display()
+    );
+}
+
 fn atomic_write_with_privacy(
     path: &Path,
     data: &[u8],
     force_private: bool,
 ) -> Result<(), AppError> {
+    assert_safe_test_write_path(path);
     let managed_write_path = resolve_managed_storage_path(path)?;
     let should_restrict_file = force_private || should_restrict_sensitive_config_file(path)?;
     let write_path = managed_write_path.unwrap_or_else(|| path.to_path_buf());
@@ -535,6 +637,7 @@ pub(crate) fn resolve_config_dir(path: &Path) -> Result<PathBuf, AppError> {
 }
 
 pub(crate) fn create_managed_config_parent_dirs(path: &Path) -> Result<(), AppError> {
+    assert_safe_test_write_path(path);
     if let Some(resolved) = resolve_managed_storage_path(path)? {
         if let Some(parent) = resolved.parent() {
             #[cfg(unix)]
@@ -558,6 +661,7 @@ pub(crate) fn create_managed_config_parent_dirs(path: &Path) -> Result<(), AppEr
 }
 
 pub(crate) fn create_managed_config_dir_all(path: &Path) -> Result<(), AppError> {
+    assert_safe_test_write_path(path);
     if let Some(resolved) = resolve_managed_storage_path(path)? {
         #[cfg(unix)]
         {
@@ -801,33 +905,59 @@ mod tests {
     }
 
     #[test]
-    fn derive_mcp_path_from_override_preserves_folder_name() {
-        let override_dir = PathBuf::from("/tmp/profile/.claude");
-        let derived = derive_mcp_path_from_override(&override_dir)
-            .expect("should derive path for nested dir");
-        assert_eq!(derived, PathBuf::from("/tmp/profile/.claude.json"));
+    fn claude_mcp_keeps_default_location_unless_env_is_explicit() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestEnvGuard::isolated(home.path());
+        let dir = home.path().join(".claude");
+        let _settings = SettingsGuard::with_claude_config_dir(dir.to_str());
+        let _env = ConfigDirEnvGuard::new("CLAUDE_CONFIG_DIR", None);
+        assert_eq!(get_claude_mcp_path(), home.path().join(".claude.json"));
+        let _explicit = ConfigDirEnvGuard::new("CLAUDE_CONFIG_DIR", dir.to_str());
+        assert_eq!(get_claude_mcp_path(), dir.join(".claude.json"));
     }
 
     #[test]
-    fn derive_mcp_path_from_override_handles_non_hidden_folder() {
-        let override_dir = PathBuf::from("/data/claude-config");
-        let derived = derive_mcp_path_from_override(&override_dir)
-            .expect("should derive path for standard dir");
-        assert_eq!(derived, PathBuf::from("/data/claude-config.json"));
+    fn claude_mcp_uses_selected_profile_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestEnvGuard::isolated(home.path());
+        let _settings = SettingsGuard::with_claude_config_dir(Some("~/work"));
+        let _env = ConfigDirEnvGuard::new("CLAUDE_CONFIG_DIR", Some("  "));
+        assert_eq!(get_claude_mcp_path(), home.path().join("work/.claude.json"));
+        let _env = ConfigDirEnvGuard::new("CLAUDE_CONFIG_DIR", Some("other"));
+        assert_eq!(get_claude_mcp_path(), PathBuf::from("other/.claude.json"));
     }
 
     #[test]
-    fn derive_mcp_path_from_override_supports_relative_rootless_dir() {
-        let override_dir = PathBuf::from("claude");
-        let derived = derive_mcp_path_from_override(&override_dir)
-            .expect("should derive path for single segment");
-        assert_eq!(derived, PathBuf::from("claude.json"));
+    fn gemini_cli_home_is_the_parent_of_the_config_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestEnvGuard::isolated(home.path());
+        let dir = home.path().join("work");
+        let _env = ConfigDirEnvGuard::new("GEMINI_CLI_HOME", dir.to_str());
+        assert_eq!(
+            crate::gemini_config::get_gemini_settings_path(),
+            dir.join(".gemini/settings.json")
+        );
     }
 
     #[test]
-    fn derive_mcp_path_from_root_like_dir_returns_none() {
-        let override_dir = PathBuf::from("/");
-        assert!(derive_mcp_path_from_override(&override_dir).is_none());
+    fn opencode_prefers_explicit_file_then_config_dir_then_xdg() {
+        use crate::opencode_config::get_opencode_config_path;
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestEnvGuard::isolated(home.path());
+        let dir = home.path().join("work");
+        let _xdg = ConfigDirEnvGuard::new("XDG_CONFIG_HOME", dir.to_str());
+        assert_eq!(
+            get_opencode_config_path(),
+            dir.join("opencode/opencode.json")
+        );
+        let _dir = ConfigDirEnvGuard::new("OPENCODE_CONFIG_DIR", dir.to_str());
+        assert_eq!(get_opencode_config_path(), dir.join("opencode.json"));
+        let file = home.path().join("custom.json");
+        let _file = ConfigDirEnvGuard::new("OPENCODE_CONFIG", file.to_str());
+        assert_eq!(get_opencode_config_path(), file);
+        assert!(crate::sync_policy::should_sync_live(
+            &crate::app_config::AppType::OpenCode
+        ));
     }
 
     #[test]
@@ -1279,6 +1409,26 @@ mod tests {
             "write must not follow the symlinked parent from the raw path"
         );
     }
+
+    #[test]
+    fn assert_safe_test_write_path_allows_temp_dir_and_rejects_host_config_dir() {
+        let _guard = lock_test_home_and_settings();
+        let temp_target = env::temp_dir().join("ccs-guard-unit-ok/.cc-switch/settings.json");
+        assert_safe_test_write_path(&temp_target);
+
+        let fake_host = PathBuf::from("/nonexistent-host-home-guard-check");
+        let _home = ConfigDirEnvGuard::new("HOME", Some(fake_host.to_str().unwrap()));
+        let _test_home = ConfigDirEnvGuard::new("CC_SWITCH_TEST_HOME", None);
+        set_test_home_override(None);
+
+        let result = std::panic::catch_unwind(|| {
+            assert_safe_test_write_path(&fake_host.join(".cc-switch/settings.json"));
+        });
+        assert!(
+            result.is_err(),
+            "host config dir outside temp_dir must be rejected"
+        );
+    }
 }
 
 /// 复制文件
@@ -1345,6 +1495,7 @@ pub(crate) fn stage_write(
     unix_mode: Option<u32>,
     durable: bool,
 ) -> Result<StagedWrite, AppError> {
+    assert_safe_test_write_path(path);
     #[cfg(not(unix))]
     let _ = unix_mode;
 

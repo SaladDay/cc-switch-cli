@@ -125,7 +125,7 @@ pub(crate) static PI_SPONSOR_PROVIDER_PRESETS: [PiProviderPreset; 8] = [
     PiProviderPreset {
         label: "88API",
         provider_key: "cc-switch-88api",
-        website_url: "https://88api.ai",
+        website_url: "https://88api.net",
         category: "aggregator",
         icon: "88api",
         icon_color: None,
@@ -241,14 +241,14 @@ fn claude_opus(id: &str) -> Value {
     claude_adaptive("Claude Opus 5.5", id)
 }
 
-fn gpt_6_1_sol() -> Value {
+fn gpt_6_2_sol() -> Value {
     json!({
-        "name": "GPT-6.1 Sol",
+        "name": "GPT-6.2 Sol",
         "reasoning": true,
         "input": ["text", "image"],
         "contextWindow": 272_000,
         "maxTokens": 128_000,
-        "id": "gpt-6.1-sol",
+        "id": "gpt-6.2-sol",
         "thinkingLevelMap": {},
     })
 }
@@ -284,7 +284,7 @@ fn openai_gpt_settings(name: &str, base_url: &str) -> Value {
         "baseUrl": base_url,
         "api": "openai-completions",
         "apiKey": "",
-        "models": [gpt_6_1_sol()],
+        "models": [gpt_6_2_sol()],
     })
 }
 

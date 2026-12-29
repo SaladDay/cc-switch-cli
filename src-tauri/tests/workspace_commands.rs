@@ -1,7 +1,7 @@
 use cc_switch_lib::commands::workspace::{
     delete_daily_memory_file, list_daily_memory_files, open_workspace_directory,
     read_daily_memory_file, read_workspace_file, search_daily_memory_files,
-    write_daily_memory_file, write_workspace_file,
+    workspace_files_exist_map, write_daily_memory_file, write_workspace_file, ALLOWED_FILES,
 };
 use serde_json::Value;
 
@@ -562,4 +562,46 @@ fn daily_memory_search_handles_utf8_boundary_snippets() {
     assert_eq!(results.len(), 1, "utf-8 content should be searchable");
     assert!(results[0].snippet.contains("关键字"));
     assert!(results[0].snippet.contains("🙂"));
+}
+
+#[test]
+fn daily_memory_list_truncates_large_ascii_and_multibyte_files_to_120_chars() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+
+    let ascii_content = "a".repeat(8192);
+    let cjk_emoji_content = "中🙂文".repeat(200);
+    write_daily_memory_file("2026-03-21.md".to_string(), ascii_content).expect("write ascii");
+    write_daily_memory_file("2026-03-20.md".to_string(), cjk_emoji_content).expect("write utf8");
+
+    let files = list_daily_memory_files().expect("list should succeed");
+    assert_eq!(files.len(), 2);
+
+    assert_eq!(files[0].filename, "2026-03-21.md");
+    assert_eq!(files[0].size_bytes, 8192);
+    assert_eq!(files[0].preview, format!("{}...", "a".repeat(120)));
+
+    assert_eq!(files[1].filename, "2026-03-20.md");
+    assert_eq!(files[1].preview, format!("{}...", "中🙂文".repeat(40)));
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_files_exist_map_ignores_symlinks_and_handles_missing_root() {
+    let _guard = lock_test_mutex();
+    reset_test_fs();
+
+    let missing = workspace_files_exist_map().expect("missing workspace dir should not fail");
+    assert_eq!(missing.len(), ALLOWED_FILES.len());
+    assert!(missing.values().all(|exists| !exists));
+
+    write_workspace_file("AGENTS.md".to_string(), "hello".to_string()).expect("write AGENTS.md");
+    let outside = ensure_test_home().join("outside.md");
+    std::fs::write(&outside, "secret").expect("write outside");
+    symlink_file(&outside, &workspace_dir().join("SOUL.md"));
+
+    let present = workspace_files_exist_map().expect("present workspace dir should succeed");
+    assert_eq!(present.get("AGENTS.md").copied(), Some(true));
+    assert_eq!(present.get("SOUL.md").copied(), Some(false));
+    assert_eq!(present.get("USER.md").copied(), Some(false));
 }

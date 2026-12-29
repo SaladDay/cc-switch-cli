@@ -489,3 +489,33 @@ async fn codex_chat_buffered_error_converts_non_json_body_to_responses_error() {
     assert_eq!(body["error"]["message"], "upstream unavailable");
     assert_eq!(body["error"]["type"], "upstream_error");
 }
+
+#[tokio::test]
+async fn buffered_claude_response_model_rewrite_preserves_upstream_body_bytes_for_logging() {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(
+        reqwest::header::CONTENT_LENGTH,
+        HeaderValue::from_static("123"),
+    );
+
+    let prepared = build_buffered_passthrough_response(
+        reqwest::StatusCode::OK,
+        &headers,
+        Bytes::from_static(br#"{"id":"msg_1","model":"grok-4.5-build-free","content":[]}"#),
+    )
+    .expect("build passthrough response")
+    .with_claude_response_model_rewrite(reqwest::StatusCode::OK, Some("claude-fable-5"));
+
+    assert!(!prepared
+        .response
+        .headers()
+        .contains_key(reqwest::header::CONTENT_LENGTH));
+    let log_json: serde_json::Value =
+        serde_json::from_slice(prepared.body_bytes.as_ref().unwrap()).unwrap();
+    assert_eq!(log_json["model"], "grok-4.5-build-free");
+
+    let client_json: serde_json::Value =
+        serde_json::from_slice(&buffered_body(prepared.response).await).unwrap();
+    assert_eq!(client_json["model"], "claude-fable-5");
+}

@@ -7,8 +7,8 @@ pub(crate) const CLAUDE_SONNET_NAME: &str = "Claude Sonnet 5.5";
 pub(crate) const CLAUDE_HAIKU_MODEL: &str = "claude-haiku-5-5";
 pub(crate) const CLAUDE_HAIKU_NAME: &str = "Claude Haiku 5.5";
 
-pub(crate) const CODEX_DEFAULT_MODEL: &str = "gpt-6.1-sol";
-pub(crate) const CODEX_DEFAULT_MODEL_NAME: &str = "GPT-6.1 Sol";
+pub(crate) const CODEX_DEFAULT_MODEL: &str = "gpt-6.2-sol";
+pub(crate) const CODEX_DEFAULT_MODEL_NAME: &str = "GPT-6.2 Sol";
 pub(crate) const CODEX_OAUTH_FAST_MODEL: &str = "gpt-6-luna";
 // Codex 订阅后端把 GPT 系窗口封在 272K（超过 272K 输入按 2 倍计价），
 // 与上游 cc-switch 的 GPT_CONTEXT_WINDOW_CAP 保持同值。
@@ -226,7 +226,7 @@ mod tests {
         assert_eq!(CLAUDE_OPUS_MODEL, "claude-opus-5-5");
         assert_eq!(CLAUDE_SONNET_MODEL, "claude-sonnet-5-5");
         assert_eq!(CLAUDE_HAIKU_MODEL, "claude-haiku-5-5");
-        assert_eq!(CODEX_DEFAULT_MODEL, "gpt-6.1-sol");
+        assert_eq!(CODEX_DEFAULT_MODEL, "gpt-6.2-sol");
         assert_eq!(CODEX_OAUTH_FAST_MODEL, "gpt-6-luna");
         assert_eq!(GEMINI_DEFAULT_MODEL, "gemini-3.8-flash");
     }

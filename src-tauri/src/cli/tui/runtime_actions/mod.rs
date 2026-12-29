@@ -12,6 +12,7 @@ use super::runtime_systems::{
 };
 use super::terminal::{ClipboardCopyOutcome, TuiTerminal};
 
+mod agy_temp_launch;
 mod claude_temp_launch;
 mod codex_temp_launch;
 mod config;
@@ -91,6 +92,29 @@ fn normalize_route_for_app(app_type: &AppType, route: &super::route::Route) -> s
             | super::route::Route::Settings
             | super::route::Route::SettingsProxy
             | super::route::Route::SettingsManagedAccounts => route.clone(),
+            _ => super::route::Route::Main,
+        },
+        AppType::Agy => match route {
+            super::route::Route::Main
+            | super::route::Route::Providers
+            | super::route::Route::Usage
+            | super::route::Route::UsageLogs
+            | super::route::Route::UsageLogDetail { .. }
+            | super::route::Route::Pricing
+            | super::route::Route::Sessions
+            | super::route::Route::Mcp
+            | super::route::Route::Prompts
+            | super::route::Route::Skills
+            | super::route::Route::SkillsDiscover
+            | super::route::Route::SkillsRepos
+            | super::route::Route::SkillDetail { .. }
+            | super::route::Route::Config
+            | super::route::Route::ConfigCloudSync
+            | super::route::Route::ConfigWebDav
+            | super::route::Route::ConfigS3
+            | super::route::Route::Settings
+            | super::route::Route::SettingsProxy
+            | super::route::Route::SettingsOutboundProxy => route.clone(),
             _ => super::route::Route::Main,
         },
         _ => match route {
@@ -918,6 +942,7 @@ pub(crate) fn handle_action(
         Action::ProviderLaunchTemporary { id } => match ctx.app.app_type {
             AppType::Claude => claude_temp_launch::launch(&mut ctx, id),
             AppType::Codex => codex_temp_launch::launch(&mut ctx, id),
+            AppType::Agy => agy_temp_launch::launch(&mut ctx, id),
             _ => Ok(()),
         },
         Action::ProviderStreamCheck { id } => providers::stream_check(&mut ctx, id),
@@ -1101,6 +1126,7 @@ pub(crate) fn handle_action(
         }
         Action::SetOpenClawConfigDir { path } => settings::set_openclaw_config_dir(&mut ctx, path),
         Action::SetPiConfigDir { path } => settings::set_pi_config_dir(&mut ctx, path),
+        Action::SetAgyConfigDir { path } => settings::set_agy_config_dir(&mut ctx, path),
         Action::SetPreferredEditor { command } => settings::set_preferred_editor(&mut ctx, command),
         Action::SetManagedProxyForCurrentApp { app_type, enabled } => queue_managed_proxy_action(
             ctx.app,
@@ -1881,6 +1907,7 @@ mod tests {
             hermes: false,
             openclaw: true,
             pi: false,
+            agy: false,
         })
         .expect("save initial visible apps");
 
@@ -1892,6 +1919,7 @@ mod tests {
             hermes: false,
             openclaw: false,
             pi: false,
+            agy: false,
         };
         let mut app = App::new(Some(AppType::OpenClaw));
         app.route = Route::ConfigOpenClawTools;
@@ -1953,6 +1981,7 @@ mod tests {
             hermes: false,
             openclaw: true,
             pi: false,
+            agy: false,
         };
         crate::settings::set_visible_apps(initial_visible_apps.clone())
             .expect("save initial visible apps");
@@ -1976,6 +2005,7 @@ mod tests {
                     hermes: false,
                     openclaw: false,
                     pi: false,
+                    agy: false,
                 },
             },
         )
@@ -2005,6 +2035,7 @@ mod tests {
             hermes: false,
             openclaw: true,
             pi: false,
+            agy: false,
         })
         .expect("save initial visible apps");
         write_invalid_legacy_config(temp_home.path());
@@ -2017,6 +2048,7 @@ mod tests {
             hermes: false,
             openclaw: false,
             pi: false,
+            agy: false,
         };
         let mut app = App::new(Some(AppType::Claude));
         let mut data = UiData::default();
@@ -2055,6 +2087,7 @@ mod tests {
             hermes: false,
             openclaw: true,
             pi: false,
+            agy: false,
         };
         crate::settings::set_visible_apps(initial_visible_apps.clone())
             .expect("save initial visible apps");
@@ -2075,6 +2108,7 @@ mod tests {
                     hermes: false,
                     openclaw: false,
                     pi: false,
+                    agy: false,
                 },
             },
         )
@@ -2105,6 +2139,7 @@ mod tests {
             hermes: false,
             openclaw: false,
             pi: false,
+            agy: false,
         };
         settings.visible_apps_settings.mode = crate::settings::VisibleAppsMode::Auto;
         settings.visible_apps_settings.auto_prompt_decided = true;
@@ -2118,6 +2153,7 @@ mod tests {
             hermes: false,
             openclaw: false,
             pi: false,
+            agy: false,
         };
         let mut app = App::new(Some(AppType::Claude));
         let mut data = UiData::default();
@@ -2165,6 +2201,7 @@ mod tests {
             hermes: false,
             openclaw: true,
             pi: false,
+            agy: false,
         };
         let mut settings = crate::settings::get_settings();
         settings.visible_apps = initial_visible_apps.clone();
@@ -2192,6 +2229,7 @@ mod tests {
                     hermes: false,
                     openclaw: false,
                     pi: false,
+                    agy: false,
                 },
                 selected: 5,
             },

@@ -5,7 +5,7 @@ use rusqlite::{params_from_iter, Connection};
 
 use crate::error::AppError;
 use crate::services::sql_helpers::fresh_input_sql;
-use crate::services::usage_stats::effective_usage_log_filter;
+use crate::services::usage_stats::effective_usage_log_filter_for_scope;
 use crate::session_manager::SessionUsageSummary;
 
 use super::{QueryControl, SessionCostIdentity};
@@ -96,7 +96,7 @@ fn query_aggregates(
     identities: &[SessionCostIdentity],
     control: &QueryControl,
 ) -> Result<Vec<Aggregate>, AppError> {
-    let query = build_aggregate_query(identities);
+    let query = build_aggregate_query(conn, identities);
     if query.values.is_empty() {
         return Ok(Vec::new());
     }
@@ -135,7 +135,7 @@ fn query_aggregates(
     Ok(aggregates)
 }
 
-fn build_aggregate_query(identities: &[SessionCostIdentity]) -> AggregateQuery {
+fn build_aggregate_query(conn: &Connection, identities: &[SessionCostIdentity]) -> AggregateQuery {
     let mut wanted = Vec::<(String, String, String)>::new();
     let mut seen = HashSet::new();
     for identity in identities {
@@ -169,11 +169,18 @@ fn build_aggregate_query(identities: &[SessionCostIdentity]) -> AggregateQuery {
         };
     }
 
+    let scope_app = {
+        let mut iter = wanted
+            .iter()
+            .map(|(provider_id, _, _)| provider_id.as_str());
+        iter.next()
+            .filter(|first| iter.all(|other| other == *first))
+    };
     let values_sql = std::iter::repeat_n("(?, ?, ?)", wanted.len())
         .collect::<Vec<_>>()
         .join(", ");
     let fresh_input = fresh_input_sql("l");
-    let effective_filter = effective_usage_log_filter("l");
+    let effective_filter = effective_usage_log_filter_for_scope(conn, "l", scope_app, None);
     let row_tokens = format!(
         "({fresh_input} + l.output_tokens + l.cache_read_tokens + l.cache_creation_tokens)"
     );
@@ -258,7 +265,7 @@ pub(super) fn explain_main_query_plan(
     conn: &Connection,
     identities: &[SessionCostIdentity],
 ) -> Result<Vec<String>, AppError> {
-    let query = build_aggregate_query(identities);
+    let query = build_aggregate_query(conn, identities);
     if query.values.is_empty() {
         return Ok(Vec::new());
     }

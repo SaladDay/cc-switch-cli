@@ -8,32 +8,55 @@ pub fn filter_private_params(body: Value) -> Value {
 
 pub fn filter_private_params_with_whitelist(body: Value, whitelist: &[String]) -> Value {
     let whitelist_set: HashSet<&str> = whitelist.iter().map(|item| item.as_str()).collect();
-    filter_recursive_with_whitelist(body, &mut Vec::new(), &mut Vec::new(), &whitelist_set)
+    filter_recursive_with_whitelist(body, FilterScope::Normal, &mut Vec::new(), &whitelist_set)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterScope {
+    Normal,
+    SchemaNameMap,
+    UserData,
 }
 
 fn filter_recursive_with_whitelist(
     value: Value,
-    path: &mut Vec<String>,
+    scope: FilterScope,
     removed_keys: &mut Vec<String>,
     whitelist: &HashSet<&str>,
 ) -> Value {
+    if scope == FilterScope::UserData {
+        return value;
+    }
     match value {
         Value::Object(map) => {
-            let is_schema_name_map = path.last().is_some_and(|key| matches_schema_name_map(key));
+            let is_tool_use = map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.ends_with("tool_use"));
+            let has_name = map.contains_key("name");
             let filtered = map
                 .into_iter()
                 .filter_map(|(key, value)| {
                     if key.starts_with('_')
                         && !whitelist.contains(key.as_str())
-                        && !is_schema_name_map
+                        && scope != FilterScope::SchemaNameMap
                     {
                         removed_keys.push(key);
                         None
                     } else {
-                        path.push(key.clone());
-                        let filtered_value =
-                            filter_recursive_with_whitelist(value, path, removed_keys, whitelist);
-                        path.pop();
+                        let child_scope = if matches_schema_name_map(&key) {
+                            FilterScope::SchemaNameMap
+                        } else if is_tool_argument_key(&key, is_tool_use, has_name) {
+                            FilterScope::UserData
+                        } else {
+                            FilterScope::Normal
+                        };
+                        let filtered_value = filter_recursive_with_whitelist(
+                            value,
+                            child_scope,
+                            removed_keys,
+                            whitelist,
+                        );
                         Some((key, filtered_value))
                     }
                 })
@@ -49,10 +72,18 @@ fn filter_recursive_with_whitelist(
         Value::Array(values) => Value::Array(
             values
                 .into_iter()
-                .map(|value| filter_recursive_with_whitelist(value, path, removed_keys, whitelist))
+                .map(|value| filter_recursive_with_whitelist(value, scope, removed_keys, whitelist))
                 .collect(),
         ),
         other => other,
+    }
+}
+
+fn is_tool_argument_key(key: &str, is_tool_use: bool, has_name: bool) -> bool {
+    match key {
+        "input" => is_tool_use,
+        "args" | "arguments" => has_name,
+        _ => false,
     }
 }
 
@@ -138,5 +169,54 @@ mod tests {
         assert!(schema["properties"]["_id"].get("_private_note").is_none());
         assert!(schema["$defs"]["_ref"].get("_private_note").is_none());
         assert!(schema.get("_internal_schema_note").is_none());
+    }
+
+    #[test]
+    fn test_tool_call_arguments_keep_underscore_keys() {
+        let input = json!({
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "t1",
+                            "name": "mcp__db__find",
+                            "input": {"_id": "abc", "__typename": "User", "limit": 10}
+                        },
+                        {
+                            "type": "server_tool_use",
+                            "id": "s1",
+                            "name": "web_search",
+                            "input": {"_query_id": "q1", "query": "x"}
+                        },
+                        {"type": "text", "text": "hi", "_internal_note": "remove"}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}
+                    ]
+                }
+            ],
+            "contents": [{"parts": [{"functionCall": {"name": "f", "args": {"_id": "g"}}}]}]
+        });
+
+        let output = filter_private_params(input);
+        let tool = &output["messages"][0]["content"][0];
+        assert_eq!(tool["input"]["_id"], "abc");
+        assert_eq!(tool["input"]["__typename"], "User");
+        assert_eq!(tool["input"]["limit"], 10);
+        let server_tool = &output["messages"][0]["content"][1];
+        assert_eq!(server_tool["input"]["_query_id"], "q1");
+        assert_eq!(server_tool["input"]["query"], "x");
+        assert!(output["messages"][0]["content"][2]
+            .get("_internal_note")
+            .is_none());
+        assert_eq!(
+            output["contents"][0]["parts"][0]["functionCall"]["args"]["_id"],
+            "g"
+        );
     }
 }

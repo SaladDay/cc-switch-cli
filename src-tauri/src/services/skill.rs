@@ -640,6 +640,7 @@ impl SkillService {
             AppType::OpenCode,
             AppType::Hermes,
             AppType::Pi,
+            AppType::Agy,
         ]
         .into_iter()
     }
@@ -724,6 +725,7 @@ impl SkillService {
             AppType::Hermes => crate::hermes_config::get_hermes_dir().join("skills"),
             AppType::OpenClaw => crate::openclaw_config::get_openclaw_dir().join("skills"),
             AppType::Pi => crate::pi_config::get_pi_agent_dir()?.join("skills"),
+            AppType::Agy => crate::agy_config::customizations_dir().join("skills"),
         })
     }
 
@@ -827,11 +829,20 @@ impl SkillService {
         Self::load_index_from_db(&db)
     }
 
-    pub(crate) fn load_index_after_migration() -> Result<SkillsIndex, AppError> {
-        let mut index = Self::load_index()?;
+    pub(crate) fn load_index_after_migration_with_db(
+        db: &Database,
+    ) -> Result<SkillsIndex, AppError> {
+        let mut index = {
+            let _state_guard = skill_state_write_guard();
+            let _ = db.init_default_skill_repos();
+            Self::load_index_from_db(db)?
+        };
+        if !index.ssot_migration_pending {
+            return Ok(index);
+        }
         Self::migrate_ssot_if_pending(&mut index)?;
         let _state_guard = skill_state_read_guard();
-        Self::load_index_unlocked()
+        Self::load_index_from_db(db)
     }
 
     pub(crate) fn load_index_from_database(db: &Database) -> Result<SkillsIndex, AppError> {
@@ -1288,6 +1299,9 @@ impl SkillService {
                 }
 
                 if Self::is_symlink(&dest) {
+                    if fs::read_link(&dest).ok().as_deref() == Some(source.as_path()) {
+                        return Ok(());
+                    }
                     Self::remove_path(&dest)?;
                 }
 
@@ -1304,6 +1318,11 @@ impl SkillService {
                 }
             }
             SyncMethod::Symlink => {
+                if Self::is_symlink(&dest)
+                    && fs::read_link(&dest).ok().as_deref() == Some(source.as_path())
+                {
+                    return Ok(());
+                }
                 if dest.exists() || Self::is_symlink(&dest) {
                     Self::remove_path(&dest)?;
                 }
@@ -1631,12 +1650,10 @@ impl SkillService {
         Ok(())
     }
 
-    /// Best-effort sync for live-flow triggers (provider switch etc).
-    pub fn sync_all_enabled_best_effort() -> Result<(), AppError> {
-        let mut index = Self::load_index()?;
-        let _ = Self::migrate_ssot_if_pending(&mut index);
+    /// Best-effort sync for live-flow triggers using an already-open DB handle.
+    pub fn sync_all_enabled_best_effort_with_db(db: &Database) -> Result<(), AppError> {
+        let index = Self::load_index_after_migration_with_db(db)?;
         let _state_guard = skill_state_read_guard();
-        let index = Self::load_index_unlocked()?;
         for app in Self::supported_skill_apps() {
             if let Err(e) = Self::sync_to_app_unlocked(&index, &app) {
                 log::warn!("同步 Skill 到 {app:?} 失败: {e}");
@@ -1645,11 +1662,16 @@ impl SkillService {
         Ok(())
     }
 
+    /// Best-effort sync for live-flow triggers (provider switch etc).
+    pub fn sync_all_enabled_best_effort() -> Result<(), AppError> {
+        let db = Database::init()?;
+        Self::sync_all_enabled_best_effort_with_db(&db)
+    }
+
     pub fn sync_all_enabled(app: Option<&AppType>) -> Result<(), AppError> {
-        let mut index = Self::load_index()?;
-        let _ = Self::migrate_ssot_if_pending(&mut index)?;
+        let db = Database::init()?;
+        let index = Self::load_index_after_migration_with_db(&db)?;
         let _state_guard = skill_state_read_guard();
-        let index = Self::load_index_unlocked()?;
 
         match app {
             Some(app) => Self::sync_to_app_unlocked(&index, app)?,
@@ -5099,6 +5121,84 @@ mod tests {
         assert_eq!(
             SkillService::repos_fingerprint(&repos),
             "a/repo@dev|b/repo@main"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(home_settings)]
+    fn load_index_after_migration_with_db_reuses_open_db_when_migration_not_pending() {
+        let temp = tempfile::tempdir().expect("create isolated home");
+        let _env = crate::test_support::TestEnvGuard::isolated(temp.path());
+        let db = crate::database::Database::init().expect("init db");
+        let skill = crate::services::skill::InstalledSkill {
+            id: "local:demo".to_string(),
+            name: "Demo".to_string(),
+            description: None,
+            directory: "demo".to_string(),
+            repo_owner: None,
+            repo_name: None,
+            repo_branch: None,
+            readme_url: None,
+            apps: SkillApps::only(&AppType::Claude),
+            installed_at: 1,
+            content_hash: None,
+            updated_at: 0,
+        };
+        db.save_skill(&skill).expect("save skill");
+        db.set_setting("skills_ssot_migration_pending", "false")
+            .expect("clear pending flag");
+
+        let index =
+            SkillService::load_index_after_migration_with_db(&db).expect("load index from db");
+        assert!(!index.ssot_migration_pending);
+        assert!(index.skills.contains_key("demo"));
+        assert!(!index.repos.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(home_settings)]
+    fn sync_to_app_dir_preserves_existing_matching_symlink_and_reuses_db() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().expect("create isolated home");
+        let _env = crate::test_support::TestEnvGuard::isolated(temp.path());
+        let db = crate::database::Database::init().expect("init db");
+        let ssot_skill = SkillService::get_ssot_dir()
+            .expect("ssot dir")
+            .join("demo-skill");
+        fs::create_dir_all(&ssot_skill).expect("create ssot skill");
+        fs::write(ssot_skill.join("SKILL.md"), "name: demo\n").expect("write skill");
+
+        let skill = crate::services::skill::InstalledSkill {
+            id: "local:demo-skill".to_string(),
+            name: "Demo Skill".to_string(),
+            description: None,
+            directory: "demo-skill".to_string(),
+            repo_owner: None,
+            repo_name: None,
+            repo_branch: None,
+            readme_url: None,
+            apps: SkillApps::only(&AppType::Claude),
+            installed_at: 1,
+            content_hash: None,
+            updated_at: 0,
+        };
+        db.save_skill(&skill).expect("save skill");
+        db.set_setting("skills_ssot_migration_pending", "false")
+            .expect("clear pending flag");
+
+        SkillService::sync_all_enabled_best_effort_with_db(&db).expect("first sync");
+        let dest = SkillService::get_app_skills_dir(&AppType::Claude)
+            .expect("claude skills dir")
+            .join("demo-skill");
+        let first_ino = fs::symlink_metadata(&dest).expect("symlink meta").ino();
+
+        SkillService::sync_all_enabled_best_effort_with_db(&db).expect("second sync");
+        let second_ino = fs::symlink_metadata(&dest).expect("symlink meta 2").ino();
+        assert_eq!(
+            first_ino, second_ino,
+            "matching symlink must not be recreated"
         );
     }
 }

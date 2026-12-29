@@ -185,6 +185,10 @@ pub fn set_mcp_servers_map(
         out.insert(id.clone(), Value::Object(obj));
     }
 
+    if path.exists() && root.get("mcpServers").and_then(|v| v.as_object()) == Some(&out) {
+        return Ok(());
+    }
+
     {
         let obj = root
             .as_object_mut()

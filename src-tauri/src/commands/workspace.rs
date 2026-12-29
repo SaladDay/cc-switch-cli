@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -23,6 +25,7 @@ pub const ALLOWED_FILES: &[&str] = &[
 ];
 
 const PREVIEW_CHAR_LIMIT: usize = 120;
+const PREVIEW_READ_BYTES: usize = PREVIEW_CHAR_LIMIT * 4 + 32;
 const SNIPPET_CONTEXT_CHARS: usize = 40;
 
 #[doc(hidden)]
@@ -88,6 +91,46 @@ pub fn workspace_file_exists(filename: String) -> Result<bool, String> {
     Ok(path.exists())
 }
 
+pub fn workspace_files_exist_map() -> Result<HashMap<String, bool>, String> {
+    ensure_workspace_root_safe()?;
+
+    let dir = workspace_dir();
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Ok(ALLOWED_FILES
+                .iter()
+                .map(|filename| ((*filename).to_string(), false))
+                .collect());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ALLOWED_FILES
+                .iter()
+                .map(|filename| ((*filename).to_string(), false))
+                .collect());
+        }
+        Err(_) => {}
+    }
+
+    let mut exists_map = HashMap::with_capacity(ALLOWED_FILES.len());
+    for filename in ALLOWED_FILES {
+        let path = dir.join(filename);
+        let exists = match fs::symlink_metadata(&path) {
+            Ok(meta) => !meta.file_type().is_symlink(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(format!(
+                    "Failed to inspect file metadata {}: {error}",
+                    path.display()
+                ));
+            }
+        };
+        exists_map.insert((*filename).to_string(), exists);
+    }
+
+    Ok(exists_map)
+}
+
 pub fn write_workspace_file(filename: String, content: String) -> Result<(), String> {
     validate_workspace_filename(&filename)?;
     ensure_workspace_root_safe()?;
@@ -125,23 +168,9 @@ fn open_workspace_directory_core(subdir: &str) -> Result<bool, String> {
 }
 
 pub fn list_daily_memory_files() -> Result<Vec<DailyMemoryFileInfo>, String> {
-    let mut entries = read_daily_memory_entries()?;
-    entries.sort_by(|left, right| right.filename.cmp(&left.filename));
-
-    Ok(entries
-        .into_iter()
-        .map(|entry| DailyMemoryFileInfo {
-            date: daily_memory_date(&entry.filename),
-            filename: entry.filename,
-            size_bytes: entry.size_bytes,
-            modified_at: entry.modified_at,
-            preview: entry
-                .content
-                .as_deref()
-                .map(preview_text)
-                .unwrap_or_default(),
-        })
-        .collect())
+    let mut infos = read_daily_memory_infos_for_listing()?;
+    infos.sort_by(|left, right| right.filename.cmp(&left.filename));
+    Ok(infos)
 }
 
 pub fn read_daily_memory_file(filename: String) -> Result<Option<String>, String> {
@@ -272,7 +301,31 @@ fn daily_memory_filename_regex() -> &'static Regex {
     REGEX.get_or_init(|| Regex::new(r"^\d{4}-\d{2}-\d{2}\.md$").expect("valid regex"))
 }
 
+fn read_daily_memory_infos_for_listing() -> Result<Vec<DailyMemoryFileInfo>, String> {
+    for_each_valid_daily_memory_file(|filename, path, metadata| DailyMemoryFileInfo {
+        date: daily_memory_date(&filename),
+        filename,
+        size_bytes: metadata.len(),
+        modified_at: modified_at_seconds(&metadata),
+        preview: read_daily_memory_preview(path).unwrap_or_default(),
+    })
+}
+
 fn read_daily_memory_entries() -> Result<Vec<DailyMemoryEntry>, String> {
+    for_each_valid_daily_memory_file(|filename, path, metadata| {
+        let content = fs::read_to_string(path).ok();
+        DailyMemoryEntry {
+            filename,
+            content,
+            size_bytes: metadata.len(),
+            modified_at: modified_at_seconds(&metadata),
+        }
+    })
+}
+
+fn for_each_valid_daily_memory_file<T>(
+    mut map_file: impl FnMut(String, &Path, fs::Metadata) -> T,
+) -> Result<Vec<T>, String> {
     ensure_daily_memory_root_safe()?;
 
     let dir = daily_memory_dir();
@@ -280,7 +333,7 @@ fn read_daily_memory_entries() -> Result<Vec<DailyMemoryEntry>, String> {
         return Ok(Vec::new());
     }
 
-    let mut entries = Vec::new();
+    let mut items = Vec::new();
     let read_dir = fs::read_dir(&dir).map_err(|error| {
         format!(
             "Failed to read daily memory directory {}: {error}",
@@ -314,17 +367,37 @@ fn read_daily_memory_entries() -> Result<Vec<DailyMemoryEntry>, String> {
             Ok(metadata) => metadata,
             Err(_) => continue,
         };
-        let content = fs::read_to_string(&path).ok();
 
-        entries.push(DailyMemoryEntry {
-            filename,
-            content,
-            size_bytes: metadata.len(),
-            modified_at: modified_at_seconds(&metadata),
-        });
+        items.push(map_file(filename, &path, metadata));
     }
 
-    Ok(entries)
+    Ok(items)
+}
+
+fn read_daily_memory_preview(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(PREVIEW_READ_BYTES.min(512) + 1);
+    file.take((PREVIEW_READ_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+
+    if bytes.len() <= PREVIEW_READ_BYTES {
+        return std::str::from_utf8(&bytes).ok().map(preview_text);
+    }
+
+    let truncated = &bytes[..PREVIEW_READ_BYTES];
+    let prefix = match std::str::from_utf8(truncated) {
+        Ok(text) => text,
+        Err(err) => {
+            if err.error_len().is_some() {
+                return None;
+            }
+            std::str::from_utf8(&truncated[..err.valid_up_to()]).ok()?
+        }
+    };
+
+    let end_byte = byte_index_for_char(prefix, PREVIEW_CHAR_LIMIT);
+    Some(format!("{}...", &prefix[..end_byte]))
 }
 
 fn daily_memory_date(filename: &str) -> String {

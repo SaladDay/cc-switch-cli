@@ -266,6 +266,7 @@ fn mcp_preview_value(mcp: &super::form::McpAddFormState) -> Value {
             "gemini": mcp.apps.gemini,
             "opencode": mcp.apps.opencode,
             "hermes": mcp.apps.hermes,
+            "agy": mcp.apps.agy,
         }),
     );
     Value::Object(root)
@@ -387,6 +388,7 @@ pub(crate) fn mcp_field_label_and_value(
         McpAddField::AppGemini => texts::tui_label_app_gemini().to_string(),
         McpAddField::AppOpenCode => texts::tui_label_app_opencode().to_string(),
         McpAddField::AppHermes => texts::tui_label_app_hermes().to_string(),
+        McpAddField::AppAgy => texts::tui_label_app_agy().to_string(),
     };
 
     let value = match field {
@@ -426,6 +428,13 @@ pub(crate) fn mcp_field_label_and_value(
         }
         McpAddField::AppHermes => {
             if mcp.apps.hermes {
+                format!("[{}]", texts::tui_marker_active())
+            } else {
+                "[ ]".to_string()
+            }
+        }
+        McpAddField::AppAgy => {
+            if mcp.apps.agy {
                 format!("[{}]", texts::tui_marker_active())
             } else {
                 "[ ]".to_string()
@@ -501,7 +510,8 @@ fn mcp_add_form_key_items(
                         | McpAddField::AppCodex
                         | McpAddField::AppGemini
                         | McpAddField::AppOpenCode
-                        | McpAddField::AppHermes,
+                        | McpAddField::AppHermes
+                        | McpAddField::AppAgy,
                     ) => texts::tui_key_toggle(),
                     _ => texts::tui_key_edit_mode(),
                 };
@@ -529,5 +539,18 @@ mod tests {
             .iter()
             .any(|(key, label)| { *key == "Enter" && *label == texts::tui_key_toggle() }));
         assert!(keys.iter().all(|(key, _)| *key != "Space"));
+
+        let keys_agy = mcp_add_form_key_items(FormFocus::Fields, false, Some(McpAddField::AppAgy));
+        assert!(keys_agy
+            .iter()
+            .any(|(key, label)| { *key == "Enter" && *label == texts::tui_key_toggle() }));
+
+        let mut form = crate::cli::tui::form::McpAddFormState::new();
+        form.apps.agy = true;
+        assert!(form.fields().contains(&McpAddField::AppAgy));
+        assert_eq!(
+            mcp_preview_value(&form)["apps"]["agy"],
+            serde_json::json!(true)
+        );
     }
 }

@@ -4,6 +4,11 @@ use clap::Subcommand;
 use indexmap::IndexMap;
 
 use crate::app_config::AppType;
+use crate::cli::agy_temp_launch::{
+    ensure_temp_launch_supported as ensure_agy_temp_launch_supported, exec_prepared_agy,
+    prepare_launch as prepare_agy_launch, preview_launch_with as preview_agy_launch_with,
+    resolve_agy_binary, PreparedAgyLaunch,
+};
 use crate::cli::claude_temp_launch::{
     ensure_temp_launch_supported, exec_prepared_claude, prepare_launch_from_settings_with,
     preview_launch_from_settings_with, resolve_claude_binary, PreparedClaudeLaunch,
@@ -32,6 +37,13 @@ Examples:
   cc-switch start codex demo --shared-sessions
   cc-switch start codex demo --dry-run
   cc-switch start codex demo -- --model gpt-5.4";
+
+const AGY_RESERVED_NATIVE_ARGS: &[&str] = &["--gemini_dir", "--gemini-dir"];
+const AGY_START_AFTER_LONG_HELP: &str = "\
+Examples:
+  cc-switch start agy demo
+  cc-switch start agy demo --dry-run
+  cc-switch start antigravity demo -- --model gemini-3.8-flash";
 
 #[derive(Subcommand)]
 pub enum StartCommand {
@@ -62,31 +74,69 @@ pub enum StartCommand {
         #[arg(last = true, value_name = "NATIVE_ARGS")]
         native_args: Vec<OsString>,
     },
+    /// Start Antigravity with a provider selector without switching the global current provider
+    #[command(alias = "antigravity", after_long_help = AGY_START_AFTER_LONG_HELP)]
+    Agy {
+        /// Provider selector: exact ID first, then exact Name
+        selector: String,
+        /// Preview the resolved launch without starting Antigravity
+        #[arg(long)]
+        dry_run: bool,
+        /// Native Antigravity CLI arguments to pass through after `--`
+        #[arg(last = true, value_name = "NATIVE_ARGS")]
+        native_args: Vec<OsString>,
+    },
 }
 
 pub fn execute(cmd: StartCommand) -> Result<(), AppError> {
+    execute_with_state(cmd, None)
+}
+
+pub fn execute_with_state(
+    cmd: StartCommand,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     match cmd {
         StartCommand::Claude {
             selector,
             dry_run,
             native_args,
-        } => start_claude(&selector, dry_run, &native_args),
+        } => start_claude(&selector, dry_run, &native_args, initial_state),
         StartCommand::Codex {
             selector,
             dry_run,
             shared_sessions,
             native_args,
-        } => start_codex(&selector, dry_run, shared_sessions, &native_args),
+        } => start_codex(
+            &selector,
+            dry_run,
+            shared_sessions,
+            &native_args,
+            initial_state,
+        ),
+        StartCommand::Agy {
+            selector,
+            dry_run,
+            native_args,
+        } => start_agy(&selector, dry_run, &native_args, initial_state),
     }
 }
 
-fn get_state() -> Result<AppState, AppError> {
-    AppState::try_new()
+fn resolve_state(initial_state: Option<AppState>) -> Result<AppState, AppError> {
+    match initial_state {
+        Some(state) => Ok(state),
+        None => AppState::try_new(),
+    }
 }
 
-fn start_claude(selector: &str, dry_run: bool, native_args: &[OsString]) -> Result<(), AppError> {
+fn start_claude(
+    selector: &str,
+    dry_run: bool,
+    native_args: &[OsString],
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     reject_reserved_native_args(native_args, "Claude", CLAUDE_RESERVED_NATIVE_ARGS)?;
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let providers = ProviderService::list(&state, AppType::Claude)?;
     let provider = resolve_provider_selector(&providers, selector, "Claude")?;
 
@@ -114,12 +164,14 @@ fn start_codex(
     dry_run: bool,
     shared_sessions: bool,
     native_args: &[OsString],
+    initial_state: Option<AppState>,
 ) -> Result<(), AppError> {
+    let mut initial_state = initial_state;
     start_with(
         selector,
         "Codex",
         || {
-            let state = get_state()?;
+            let state = resolve_state(initial_state.take())?;
             ProviderService::list(&state, AppType::Codex)
         },
         |provider| {
@@ -146,6 +198,34 @@ fn start_codex(
             }
             let prepared = prepare_codex_launch(provider, &std::env::temp_dir())?;
             handoff_codex_and_cleanup(&prepared, native_args)
+        },
+    )
+}
+
+fn start_agy(
+    selector: &str,
+    dry_run: bool,
+    native_args: &[OsString],
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
+    reject_reserved_native_args(native_args, "Antigravity", AGY_RESERVED_NATIVE_ARGS)?;
+    let mut initial_state = initial_state;
+    start_with(
+        selector,
+        "Antigravity",
+        || {
+            let state = resolve_state(initial_state.take())?;
+            ProviderService::list(&state, AppType::Agy)
+        },
+        |provider| {
+            ensure_agy_temp_launch_supported()?;
+            if dry_run {
+                let prepared =
+                    preview_agy_launch_with(provider, &std::env::temp_dir(), resolve_agy_binary)?;
+                return print_agy_dry_run(provider, &prepared, native_args);
+            }
+            let prepared = prepare_agy_launch(provider, &std::env::temp_dir())?;
+            handoff_agy_and_cleanup(&prepared, native_args)
         },
     )
 }
@@ -253,6 +333,20 @@ fn handoff_codex_and_cleanup(
     )
 }
 
+fn handoff_agy_and_cleanup(
+    prepared: &PreparedAgyLaunch,
+    native_args: &[OsString],
+) -> Result<(), AppError> {
+    finish_launch(
+        exec_prepared_agy(prepared, native_args),
+        prepared.cleanup_dir(),
+        "Antigravity",
+        "临时配置目录",
+        "temporary config directory",
+        "agy.temp_launch_cleanup_failed",
+    )
+}
+
 fn print_claude_dry_run(
     provider: &Provider,
     prepared: &PreparedClaudeLaunch,
@@ -317,6 +411,35 @@ fn print_codex_dry_run(
         quote_display(&prepared.cc_switch_executable.as_os_str().to_string_lossy()),
         quote_display(&prepared.provider_id),
         quote_display(&prepared.codex_home.as_os_str().to_string_lossy())
+    );
+    print_native_args(native_args);
+    print_dry_run_note()
+}
+
+fn print_agy_dry_run(
+    provider: &Provider,
+    prepared: &PreparedAgyLaunch,
+    native_args: &[OsString],
+) -> Result<(), AppError> {
+    print_dry_run_header("Antigravity", provider);
+    println!(
+        "{} {}",
+        info(crate::t!("Executable:", "可执行文件：")),
+        prepared.executable.display()
+    );
+    println!(
+        "{} {}",
+        info(crate::t!("--gemini_dir preview:", "--gemini_dir 预览：")),
+        prepared.gemini_dir.display()
+    );
+    let managed = [OsString::from(format!(
+        "--gemini_dir={}",
+        prepared.gemini_dir.to_string_lossy()
+    ))];
+    println!(
+        "{} {}",
+        info(crate::t!("Launch command:", "启动命令：")),
+        format_command_preview(&prepared.executable, &managed, native_args)
     );
     print_native_args(native_args);
     print_dry_run_note()
@@ -839,5 +962,23 @@ mod tests {
 
         assert!(err.to_string().contains("handoff failed"));
         assert!(err.to_string().contains("cleanup failed"));
+    }
+
+    #[test]
+    fn reject_reserved_native_args_blocks_agy_gemini_dir_flags() {
+        for flag in [
+            "--gemini_dir",
+            "--gemini_dir=/tmp/x",
+            "--gemini-dir",
+            "--gemini-dir=/tmp/x",
+        ] {
+            let err = reject_reserved_native_args(
+                &[OsString::from(flag)],
+                "Antigravity",
+                AGY_RESERVED_NATIVE_ARGS,
+            )
+            .expect_err("reserved gemini_dir flag must be rejected");
+            assert!(err.to_string().contains("cc-switch start antigravity"));
+        }
     }
 }

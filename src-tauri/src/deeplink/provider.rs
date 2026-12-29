@@ -68,6 +68,7 @@ pub fn import_provider_from_deeplink(
                 Some("gemini") => Some("https://ai.google.dev".to_string()),
                 Some("opencode") => Some("https://opencode.ai".to_string()),
                 Some("hermes") => Some("https://hermes.sh".to_string()),
+                Some("agy") => Some("https://antigravity.google".to_string()),
                 _ => None,
             };
         }
@@ -142,10 +143,12 @@ fn build_provider_from_request(
         AppType::OpenCode => build_opencode_settings(request),
         AppType::Hermes => build_hermes_settings(request),
         AppType::OpenClaw => build_openclaw_settings(request),
+        AppType::Agy => build_agy_settings(request),
         AppType::Pi => {
-            return Err(AppError::InvalidInput(
-                "Pi providers must be added from the Pi provider page".to_string(),
-            ));
+            return Err(AppError::InvalidInput(format!(
+                "{} providers are not supported via deeplink yet",
+                app_type.as_str()
+            )));
         }
     };
 
@@ -340,6 +343,37 @@ fn build_gemini_settings(request: &DeepLinkImportRequest) -> serde_json::Value {
     json!({ "env": env })
 }
 
+fn build_agy_settings(request: &DeepLinkImportRequest) -> serde_json::Value {
+    let mut env = serde_json::Map::new();
+    if let Some(api_key) = &request.api_key {
+        if !api_key.trim().is_empty() {
+            env.insert("GEMINI_API_KEY".to_string(), json!(api_key.trim()));
+        }
+    }
+    let endpoint = get_primary_endpoint(request);
+    if !endpoint.is_empty() {
+        env.insert("GOOGLE_GEMINI_BASE_URL".to_string(), json!(endpoint));
+    }
+    let mut gateway = serde_json::Map::new();
+    gateway.insert(
+        "wireProtocol".to_string(),
+        json!(crate::live::project::agy::WIRE_GENAI),
+    );
+    if let Some(model) = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        gateway.insert("defaultModel".to_string(), json!(model));
+        gateway.insert("models".to_string(), json!([model]));
+    }
+    json!({
+        "env": env,
+        "gateway": gateway,
+    })
+}
+
 fn build_opencode_settings(request: &DeepLinkImportRequest) -> serde_json::Value {
     let endpoint = get_primary_endpoint(request);
 
@@ -495,6 +529,7 @@ pub fn parse_and_merge_config(
         "opencode" => merge_additive_config(&mut merged, &config_value)?,
         "hermes" => merge_additive_config(&mut merged, &config_value)?,
         "openclaw" => merge_openclaw_config(&mut merged, &config_value)?,
+        "agy" => merge_agy_config(&mut merged, &config_value)?,
         "" => return Ok(merged),
         other => return Err(AppError::InvalidInput(format!("Invalid app type: {other}"))),
     }
@@ -643,6 +678,56 @@ fn merge_gemini_config(
             request.homepage = infer_homepage_from_endpoint(endpoint);
             if request.homepage.is_none() {
                 request.homepage = Some("https://ai.google.dev".to_string());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn merge_agy_config(
+    request: &mut DeepLinkImportRequest,
+    config: &serde_json::Value,
+) -> Result<(), AppError> {
+    let env = config.get("env").and_then(|v| v.as_object());
+    let gateway = config.get("gateway").and_then(|v| v.as_object());
+
+    if request.api_key.as_ref().is_none_or(|s| s.is_empty()) {
+        if let Some(api_key) = env
+            .and_then(|e| e.get("GEMINI_API_KEY"))
+            .or_else(|| gateway.and_then(|g| g.get("apiKey")))
+            .and_then(|v| v.as_str())
+        {
+            request.api_key = Some(api_key.to_string());
+        }
+    }
+
+    if request.endpoint.as_ref().is_none_or(|s| s.is_empty()) {
+        if let Some(base_url) = env
+            .and_then(|e| {
+                e.get("GOOGLE_GEMINI_BASE_URL")
+                    .or_else(|| e.get("GEMINI_BASE_URL"))
+            })
+            .or_else(|| gateway.and_then(|g| g.get("baseUrl")))
+            .and_then(|v| v.as_str())
+        {
+            request.endpoint = Some(base_url.to_string());
+        }
+    }
+
+    if request.model.is_none() {
+        request.model = gateway
+            .and_then(|g| g.get("defaultModel"))
+            .or_else(|| env.and_then(|e| e.get("GEMINI_MODEL")))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+    }
+
+    if request.homepage.as_ref().is_none_or(|s| s.is_empty()) {
+        if let Some(endpoint) = request.endpoint.as_ref().filter(|s| !s.is_empty()) {
+            request.homepage = infer_homepage_from_endpoint(endpoint);
+            if request.homepage.is_none() {
+                request.homepage = Some("https://antigravity.google".to_string());
             }
         }
     }

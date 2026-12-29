@@ -68,6 +68,7 @@ pub(crate) fn app_display_name(app_type: &AppType) -> &'static str {
         AppType::Hermes => "Hermes",
         AppType::OpenClaw => "OpenClaw",
         AppType::Pi => "Pi",
+        AppType::Agy => "Antigravity",
     }
 }
 
@@ -164,7 +165,7 @@ pub(super) fn refresh_openclaw_workspace_data(
     app: &mut App,
     data: &mut UiData,
 ) -> Result<(), AppError> {
-    *data = UiData::load(&app.app_type)?;
+    *data = data.reload_preserving_usage_pricing(&app.app_type)?;
     refresh_openclaw_daily_memory_search_results(app)?;
     app.clamp_selections(data);
     Ok(())

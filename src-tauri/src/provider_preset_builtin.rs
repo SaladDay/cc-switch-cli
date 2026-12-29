@@ -504,7 +504,7 @@ fn codex_provider_preset(preset: BuiltinProviderPresetId) -> Value {
             "https://openrouter.ai",
             "openrouter",
             "https://openrouter.ai/api/v1",
-            "openai/gpt-6.1-sol",
+            "openai/gpt-6.2-sol",
             "aggregator",
             "openrouter",
             "#6566F1",

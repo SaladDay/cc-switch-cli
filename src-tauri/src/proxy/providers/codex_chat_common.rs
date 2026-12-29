@@ -3,7 +3,8 @@ use serde_json::{json, Map, Value};
 const THINK_OPEN_TAG: &str = "<think>";
 const THINK_CLOSE_TAG: &str = "</think>";
 
-// 穷举上游可能的 reasoning 回传字段，优先级：reasoning_content > reasoning(字符串/对象) > reasoning_details。
+// 穷举上游可能的 reasoning 回传字段，优先级：reasoning_content > reasoning(字符串/对象) > reasoning_text > reasoning_details。
+// reasoning_text 是 GitHub Copilot `/chat/completions` 的思考字段（#10242）。
 // 不依赖 provider meta 的 outputFormat 声明，因此对各家 Chat 兼容接口都能兜底提取。
 pub(crate) fn extract_reasoning_field_text(value: &Value) -> Option<String> {
     for key in ["reasoning_content", "reasoning"] {
@@ -21,6 +22,12 @@ pub(crate) fn extract_reasoning_field_text(value: &Value) -> Option<String> {
                     return Some(text.to_string());
                 }
             }
+        }
+    }
+
+    if let Some(text) = value.get("reasoning_text").and_then(|v| v.as_str()) {
+        if !text.is_empty() {
+            return Some(text.to_string());
         }
     }
 
@@ -99,6 +106,43 @@ pub(crate) fn extract_reasoning_summary_text(value: &Value) -> Option<String> {
         .collect::<Vec<_>>()
         .join("\n\n");
 
+    (!text.is_empty()).then_some(text)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChatContentSegment {
+    Text(String),
+    Thinking(String),
+}
+
+pub(crate) fn chat_content_segments(content: &Value) -> Vec<ChatContentSegment> {
+    match content {
+        Value::String(text) if !text.is_empty() => vec![ChatContentSegment::Text(text.clone())],
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| match part.get("type").and_then(Value::as_str) {
+                Some("text" | "output_text") => part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| ChatContentSegment::Text(text.to_string())),
+                Some("thinking") => chat_thinking_part_text(part).map(ChatContentSegment::Thinking),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn chat_thinking_part_text(part: &Value) -> Option<String> {
+    let text = match part.get("thinking")? {
+        Value::String(text) => text.clone(),
+        Value::Array(chunks) => chunks
+            .iter()
+            .filter_map(|chunk| chunk.get("text").and_then(Value::as_str))
+            .collect(),
+        _ => return None,
+    };
     (!text.is_empty()).then_some(text)
 }
 
@@ -236,4 +280,29 @@ pub(crate) fn strip_leading_think_open_tag(text: &str) -> Option<String> {
 
 fn strip_think_answer_separator(text: &str) -> &str {
     text.trim_start_matches(['\r', '\n', '\t', ' '])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn content_segments_keep_order_of_mistral_thinking_and_text_chunks() {
+        let content = json!([
+            {"type": "thinking", "thinking": [{"type": "text", "text": "We "}, {"type": "text", "text": "add"}], "closed": true},
+            {"type": "text", "text": "391"},
+            {"type": "thinking", "thinking": "plain"},
+            {"type": "text", "text": ""},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+        ]);
+        assert_eq!(
+            chat_content_segments(&content),
+            vec![
+                ChatContentSegment::Thinking("We add".to_string()),
+                ChatContentSegment::Text("391".to_string()),
+                ChatContentSegment::Thinking("plain".to_string()),
+            ]
+        );
+    }
 }

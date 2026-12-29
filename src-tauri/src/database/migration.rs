@@ -127,8 +127,8 @@ impl Database {
                 tx.execute(
                     "INSERT OR REPLACE INTO mcp_servers (
                         id, name, server_config, description, homepage, docs, tags,
-                        enabled_claude, enabled_codex, enabled_gemini, enabled_opencode, enabled_hermes
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        enabled_claude, enabled_codex, enabled_gemini, enabled_opencode, enabled_hermes, enabled_agy
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         id,
                         server.name,
@@ -142,6 +142,7 @@ impl Database {
                         server.apps.gemini,
                         server.apps.opencode,
                         server.apps.hermes,
+                        server.apps.agy,
                     ],
                 )
                 .map_err(|e| AppError::Database(format!("Migrate mcp server failed: {e}")))?;
@@ -187,6 +188,7 @@ impl Database {
         migrate_app_prompts(&config.prompts.gemini.prompts, "gemini")?;
         migrate_app_prompts(&config.prompts.opencode.prompts, "opencode")?;
         migrate_app_prompts(&config.prompts.openclaw.prompts, "openclaw")?;
+        migrate_app_prompts(&config.prompts.agy.prompts, "agy")?;
 
         Ok(())
     }

@@ -20,17 +20,17 @@ pub(crate) const API88: SponsorProviderPreset = SponsorProviderPreset {
     id: "88api",
     provider_name: "88API",
     chip_label: "* 88API",
-    website_url: "https://88api.ai",
-    register_url: "https://88api.ai/sign-up?aff=TeNl",
+    website_url: "https://88api.net",
+    register_url: "https://88api.net/sign-up?aff=TeNl",
     promo_code: "",
     partner_promotion_key: "88api",
     claude_api_key_field: ClaudeApiKeyField::AuthToken,
-    claude_base_url: "https://api.88api.ai",
-    codex_base_url: "https://api.88api.ai/v1",
-    gemini_base_url: "https://api.88api.ai",
-    opencode_base_url: "https://api.88api.ai/v1",
-    openclaw_base_url: "https://api.88api.ai",
-    hermes_base_url: "https://api.88api.ai",
+    claude_base_url: "https://api.88api.net",
+    codex_base_url: "https://api.88api.net/v1",
+    gemini_base_url: "https://api.88api.net",
+    opencode_base_url: "https://api.88api.net/v1",
+    openclaw_base_url: "https://api.88api.net",
+    hermes_base_url: "https://api.88api.net",
 };
 
 // Protocol endpoints: https://docs.apimart.ai/cn
@@ -298,7 +298,7 @@ pub(crate) fn sponsor_provider_presets_for_app(
     match app_type {
         AppType::Claude => &CLAUDE_SPONSOR_PRESETS,
         AppType::Codex => &CODEX_SPONSOR_PRESETS,
-        AppType::Gemini => &GEMINI_SPONSOR_PRESETS,
+        AppType::Gemini | AppType::Agy => &GEMINI_SPONSOR_PRESETS,
         AppType::OpenCode | AppType::Hermes | AppType::OpenClaw => &ADDITIVE_SPONSOR_PRESETS,
         AppType::Pi => &[],
     }
@@ -422,6 +422,65 @@ mod tests {
                     .map(|preset| preset.id),
                 Some("88api"),
                 "88API should be the first sponsor preset for {app_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn apimart_is_second_sponsor_and_patewayai_precedes_fenno_with_verified_endpoints() {
+        assert_eq!(SPONSOR_PROVIDER_PRESETS[1].id, "apimart");
+        for app_type in [
+            AppType::Claude,
+            AppType::Codex,
+            AppType::Gemini,
+            AppType::OpenCode,
+            AppType::Hermes,
+            AppType::OpenClaw,
+        ] {
+            assert_eq!(
+                sponsor_provider_presets_for_app(&app_type)
+                    .get(1)
+                    .map(|preset| preset.id),
+                Some("apimart"),
+                "APIMart should be the second sponsor preset for {app_type:?}"
+            );
+        }
+        assert_eq!(
+            APIMART.register_url,
+            "https://go.apimart.ai/gh-cc-switch-cli"
+        );
+        assert_eq!(APIMART.claude_api_key_field, ClaudeApiKeyField::ApiKey);
+        assert_eq!(APIMART.claude_base_url, "https://api.apimart.ai");
+        assert_eq!(APIMART.gemini_base_url, "https://api.apimart.ai");
+        assert_eq!(APIMART.codex_base_url, "https://api.apimart.ai/v1");
+        assert_eq!(APIMART.opencode_base_url, "https://api.apimart.ai/v1");
+        assert_eq!(APIMART.openclaw_base_url, "https://api.apimart.ai/v1");
+        assert_eq!(APIMART.hermes_base_url, "https://api.apimart.ai/v1");
+
+        for presets in [&CLAUDE_SPONSOR_PRESETS[..], &CODEX_SPONSOR_PRESETS[..]] {
+            let len = presets.len();
+            assert_eq!(presets[len - 2].id, "patewayai");
+            assert_eq!(presets[len - 1].id, "fenno");
+        }
+    }
+
+    #[test]
+    fn api88_presets_match_contract() {
+        assert_eq!(API88.register_url, "https://88api.net/sign-up?aff=TeNl");
+        assert_eq!(API88.codex_base_url, "https://api.88api.net/v1");
+        for app_type in [
+            AppType::Claude,
+            AppType::Gemini,
+            AppType::Agy,
+            AppType::OpenCode,
+            AppType::OpenClaw,
+            AppType::Hermes,
+            AppType::Pi,
+        ] {
+            let settings = api88_settings(&app_type);
+            assert!(
+                settings.is_object(),
+                "88api.json should define object settings for {app_type:?}"
             );
         }
     }

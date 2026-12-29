@@ -19,23 +19,258 @@ use crate::gemini_config::get_gemini_dir;
 use crate::proxy::usage::calculator::CostCalculator;
 use crate::proxy::usage::parser::TokenUsage;
 use crate::services::session_usage::{
-    cached_model_pricing, get_sync_state, metadata_modified_nanos, update_sync_state_conn,
+    cached_model_pricing, get_all_sync_states, metadata_modified_nanos, update_sync_state_conn,
     PricingCache, SessionSyncResult, SESSION_LOG_COMMIT_BATCH,
 };
 use crate::services::usage_stats::{has_matching_proxy_usage_log, DedupKey};
 use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
-use std::fs;
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use std::collections::HashMap;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// 从 Gemini message 中提取的 token 数据
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct GeminiTokens {
     input: u32,
     output: u32,
     cached: u32,
     thoughts: u32,
+}
+
+#[derive(Default)]
+struct OptString(Option<String>);
+
+impl<'de> Deserialize<'de> for OptString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptString;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("optional string")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptString(Some(v.to_owned())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptString(Some(v)))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptString(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptString(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct OptU32(u32);
+
+impl<'de> Deserialize<'de> for OptU32 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptU32;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("optional non-negative integer")
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OptU32(v as u32))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OptU32(u64::try_from(v).map(|n| n as u32).unwrap_or(0)))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptU32(0))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptU32(0))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptU32(0))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptU32(0))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptU32(0))
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptU32(0))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptU32(0))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct OptGeminiTokens(Option<GeminiTokens>);
+
+impl<'de> Deserialize<'de> for OptGeminiTokens {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptGeminiTokens;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("optional tokens object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut tokens = GeminiTokens::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "input" => tokens.input = map.next_value::<OptU32>()?.0,
+                        "output" => tokens.output = map.next_value::<OptU32>()?.0,
+                        "cached" => tokens.cached = map.next_value::<OptU32>()?.0,
+                        "thoughts" => tokens.thoughts = map.next_value::<OptU32>()?.0,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(OptGeminiTokens(Some(tokens)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptGeminiTokens(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptGeminiTokens(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptGeminiTokens(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptGeminiTokens(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptGeminiTokens(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptGeminiTokens(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptGeminiTokens(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptGeminiTokens(None))
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Deserialize)]
+struct NarrowGeminiMessage {
+    #[serde(rename = "type", default)]
+    kind: OptString,
+    #[serde(default)]
+    id: OptString,
+    #[serde(default)]
+    model: OptString,
+    #[serde(default)]
+    timestamp: OptString,
+    #[serde(default)]
+    tokens: Option<OptGeminiTokens>,
+}
+
+#[derive(Default)]
+struct OptGeminiMessages(Option<Vec<NarrowGeminiMessage>>);
+
+impl<'de> Deserialize<'de> for OptGeminiMessages {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptGeminiMessages;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("optional messages array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut messages = Vec::new();
+                while let Some(msg) = seq.next_element::<NarrowGeminiMessage>()? {
+                    messages.push(msg);
+                }
+                Ok(OptGeminiMessages(Some(messages)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptGeminiMessages(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptGeminiMessages(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptGeminiMessages(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptGeminiMessages(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptGeminiMessages(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptGeminiMessages(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptGeminiMessages(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptGeminiMessages(None))
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Deserialize)]
+struct NarrowGeminiSession {
+    #[serde(rename = "sessionId", default)]
+    session_id: OptString,
+    #[serde(default)]
+    messages: OptGeminiMessages,
 }
 
 /// 同步 Gemini 使用数据（从 JSON 会话日志）
@@ -57,13 +292,15 @@ pub fn sync_gemini_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
         return Ok(result);
     }
 
-    // 本次同步周期共享的定价缓存，避免每条消息重复查 model_pricing 表。
+    // 本次同步周期共享的定价缓存与全量同步状态，避免逐文件/逐条重复查库。
+    let sync_states = get_all_sync_states(db)?;
     let mut pricing_cache = PricingCache::new();
 
     crate::services::session_usage::sync_progress::add_total(files.len() as u32);
 
     for (file_path, file_mtime) in &files {
-        match sync_single_gemini_file(db, file_path, *file_mtime, &mut pricing_cache) {
+        match sync_single_gemini_file(db, file_path, *file_mtime, &sync_states, &mut pricing_cache)
+        {
             Ok((imported, skipped)) => {
                 result.imported += imported;
                 result.skipped += skipped;
@@ -154,6 +391,7 @@ fn sync_single_gemini_file(
     db: &Database,
     file_path: &Path,
     file_mtime: i64,
+    sync_states: &HashMap<String, (i64, i64)>,
     pricing_cache: &mut PricingCache,
 ) -> Result<(u32, u32), AppError> {
     let file_path_str = file_path.to_string_lossy().to_string();
@@ -167,8 +405,8 @@ fn sync_single_gemini_file(
         metadata_modified_nanos(&metadata)
     };
 
-    // 检查同步状态
-    let (last_modified, _last_offset) = get_sync_state(db, &file_path_str)?;
+    // 检查同步状态（内存哈希表查找，避免逐文件查 SQLite）
+    let (last_modified, _last_offset) = sync_states.get(&file_path_str).copied().unwrap_or((0, 0));
 
     // walk 阶段的 mtime 可能在长同步期间过期：将要跳过前重取一次新鲜 mtime 复查，
     // 关闭 walk→处理之间文件被追加的窗口。重取失败（文件可能刚被删除）按原值跳过。
@@ -183,22 +421,14 @@ fn sync_single_gemini_file(
         return Ok((0, 0));
     }
 
-    // 读取并解析整个 JSON 文件
-    let content = fs::read_to_string(file_path)
-        .map_err(|e| AppError::Config(format!("无法读取文件: {e}")))?;
-    let value: serde_json::Value = serde_json::from_str(&content)
+    // 流式读取并按窄结构体解析，跳过大体积正文/工具调用字段的分配
+    let file = File::open(file_path).map_err(|e| AppError::Config(format!("无法读取文件: {e}")))?;
+    let session: NarrowGeminiSession = serde_json::from_reader(BufReader::new(file))
         .map_err(|e| AppError::Config(format!("JSON 解析失败: {e}")))?;
 
-    // 提取顶层 sessionId
-    let session_id = value
-        .get("sessionId")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
-    // 遍历 messages 数组
-    let messages = match value.get("messages").and_then(|v| v.as_array()) {
-        Some(msgs) => msgs,
-        None => return Ok((0, 0)),
+    let session_id = session.session_id.0;
+    let Some(messages) = session.messages.0 else {
+        return Ok((0, 0));
     };
 
     let mut imported: u32 = 0;
@@ -212,19 +442,17 @@ fn sync_single_gemini_file(
         .map_err(|e| AppError::Database(format!("开启事务失败: {e}")))?;
     let mut since_commit: u32 = 0;
 
-    for msg in messages {
+    for msg in &messages {
         // 只处理 type == "gemini" 的消息
-        if msg.get("type").and_then(|t| t.as_str()) != Some("gemini") {
+        if msg.kind.0.as_deref() != Some("gemini") {
             continue;
         }
 
         // 提取 tokens 对象
-        let tokens_obj = match msg.get("tokens") {
-            Some(t) if t.is_object() => t,
-            _ => continue,
+        let Some(tokens) = msg.tokens.as_ref().and_then(|t| t.0.as_ref()) else {
+            continue;
         };
 
-        let tokens = parse_gemini_tokens(tokens_obj);
         if tokens.input == 0 && tokens.output == 0 && tokens.thoughts == 0 && tokens.cached == 0 {
             continue; // 跳过全零的空 token 消息
         }
@@ -232,12 +460,9 @@ fn sync_single_gemini_file(
         gemini_msg_count += 1;
 
         // 提取消息 ID 和模型
-        let message_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
-        let model = msg
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-        let timestamp = msg.get("timestamp").and_then(|v| v.as_str());
+        let message_id = msg.id.0.as_deref().unwrap_or("unknown");
+        let model = msg.model.0.as_deref().unwrap_or("unknown");
+        let timestamp = msg.timestamp.0.as_deref();
 
         // 生成唯一 request_id
         let session_id_str = session_id.as_deref().unwrap_or("unknown");
@@ -247,7 +472,7 @@ fn sync_single_gemini_file(
             &tx,
             pricing_cache,
             &request_id,
-            &tokens,
+            tokens,
             model,
             session_id.as_deref(),
             timestamp,
@@ -280,7 +505,8 @@ fn sync_single_gemini_file(
     Ok((imported, skipped))
 }
 
-/// 从 tokens JSON 对象中提取 token 数据
+/// 从 tokens JSON 对象中提取 token 数据（仅测试辅助保留）
+#[cfg(test)]
 fn parse_gemini_tokens(tokens: &serde_json::Value) -> GeminiTokens {
     GeminiTokens {
         input: tokens.get("input").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
@@ -741,5 +967,59 @@ mod tests {
         let should_skip =
             tokens.input == 0 && tokens.output == 0 && tokens.thoughts == 0 && tokens.cached == 0;
         assert!(!should_skip, "纯缓存命中记录不应被跳过");
+    }
+
+    #[test]
+    fn narrow_gemini_importer_ignores_large_fields_and_skips_unchanged_sync_state(
+    ) -> Result<(), AppError> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("session-narrow.json");
+        let big_text = "g".repeat(8192);
+        let payload = serde_json::json!({
+            "sessionId": "gem-sess-1",
+            "messages": [
+                {
+                    "type": "user",
+                    "id": "m0",
+                    "content": big_text
+                },
+                {
+                    "type": "gemini",
+                    "id": "m1",
+                    "model": "gemini-2.5-flash",
+                    "timestamp": "2026-07-10T03:00:00Z",
+                    "tokens": "not-an-object",
+                    "content": big_text
+                },
+                {
+                    "type": "gemini",
+                    "id": "m2",
+                    "model": "gemini-2.5-flash",
+                    "timestamp": "2026-07-10T03:00:05Z",
+                    "tokens": {
+                        "input": 100,
+                        "output": 40,
+                        "cached": "bad-type",
+                        "thoughts": 10
+                    },
+                    "thoughts": [big_text],
+                    "toolCalls": [{"name": "shell", "output": big_text}]
+                }
+            ]
+        });
+        fs::write(&path, serde_json::to_string(&payload).unwrap()).unwrap();
+
+        let db = Database::memory()?;
+        let mut pricing_cache = PricingCache::new();
+        let sync_states = get_all_sync_states(&db)?;
+        let (imported, skipped) =
+            sync_single_gemini_file(&db, &path, 0, &sync_states, &mut pricing_cache)?;
+        assert_eq!((imported, skipped), (1, 0));
+
+        let sync_states = get_all_sync_states(&db)?;
+        let (imported_again, skipped_again) =
+            sync_single_gemini_file(&db, &path, 0, &sync_states, &mut pricing_cache)?;
+        assert_eq!((imported_again, skipped_again), (0, 0));
+        Ok(())
     }
 }

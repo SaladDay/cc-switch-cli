@@ -95,9 +95,6 @@ pub enum CodexOAuthError {
     #[error("等待用户授权中")]
     AuthorizationPending,
 
-    #[error("用户拒绝授权")]
-    AccessDenied,
-
     #[error("Device Code 已过期")]
     ExpiredToken,
 
@@ -1314,16 +1311,6 @@ impl CodexOAuthManager {
         Ok(cached)
     }
 
-    /// 获取默认账号的有效 token
-    pub async fn get_valid_token(&self) -> Result<String, CodexOAuthError> {
-        match self.resolve_default_account_id().await {
-            Some(id) => self.get_valid_token_for_account(&id).await,
-            None => Err(CodexOAuthError::AccountNotFound(
-                "无可用的 ChatGPT 账号".to_string(),
-            )),
-        }
-    }
-
     /// 获取默认账号 ID（热路径使用，避免克隆整个账号 HashMap）
     pub async fn default_account_id(&self) -> Option<String> {
         self.resolve_default_account_id().await
@@ -1486,6 +1473,7 @@ impl CodexOAuthManager {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn is_authenticated(&self) -> bool {
         let accounts = self.accounts.read().await;
         !accounts.is_empty()
@@ -1581,40 +1569,12 @@ impl CodexOAuthManager {
     }
 
     #[cfg(test)]
-    pub(crate) async fn test_cache_access_token(&self, account_id: &str, token: &str) {
-        assert!(self.accounts.read().await.contains_key(account_id));
-        let now = chrono::Utc::now().timestamp_millis();
-        self.access_tokens.write().await.insert(
-            account_id.to_string(),
-            CachedAccessToken {
-                token: token.to_string(),
-                expires_at_ms: now + 3_600_000,
-                obtained_at_ms: now,
-            },
-        );
-    }
-
-    #[cfg(test)]
     pub(crate) async fn test_refresh_token_for_account(&self, account_id: &str) -> Option<String> {
         self.accounts
             .read()
             .await
             .get(account_id)
             .map(|account| account.refresh_token.clone())
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn test_set_token_updated_at_ms(
-        &self,
-        account_id: &str,
-        token_updated_at_ms: i64,
-    ) {
-        self.accounts
-            .write()
-            .await
-            .get_mut(account_id)
-            .expect("test account present")
-            .token_updated_at_ms = token_updated_at_ms;
     }
 
     #[cfg(test)]

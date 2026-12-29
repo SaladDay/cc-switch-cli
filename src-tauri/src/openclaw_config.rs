@@ -7,12 +7,15 @@ use chrono::Local;
 use indexmap::IndexMap;
 use json_five::parser::{FormatConfiguration, TrailingComma};
 use json_five::rt::parser::{
-    from_str as rt_from_str, JSONKeyValuePair as RtJSONKeyValuePair,
+    from_str as rt_from_str, from_tokens as rt_from_tokens, JSONKeyValuePair as RtJSONKeyValuePair,
     JSONObjectContext as RtJSONObjectContext, JSONText as RtJSONText, JSONValue as RtJSONValue,
     KeyValuePairContext as RtKeyValuePairContext,
 };
+use json_five::tokenize::TokType;
+use json_five::tokenize_rt_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -122,15 +125,52 @@ pub struct OpenClawToolsConfig {
     pub extra: HashMap<String, Value>,
 }
 
-pub fn read_openclaw_config() -> Result<Value, AppError> {
-    let path = get_openclaw_config_path();
-    if !path.exists() {
-        return Ok(default_config());
-    }
+#[derive(Debug, Clone)]
+pub enum OpenClawLoadedConfig {
+    Missing,
+    Parsed(Value),
+    ParseError { path: PathBuf, message: String },
+}
 
-    let content = fs::read_to_string(&path).map_err(|e| AppError::io(&path, e))?;
-    json5::from_str(&content)
-        .map_err(|e| AppError::Config(format!("Failed to parse OpenClaw config as JSON5: {e}")))
+pub fn load_openclaw_config_once() -> Result<OpenClawLoadedConfig, AppError> {
+    let path = get_openclaw_config_path();
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(OpenClawLoadedConfig::Missing);
+        }
+        Err(err) => return Err(AppError::io(&path, err)),
+    };
+
+    match json5::from_str::<Value>(&content) {
+        Ok(value) => Ok(OpenClawLoadedConfig::Parsed(value)),
+        Err(err) => Ok(OpenClawLoadedConfig::ParseError {
+            path,
+            message: err.to_string(),
+        }),
+    }
+}
+
+fn value_from_loaded_or_default<'a>(
+    loaded: &'a OpenClawLoadedConfig,
+) -> Result<Cow<'a, Value>, AppError> {
+    match loaded {
+        OpenClawLoadedConfig::Missing => Ok(Cow::Owned(default_config())),
+        OpenClawLoadedConfig::Parsed(value) => Ok(Cow::Borrowed(value)),
+        OpenClawLoadedConfig::ParseError { message, .. } => Err(AppError::Config(format!(
+            "Failed to parse OpenClaw config as JSON5: {message}"
+        ))),
+    }
+}
+
+pub fn read_openclaw_config() -> Result<Value, AppError> {
+    match load_openclaw_config_once()? {
+        OpenClawLoadedConfig::Missing => Ok(default_config()),
+        OpenClawLoadedConfig::Parsed(value) => Ok(value),
+        OpenClawLoadedConfig::ParseError { message, .. } => Err(AppError::Config(format!(
+            "Failed to parse OpenClaw config as JSON5: {message}"
+        ))),
+    }
 }
 
 pub fn read_openclaw_config_source() -> Result<Option<String>, AppError> {
@@ -153,21 +193,22 @@ pub fn write_openclaw_config_source(source: &str) -> Result<(), AppError> {
     atomic_write(&path, source.as_bytes())
 }
 
-pub fn scan_openclaw_config_health() -> Result<Vec<OpenClawHealthWarning>, AppError> {
-    let path = get_openclaw_config_path();
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-
-    let content = fs::read_to_string(&path).map_err(|e| AppError::io(&path, e))?;
-    match json5::from_str::<Value>(&content) {
-        Ok(config) => Ok(scan_openclaw_health_from_value(&config)),
-        Err(err) => Ok(vec![OpenClawHealthWarning {
+pub fn scan_health_from_loaded(loaded: &OpenClawLoadedConfig) -> Vec<OpenClawHealthWarning> {
+    match loaded {
+        OpenClawLoadedConfig::Missing => Vec::new(),
+        OpenClawLoadedConfig::Parsed(config) => scan_openclaw_health_from_value(config),
+        OpenClawLoadedConfig::ParseError { path, message } => vec![OpenClawHealthWarning {
             code: "config_parse_failed".to_string(),
-            message: format!("OpenClaw config could not be parsed as JSON5: {err}"),
+            message: format!("OpenClaw config could not be parsed as JSON5: {message}"),
             path: Some(path.display().to_string()),
-        }]),
+        }],
     }
+}
+
+#[allow(dead_code)]
+pub fn scan_openclaw_config_health() -> Result<Vec<OpenClawHealthWarning>, AppError> {
+    let loaded = load_openclaw_config_once()?;
+    Ok(scan_health_from_loaded(&loaded))
 }
 
 struct OpenClawConfigDocument {
@@ -188,12 +229,7 @@ impl OpenClawConfigDocument {
         let source = original_source
             .clone()
             .unwrap_or_else(|| OPENCLAW_DEFAULT_SOURCE.to_string());
-        let text = rt_from_str(&source).map_err(|e| {
-            AppError::Config(format!(
-                "Failed to parse OpenClaw config as round-trip JSON5 document: {}",
-                e.message
-            ))
-        })?;
+        let text = parse_round_trip(&source)?;
 
         Ok(Self {
             path,
@@ -587,6 +623,38 @@ fn normalize_json_five_output(source: &str) -> String {
     source.replace("\\/", "/")
 }
 
+fn parse_round_trip(source: &str) -> Result<RtJSONText, AppError> {
+    let mut tokens = tokenize_rt_str(source).map_err(|e| {
+        AppError::Config(format!(
+            "Failed to parse OpenClaw config as round-trip JSON5 document: {e}"
+        ))
+    })?;
+    // json-five 0.3.1 consumes the closing `/` of a block comment cleanly in source,
+    // but leaves its exclusive end offset pointing at `/`, and can leave line comments
+    // ending inside a multi-byte UTF-8 character at EOF.
+    for (start, kind, end) in &mut tokens.tok_spans {
+        if *kind == TokType::BlockComment
+            && source.as_bytes().get(*end) == Some(&b'/')
+            && source
+                .get(*start..*end)
+                .is_some_and(|text| text.ends_with('*'))
+        {
+            *end += 1;
+        }
+        if *kind == TokType::LineComment {
+            while *end < source.len() && !source.is_char_boundary(*end) {
+                *end += 1;
+            }
+        }
+    }
+    rt_from_tokens(&tokens).map_err(|e| {
+        AppError::Config(format!(
+            "Failed to parse OpenClaw config as round-trip JSON5 document: {}",
+            e.message
+        ))
+    })
+}
+
 fn make_root_pair(key: &str, value: RtJSONValue, closing_ws: String) -> RtJSONKeyValuePair {
     RtJSONKeyValuePair {
         key: make_json5_key(key),
@@ -706,14 +774,21 @@ fn default_model_from_config(config: &Value) -> Result<Option<OpenClawDefaultMod
     Ok(Some(model))
 }
 
-pub fn get_providers() -> Result<Map<String, Value>, AppError> {
-    let config = read_openclaw_config()?;
+pub fn providers_from_loaded(
+    loaded: &OpenClawLoadedConfig,
+) -> Result<Map<String, Value>, AppError> {
+    let config = value_from_loaded_or_default(loaded)?;
     Ok(config
         .get("models")
         .and_then(|models| models.get("providers"))
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default())
+}
+
+pub fn get_providers() -> Result<Map<String, Value>, AppError> {
+    let loaded = load_openclaw_config_once()?;
+    providers_from_loaded(&loaded)
 }
 
 #[allow(dead_code)]
@@ -810,9 +885,16 @@ pub fn remove_provider(id: &str) -> Result<OpenClawWriteOutcome, AppError> {
     write_root_section("models", &models_value)
 }
 
-pub fn get_default_model() -> Result<Option<OpenClawDefaultModel>, AppError> {
-    let config = read_openclaw_config()?;
+pub fn default_model_from_loaded(
+    loaded: &OpenClawLoadedConfig,
+) -> Result<Option<OpenClawDefaultModel>, AppError> {
+    let config = value_from_loaded_or_default(loaded)?;
     default_model_from_config(&config)
+}
+
+pub fn get_default_model() -> Result<Option<OpenClawDefaultModel>, AppError> {
+    let loaded = load_openclaw_config_once()?;
+    default_model_from_loaded(&loaded)
 }
 
 pub fn set_default_model(model: &OpenClawDefaultModel) -> Result<OpenClawWriteOutcome, AppError> {
@@ -916,8 +998,10 @@ pub fn set_model_catalog(
     write_root_section("agents", &agents_value)
 }
 
-pub fn get_agents_defaults() -> Result<Option<OpenClawAgentsDefaults>, AppError> {
-    let config = read_openclaw_config()?;
+pub fn agents_defaults_from_loaded(
+    loaded: &OpenClawLoadedConfig,
+) -> Result<Option<OpenClawAgentsDefaults>, AppError> {
+    let config = value_from_loaded_or_default(loaded)?;
 
     let Some(defaults_value) = config
         .get("agents")
@@ -929,6 +1013,11 @@ pub fn get_agents_defaults() -> Result<Option<OpenClawAgentsDefaults>, AppError>
     let defaults = serde_json::from_value(defaults_value.clone())
         .map_err(|e| AppError::Config(format!("Failed to parse agents.defaults: {e}")))?;
     Ok(Some(defaults))
+}
+
+pub fn get_agents_defaults() -> Result<Option<OpenClawAgentsDefaults>, AppError> {
+    let loaded = load_openclaw_config_once()?;
+    agents_defaults_from_loaded(&loaded)
 }
 
 pub fn set_agents_defaults(
@@ -953,8 +1042,10 @@ pub fn set_agents_defaults(
     write_root_section("agents", &agents_value)
 }
 
-pub fn get_env_config() -> Result<OpenClawEnvConfig, AppError> {
-    let config = read_openclaw_config()?;
+pub fn env_config_from_loaded(
+    loaded: &OpenClawLoadedConfig,
+) -> Result<OpenClawEnvConfig, AppError> {
+    let config = value_from_loaded_or_default(loaded)?;
 
     let Some(env_value) = config.get("env") else {
         return Ok(OpenClawEnvConfig {
@@ -966,13 +1057,20 @@ pub fn get_env_config() -> Result<OpenClawEnvConfig, AppError> {
         .map_err(|e| AppError::Config(format!("Failed to parse env config: {e}")))
 }
 
+pub fn get_env_config() -> Result<OpenClawEnvConfig, AppError> {
+    let loaded = load_openclaw_config_once()?;
+    env_config_from_loaded(&loaded)
+}
+
 pub fn set_env_config(env: &OpenClawEnvConfig) -> Result<OpenClawWriteOutcome, AppError> {
     let value = serde_json::to_value(env).map_err(|source| AppError::JsonSerialize { source })?;
     write_root_section("env", &value)
 }
 
-pub fn get_tools_config() -> Result<OpenClawToolsConfig, AppError> {
-    let config = read_openclaw_config()?;
+pub fn tools_config_from_loaded(
+    loaded: &OpenClawLoadedConfig,
+) -> Result<OpenClawToolsConfig, AppError> {
+    let config = value_from_loaded_or_default(loaded)?;
 
     let Some(tools_value) = config.get("tools") else {
         return Ok(OpenClawToolsConfig {
@@ -985,6 +1083,11 @@ pub fn get_tools_config() -> Result<OpenClawToolsConfig, AppError> {
 
     serde_json::from_value(tools_value.clone())
         .map_err(|e| AppError::Config(format!("Failed to parse tools config: {e}")))
+}
+
+pub fn get_tools_config() -> Result<OpenClawToolsConfig, AppError> {
+    let loaded = load_openclaw_config_once()?;
+    tools_config_from_loaded(&loaded)
 }
 
 pub fn set_tools_config(tools: &OpenClawToolsConfig) -> Result<OpenClawWriteOutcome, AppError> {
@@ -1904,6 +2007,53 @@ mod tests {
             assert!(codes.contains(&"legacy_agents_timeout".to_string()));
             assert!(codes.contains(&"stringified_env_vars".to_string()));
             assert!(codes.contains(&"stringified_env_shell_env".to_string()));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn provider_write_keeps_block_comments_closed() {
+        let source = r#"{
+  /* my gateway */
+  gateway: { port: 18789 /* default */ },
+  /**
+   * Model providers.
+   */
+  models: {
+    mode: 'merge',
+    providers: {},
+  },
+}
+"#;
+
+        with_test_paths(source, |_| {
+            set_provider("demo", json!({ "api": "openai-completions" })).unwrap();
+
+            let written = fs::read_to_string(get_openclaw_config_path()).unwrap();
+            assert!(written.contains("  /* my gateway */\n"));
+            assert!(written.contains("{ port: 18789 /* default */ },"));
+            assert!(written.contains("  /**\n   * Model providers.\n   */\n"));
+
+            let config = read_openclaw_config().unwrap();
+            assert_eq!(config["gateway"]["port"], json!(18789));
+            assert_eq!(
+                config["models"]["providers"]["demo"]["api"],
+                json!("openai-completions")
+            );
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn provider_write_accepts_non_ascii_comment_at_end_of_file() {
+        let source = "{\n  models: {\n    mode: 'merge',\n    providers: {},\n  },\n}\n// 手动维护";
+
+        with_test_paths(source, |_| {
+            set_provider("demo", json!({ "api": "openai-completions" })).unwrap();
+
+            let written = fs::read_to_string(get_openclaw_config_path()).unwrap();
+            assert!(written.ends_with("}\n// 手动维护"));
+            assert!(read_openclaw_config().is_ok());
         });
     }
 }

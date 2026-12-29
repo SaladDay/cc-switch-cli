@@ -13,12 +13,13 @@ use crate::app_config::{AppType, CommonConfigSnippets, McpServer};
 #[cfg(test)]
 pub(crate) use crate::cli::provider_quota::QuotaTargetKind;
 pub(crate) use crate::cli::provider_quota::{ProviderUsageQuota, QuotaTarget};
-use crate::commands::workspace::{self, DailyMemoryFileInfo, ALLOWED_FILES};
+use crate::commands::workspace::{self, DailyMemoryFileInfo};
 use crate::database::lock_conn;
 use crate::error::AppError;
 use crate::hermes_config::{HermesMemoryLimits, MemoryKind};
 use crate::openclaw_config::{
-    OpenClawAgentsDefaults, OpenClawEnvConfig, OpenClawHealthWarning, OpenClawToolsConfig,
+    OpenClawAgentsDefaults, OpenClawEnvConfig, OpenClawHealthWarning, OpenClawLoadedConfig,
+    OpenClawToolsConfig,
 };
 use crate::prompt::Prompt;
 use crate::prompt_files::prompt_file_path;
@@ -357,6 +358,7 @@ pub struct ProxySnapshot {
     pub claude_takeover: bool,
     pub codex_takeover: bool,
     pub gemini_takeover: bool,
+    pub agy_takeover: bool,
     #[allow(dead_code)]
     pub default_cost_multiplier: Option<String>,
     pub configured_listen_address: String,
@@ -405,6 +407,7 @@ impl ProxySnapshot {
             AppType::Claude => Some(self.claude_takeover),
             AppType::Codex => Some(self.codex_takeover),
             AppType::Gemini => Some(self.gemini_takeover),
+            AppType::Agy => Some(self.agy_takeover),
             AppType::OpenCode => None,
             AppType::Hermes => None,
             AppType::OpenClaw => None,
@@ -1220,7 +1223,8 @@ impl UiData {
         state: &AppState,
         app_type: &AppType,
     ) -> Result<(), AppError> {
-        self.providers = load_providers_with_mode(state, app_type, ProviderLoadMode::SyncLive)?;
+        self.providers =
+            load_providers_with_mode(state, app_type, ProviderLoadMode::SyncLive, None)?;
         self.proxy = load_proxy_snapshot_from_state(state, app_type)?;
         Ok(())
     }
@@ -1230,7 +1234,7 @@ impl UiData {
         state: &AppState,
         app_type: &AppType,
     ) -> Result<(), AppError> {
-        self.config = load_config_snapshot(state, app_type)?;
+        self.config = load_config_snapshot(state, app_type, None)?;
         Ok(())
     }
 
@@ -1247,6 +1251,16 @@ impl UiData {
         Ok(data)
     }
 
+    /// Reloads non-usage TUI state while preserving the currently loaded
+    /// `usage` and `pricing` snapshots so non-usage mutations do not block
+    /// the UI thread running usage aggregations.
+    pub fn reload_preserving_usage_pricing(&self, app_type: &AppType) -> Result<Self, AppError> {
+        let mut next = Self::load_without_usage_pricing(app_type)?;
+        next.usage = self.usage.clone();
+        next.pricing = self.pricing.clone();
+        Ok(next)
+    }
+
     /// Like [`load`], but skips the usage/pricing aggregation (several DB
     /// GROUP-BY queries + the pricing snapshot). Used for the active app's
     /// post-startup full reload so that work is deferred until the Usage view is
@@ -1254,7 +1268,14 @@ impl UiData {
     /// in lazily by the usage-pricing worker).
     pub fn load_without_usage_pricing(app_type: &AppType) -> Result<Self, AppError> {
         let state = load_state()?;
-        Self::load_base_from_state(&state, app_type)
+        Self::load_without_usage_pricing_from_state(&state, app_type)
+    }
+
+    pub(crate) fn load_without_usage_pricing_from_state(
+        state: &AppState,
+        app_type: &AppType,
+    ) -> Result<Self, AppError> {
+        Self::load_base_from_state(state, app_type)
     }
 
     pub(crate) fn load_fast_snapshot_from_state(
@@ -1273,16 +1294,37 @@ impl UiData {
         app_type: &AppType,
         provider_load_mode: ProviderLoadMode,
     ) -> Result<Self, AppError> {
-        let providers = load_providers_with_mode(state, app_type, provider_load_mode)?;
+        if provider_load_mode == ProviderLoadMode::SyncLive && matches!(app_type, AppType::OpenClaw)
+        {
+            ProviderService::sync_openclaw_providers_from_live(state)?;
+        }
+
+        let openclaw_loaded = if matches!(app_type, AppType::OpenClaw) {
+            Some(crate::openclaw_config::load_openclaw_config_once()?)
+        } else {
+            None
+        };
+
+        let providers = load_providers_with_mode(
+            state,
+            app_type,
+            provider_load_mode,
+            openclaw_loaded.as_ref(),
+        )?;
         let mcp = load_mcp(state)?;
         let prompts = load_prompts(state, app_type)?;
         let pi_prompts = load_pi_prompts(app_type)?;
-        let config = load_config_snapshot(state, app_type)?;
+        let config = load_config_snapshot(state, app_type, openclaw_loaded.as_ref())?;
         let skills = match provider_load_mode {
-            ProviderLoadMode::SyncLive => load_skills_snapshot()?,
+            ProviderLoadMode::SyncLive => load_skills_snapshot_after_migration_from_state(state)?,
             ProviderLoadMode::SnapshotOnly => load_skills_snapshot_from_state(state)?,
         };
-        let proxy = load_proxy_snapshot_from_state(state, app_type)?;
+        let proxy = match provider_load_mode {
+            ProviderLoadMode::SyncLive => load_proxy_snapshot_from_state(state, app_type)?,
+            ProviderLoadMode::SnapshotOnly => {
+                load_proxy_snapshot_db_only_from_state(state, app_type)?
+            }
+        };
 
         Ok(Self {
             providers,
@@ -1359,28 +1401,51 @@ pub(crate) fn load_usage_pricing_data_from_state_for_range(
     app_type: &AppType,
     range: UsageRangePreset,
 ) -> Result<UsagePricingData, AppError> {
-    let pricing = match range {
-        UsageRangePreset::Custom(_) => None,
-        UsageRangePreset::Today | UsageRangePreset::SevenDays | UsageRangePreset::ThirtyDays => {
-            Some(load_model_pricing_snapshot(state, app_type)?)
-        }
-    };
-
-    Ok(UsagePricingData {
-        usage: load_usage_snapshot_for_range(state, app_type, range)?,
-        pricing,
-    })
+    load_usage_pricing_data_from_database_for_range(&state.db, app_type, range)
 }
 
-pub(crate) fn load_usage_log_page_from_state(
-    state: &AppState,
+pub(crate) fn load_usage_pricing_data_from_database_for_range(
+    db: &crate::Database,
     app_type: &AppType,
     range: UsageRangePreset,
-    cursor: Option<&UsageLogCursor>,
-    direction: UsageLogPageDirection,
-    limit: usize,
-) -> Result<UsageLogPage, AppError> {
-    load_usage_log_page_from_database(&state.db, app_type, range, cursor, direction, limit)
+) -> Result<UsagePricingData, AppError> {
+    let app_key = app_type.as_str();
+    let conn = lock_conn!(db.conn);
+    match range {
+        UsageRangePreset::Custom(custom_range) => Ok(UsagePricingData {
+            usage: load_usage_custom_snapshot_from_conn(&conn, app_key, custom_range)?,
+            pricing: None,
+        }),
+        UsageRangePreset::Today | UsageRangePreset::SevenDays | UsageRangePreset::ThirtyDays => {
+            let now = Local::now().timestamp();
+            let thirty_start = usage_range_start(UsageRangePreset::ThirtyDays);
+            let effective_filter_30d =
+                crate::services::usage_stats::effective_usage_log_filter_for_scope(
+                    &conn,
+                    "l",
+                    Some(app_key),
+                    Some((thirty_start, now)),
+                );
+            let pricing = load_model_pricing_snapshot_from_conn_with_filter(
+                &conn,
+                app_key,
+                thirty_start,
+                now,
+                &effective_filter_30d,
+            )?;
+            let usage = load_usage_fixed_snapshot_from_conn(
+                &conn,
+                app_key,
+                thirty_start,
+                now,
+                &effective_filter_30d,
+            )?;
+            Ok(UsagePricingData {
+                usage,
+                pricing: Some(pricing),
+            })
+        }
+    }
 }
 
 pub(crate) fn load_usage_log_page_from_database(
@@ -1406,15 +1471,6 @@ pub(crate) fn load_usage_log_page_from_database(
         direction,
         limit,
     )
-}
-
-pub(crate) fn load_usage_log_detail_from_state(
-    state: &AppState,
-    app_type: &AppType,
-    range: UsageRangePreset,
-    rowid: i64,
-) -> Result<Option<UsageLogRow>, AppError> {
-    load_usage_log_detail_from_database(&state.db, app_type, range, rowid)
 }
 
 pub(crate) fn load_usage_log_detail_from_database(
@@ -1476,15 +1532,19 @@ pub(crate) fn quota_target_for_provider(
 
 #[cfg(test)]
 fn load_providers(state: &AppState, app_type: &AppType) -> Result<ProvidersSnapshot, AppError> {
-    load_providers_with_mode(state, app_type, ProviderLoadMode::SyncLive)
+    load_providers_with_mode(state, app_type, ProviderLoadMode::SyncLive, None)
 }
 
 fn load_providers_with_mode(
     state: &AppState,
     app_type: &AppType,
     mode: ProviderLoadMode,
+    preloaded_openclaw: Option<&OpenClawLoadedConfig>,
 ) -> Result<ProvidersSnapshot, AppError> {
-    if mode == ProviderLoadMode::SyncLive && matches!(app_type, AppType::OpenClaw) {
+    if mode == ProviderLoadMode::SyncLive
+        && matches!(app_type, AppType::OpenClaw)
+        && preloaded_openclaw.is_none()
+    {
         ProviderService::sync_openclaw_providers_from_live(state)?;
     }
 
@@ -1492,16 +1552,26 @@ fn load_providers_with_mode(
     let current_id = current_provider_for_mode(state, app_type, mode, &providers)?;
     let sorted = sort_providers(&providers);
 
-    let openclaw_live_providers = if matches!(app_type, AppType::OpenClaw) {
-        crate::openclaw_config::get_providers()?
-    } else {
-        serde_json::Map::new()
-    };
-    let openclaw_live_ids = if matches!(app_type, AppType::OpenClaw) {
-        ProviderService::valid_openclaw_live_provider_ids()?.unwrap_or_default()
-    } else {
-        HashSet::new()
-    };
+    let owned_openclaw_loaded =
+        if matches!(app_type, AppType::OpenClaw) && preloaded_openclaw.is_none() {
+            Some(crate::openclaw_config::load_openclaw_config_once()?)
+        } else {
+            None
+        };
+    let openclaw_loaded = preloaded_openclaw.or(owned_openclaw_loaded.as_ref());
+
+    let (openclaw_live_providers, openclaw_live_ids, openclaw_default_model) =
+        if let Some(loaded) = openclaw_loaded {
+            let live_providers = crate::openclaw_config::providers_from_loaded(loaded)?;
+            let valid_ids = match loaded {
+                OpenClawLoadedConfig::Missing => HashSet::new(),
+                _ => ProviderService::valid_openclaw_live_provider_ids_from_map(&live_providers),
+            };
+            let default_model = crate::openclaw_config::default_model_from_loaded(loaded)?;
+            (live_providers, valid_ids, default_model)
+        } else {
+            (serde_json::Map::new(), HashSet::new(), None)
+        };
     let opencode_live_ids = if matches!(app_type, AppType::OpenCode) {
         crate::opencode_config::get_providers()?
             .into_iter()
@@ -1547,11 +1617,6 @@ fn load_providers_with_mode(
     let pi_default_provider_id = pi_state
         .as_ref()
         .and_then(|current| current.default_provider_id.clone());
-    let openclaw_default_model = if matches!(app_type, AppType::OpenClaw) {
-        crate::openclaw_config::get_default_model()?
-    } else {
-        None
-    };
     let openclaw_default_model_ids =
         openclaw_default_model_ids_by_provider(openclaw_default_model.as_ref());
     let openclaw_primary_default_provider_id = openclaw_default_model
@@ -1742,6 +1807,12 @@ fn extract_api_url(settings_config: &Value, app_type: &AppType) -> Option<String
             .as_str()
             .map(|s| s.to_string()),
         AppType::Pi => crate::pi_config::provider_base_url(settings_config).ok(),
+        AppType::Agy => settings_config
+            .pointer("/env/GOOGLE_GEMINI_BASE_URL")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
     }
 }
 
@@ -1917,7 +1988,11 @@ fn load_prompt_import_candidate(app_type: &AppType) -> Option<PromptImportCandid
     Some(PromptImportCandidate { filename, content })
 }
 
-fn load_config_snapshot(state: &AppState, app_type: &AppType) -> Result<ConfigSnapshot, AppError> {
+fn load_config_snapshot(
+    state: &AppState,
+    app_type: &AppType,
+    preloaded_openclaw: Option<&OpenClawLoadedConfig>,
+) -> Result<ConfigSnapshot, AppError> {
     let config_dir = crate::config::get_app_config_dir();
     let config_path = config_dir.join("cc-switch.db");
     let backups = ConfigService::list_backups(&config_path)?;
@@ -1928,7 +2003,7 @@ fn load_config_snapshot(state: &AppState, app_type: &AppType) -> Result<ConfigSn
         (common_snippet, common_snippets)
     };
     let settings = crate::settings::get_settings();
-    let openclaw_snapshot = load_openclaw_config_snapshot(app_type)?;
+    let openclaw_snapshot = load_openclaw_config_snapshot(app_type, preloaded_openclaw)?;
     let openclaw_workspace = load_openclaw_workspace_snapshot(app_type)?;
     let hermes_memory = load_hermes_memory_snapshot(app_type)?;
 
@@ -1974,28 +2049,38 @@ struct OpenClawConfigSnapshot {
 
 fn load_openclaw_config_snapshot(
     app_type: &AppType,
+    preloaded_openclaw: Option<&OpenClawLoadedConfig>,
 ) -> Result<Option<OpenClawConfigSnapshot>, AppError> {
     if !matches!(app_type, AppType::OpenClaw) {
         return Ok(None);
     }
 
-    let mut warnings = crate::openclaw_config::scan_openclaw_config_health()?;
+    let owned_loaded;
+    let loaded = match preloaded_openclaw {
+        Some(loaded) => loaded,
+        None => {
+            owned_loaded = crate::openclaw_config::load_openclaw_config_once()?;
+            &owned_loaded
+        }
+    };
+
+    let mut warnings = crate::openclaw_config::scan_health_from_loaded(loaded);
     let env = load_openclaw_slice(
         "env",
         "env",
-        crate::openclaw_config::get_env_config,
+        || crate::openclaw_config::env_config_from_loaded(loaded),
         &mut warnings,
     )?;
     let tools = load_openclaw_optional_slice(
         "tools",
         "tools",
-        crate::openclaw_config::get_tools_config,
+        || crate::openclaw_config::tools_config_from_loaded(loaded),
         &mut warnings,
     )?;
     let agents_defaults = load_openclaw_slice(
         "agents.defaults",
         "agents.defaults",
-        crate::openclaw_config::get_agents_defaults,
+        || crate::openclaw_config::agents_defaults_from_loaded(loaded),
         &mut warnings,
     )?;
 
@@ -2070,14 +2155,7 @@ fn load_openclaw_workspace_snapshot(
     }
 
     let directory_path = crate::openclaw_config::get_openclaw_dir().join("workspace");
-    let file_exists = ALLOWED_FILES
-        .iter()
-        .map(|filename| {
-            let exists = workspace::workspace_file_exists((*filename).to_string())?;
-            Ok(((*filename).to_string(), exists))
-        })
-        .collect::<Result<HashMap<_, _>, String>>()
-        .map_err(AppError::Message)?;
+    let file_exists = workspace::workspace_files_exist_map().map_err(AppError::Message)?;
     let daily_memory_files = workspace::list_daily_memory_files().map_err(AppError::Message)?;
 
     Ok(OpenClawWorkspaceSnapshot {
@@ -2100,60 +2178,82 @@ fn load_hermes_memory_snapshot(app_type: &AppType) -> Result<HermesMemorySnapsho
     })
 }
 
-fn load_usage_snapshot_for_range(
-    state: &AppState,
-    app_type: &AppType,
-    range: UsageRangePreset,
+fn load_usage_fixed_snapshot_from_conn(
+    conn: &rusqlite::Connection,
+    app_key: &str,
+    thirty_start: i64,
+    now: i64,
+    effective_filter_30d: &str,
 ) -> Result<UsageSnapshot, AppError> {
-    match range {
-        UsageRangePreset::Custom(custom_range) => {
-            load_usage_custom_snapshot(state, app_type, custom_range)
-        }
-        UsageRangePreset::Today | UsageRangePreset::SevenDays | UsageRangePreset::ThirtyDays => {
-            load_usage_fixed_snapshot(state, app_type)
-        }
-    }
-}
-
-fn load_usage_fixed_snapshot(
-    state: &AppState,
-    app_type: &AppType,
-) -> Result<UsageSnapshot, AppError> {
-    let app_key = app_type.as_str();
-    let now = Local::now().timestamp();
     let today_start = usage_range_start(UsageRangePreset::Today);
     let seven_start = usage_range_start(UsageRangePreset::SevenDays);
-    let thirty_start = usage_range_start(UsageRangePreset::ThirtyDays);
 
-    let conn = lock_conn!(state.db.conn);
-    let summary_today = load_usage_summary(&conn, app_key, today_start, now)?;
-    let summary_7d = load_usage_summary(&conn, app_key, seven_start, now)?;
-    let summary_30d = load_usage_summary(&conn, app_key, thirty_start, now)?;
-    let trends_today = load_usage_trend(&conn, app_key, UsageRangePreset::Today, today_start, now)?;
-    let trends_7d = load_usage_trend(
-        &conn,
+    let (summary_today, summary_7d, summary_30d) = load_usage_fixed_summaries(
+        conn,
         app_key,
-        UsageRangePreset::SevenDays,
+        today_start,
         seven_start,
+        thirty_start,
         now,
+        effective_filter_30d,
     )?;
-    let trends_30d = load_usage_trend(
-        &conn,
+    let trends_today = load_usage_trend_with_filter(
+        conn,
+        app_key,
+        UsageRangePreset::Today,
+        today_start,
+        now,
+        effective_filter_30d,
+    )?;
+    let trends_30d = load_usage_trend_with_filter(
+        conn,
         app_key,
         UsageRangePreset::ThirtyDays,
         thirty_start,
         now,
+        effective_filter_30d,
     )?;
-    let top_providers_today = load_usage_top_providers(&conn, app_key, today_start, now)?;
-    let top_providers_7d = load_usage_top_providers(&conn, app_key, seven_start, now)?;
-    let top_providers_30d = load_usage_top_providers(&conn, app_key, thirty_start, now)?;
-    let top_models_today = load_usage_top_models(&conn, app_key, today_start, now)?;
-    let top_models_7d = load_usage_top_models(&conn, app_key, seven_start, now)?;
-    let top_models_30d = load_usage_top_models(&conn, app_key, thirty_start, now)?;
-    let recent_logs = load_usage_recent_logs(&conn, app_key, None, 100)?;
-    let logs_total = load_usage_logs_total(&conn, app_key, None)?;
-    let daily_models = load_usage_daily_models(&conn, app_key, thirty_start, now)?;
-    let last_synced_at = load_session_last_synced_at(&conn);
+    let trends_7d = derive_seven_day_trends(&trends_30d);
+    let (top_providers_today, top_providers_7d, top_providers_30d) =
+        load_usage_fixed_top_providers(
+            conn,
+            app_key,
+            today_start,
+            seven_start,
+            thirty_start,
+            now,
+            effective_filter_30d,
+        )?;
+    let (top_models_today, top_models_7d, top_models_30d) = load_usage_fixed_top_models(
+        conn,
+        app_key,
+        today_start,
+        seven_start,
+        thirty_start,
+        now,
+        effective_filter_30d,
+    )?;
+    let daily_models = load_usage_daily_models_with_filter(
+        conn,
+        app_key,
+        thirty_start,
+        now,
+        effective_filter_30d,
+    )?;
+    let effective_filter_all = crate::services::usage_stats::effective_usage_log_filter_for_scope(
+        conn,
+        "l",
+        Some(app_key),
+        None,
+    );
+    let recent_logs =
+        load_usage_recent_logs_with_filter(conn, app_key, None, 100, &effective_filter_all)?;
+    let logs_total = if recent_logs.len() < 100 {
+        recent_logs.len() as u64
+    } else {
+        load_usage_logs_total_with_filter(conn, app_key, None, &effective_filter_all)?
+    };
+    let last_synced_at = load_session_last_synced_at(conn);
 
     Ok(UsageSnapshot {
         summary_today,
@@ -2176,28 +2276,54 @@ fn load_usage_fixed_snapshot(
     })
 }
 
-fn load_usage_custom_snapshot(
-    state: &AppState,
-    app_type: &AppType,
+fn load_usage_custom_snapshot_from_conn(
+    conn: &rusqlite::Connection,
+    app_key: &str,
     custom_range: UsageCustomRange,
 ) -> Result<UsageSnapshot, AppError> {
-    let app_key = app_type.as_str();
-    let conn = lock_conn!(state.db.conn);
-    let summary_custom = load_usage_summary(&conn, app_key, custom_range.start, custom_range.end)?;
-    let trends_custom = load_usage_trend(
-        &conn,
+    let range = (custom_range.start, custom_range.end);
+    let effective_filter = crate::services::usage_stats::effective_usage_log_filter_for_scope(
+        conn,
+        "l",
+        Some(app_key),
+        Some(range),
+    );
+    let summary_custom = load_usage_summary_with_filter(
+        conn,
+        app_key,
+        custom_range.start,
+        custom_range.end,
+        &effective_filter,
+    )?;
+    let trends_custom = load_usage_trend_with_filter(
+        conn,
         app_key,
         UsageRangePreset::Custom(custom_range),
         custom_range.start,
         custom_range.end,
+        &effective_filter,
     )?;
-    let top_providers_custom =
-        load_usage_top_providers(&conn, app_key, custom_range.start, custom_range.end)?;
-    let top_models_custom =
-        load_usage_top_models(&conn, app_key, custom_range.start, custom_range.end)?;
-    let log_range = Some((custom_range.start, custom_range.end));
-    let recent_logs = load_usage_recent_logs(&conn, app_key, log_range, 100)?;
-    let logs_total = load_usage_logs_total(&conn, app_key, log_range)?;
+    let top_providers_custom = load_usage_top_providers_with_filter(
+        conn,
+        app_key,
+        custom_range.start,
+        custom_range.end,
+        &effective_filter,
+    )?;
+    let top_models_custom = load_usage_top_models_with_filter(
+        conn,
+        app_key,
+        custom_range.start,
+        custom_range.end,
+        &effective_filter,
+    )?;
+    let recent_logs =
+        load_usage_recent_logs_with_filter(conn, app_key, Some(range), 100, &effective_filter)?;
+    let logs_total = if recent_logs.len() < 100 {
+        recent_logs.len() as u64
+    } else {
+        load_usage_logs_total_with_filter(conn, app_key, Some(range), &effective_filter)?
+    };
 
     Ok(UsageSnapshot {
         custom_range: Some(custom_range),
@@ -2211,23 +2337,34 @@ fn load_usage_custom_snapshot(
     })
 }
 
-fn load_model_pricing_snapshot(
-    state: &AppState,
-    app_type: &AppType,
-) -> Result<ModelPricingSnapshot, AppError> {
-    let app_key = app_type.as_str();
-    let now = Local::now().timestamp();
-    let thirty_start = usage_range_start(UsageRangePreset::ThirtyDays);
-
-    let conn = lock_conn!(state.db.conn);
-    load_model_pricing_snapshot_from_conn(&conn, app_key, thirty_start, now)
-}
-
+#[cfg(test)]
 fn load_model_pricing_snapshot_from_conn(
     conn: &rusqlite::Connection,
     app_key: &str,
     thirty_start: i64,
     now: i64,
+) -> Result<ModelPricingSnapshot, AppError> {
+    let effective_filter = crate::services::usage_stats::effective_usage_log_filter_for_scope(
+        conn,
+        "l",
+        Some(app_key),
+        Some((thirty_start, now)),
+    );
+    load_model_pricing_snapshot_from_conn_with_filter(
+        conn,
+        app_key,
+        thirty_start,
+        now,
+        &effective_filter,
+    )
+}
+
+fn load_model_pricing_snapshot_from_conn_with_filter(
+    conn: &rusqlite::Connection,
+    app_key: &str,
+    thirty_start: i64,
+    now: i64,
+    effective_filter: &str,
 ) -> Result<ModelPricingSnapshot, AppError> {
     let mut pricing_stmt = conn.prepare(&format!(
         "SELECT
@@ -2265,7 +2402,6 @@ fn load_model_pricing_snapshot_from_conn(
 
     let total_tokens_expr = usage_real_total_tokens_sql(Some("l"));
     let fresh_input_expr = crate::services::sql_helpers::fresh_input_sql("l");
-    let effective_filter = crate::services::usage_stats::effective_usage_log_filter("l");
     let mut recent_stmt = conn.prepare(&format!(
         "SELECT
             substr(CAST(COALESCE(NULLIF(TRIM(l.model), ''), 'unknown') AS TEXT), 1, {text_limit}) AS response_model,
@@ -2488,15 +2624,31 @@ fn local_end_of_day_timestamp(date: NaiveDate) -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 pub(crate) fn load_usage_summary(
     conn: &rusqlite::Connection,
     app_key: &str,
     start: i64,
     end: i64,
 ) -> Result<UsageSummarySnapshot, AppError> {
+    let effective_filter = crate::services::usage_stats::effective_usage_log_filter_for_scope(
+        conn,
+        "l",
+        Some(app_key),
+        Some((start, end)),
+    );
+    load_usage_summary_with_filter(conn, app_key, start, end, &effective_filter)
+}
+
+fn load_usage_summary_with_filter(
+    conn: &rusqlite::Connection,
+    app_key: &str,
+    start: i64,
+    end: i64,
+    effective_filter: &str,
+) -> Result<UsageSummarySnapshot, AppError> {
     let total_tokens_expr = usage_real_total_tokens_sql(Some("l"));
     let fresh_input_expr = crate::services::sql_helpers::fresh_input_sql("l");
-    let effective_filter = crate::services::usage_stats::effective_usage_log_filter("l");
     let sql = format!(
         "SELECT
             COUNT(*),
@@ -2528,12 +2680,114 @@ pub(crate) fn load_usage_summary(
     .map_err(AppError::from)
 }
 
+fn load_usage_fixed_summaries(
+    conn: &rusqlite::Connection,
+    app_key: &str,
+    today_start: i64,
+    seven_start: i64,
+    thirty_start: i64,
+    now: i64,
+    effective_filter: &str,
+) -> Result<
+    (
+        UsageSummarySnapshot,
+        UsageSummarySnapshot,
+        UsageSummarySnapshot,
+    ),
+    AppError,
+> {
+    let total_tokens_expr = usage_real_total_tokens_sql(Some("l"));
+    let fresh_input_expr = crate::services::sql_helpers::fresh_input_sql("l");
+    let sql = format!(
+        "SELECT
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 AND l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 THEN {total_tokens_expr} ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 THEN {fresh_input_expr} ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 THEN l.output_tokens ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 THEN l.cache_read_tokens ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 THEN l.cache_creation_tokens ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 THEN CAST(l.total_cost_usd AS REAL) ELSE 0.0 END), 0.0),
+            AVG(CASE WHEN l.created_at >= ?5 AND l.latency_ms > 0 THEN l.latency_ms END),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 AND l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 THEN {total_tokens_expr} ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 THEN {fresh_input_expr} ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 THEN l.output_tokens ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 THEN l.cache_read_tokens ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 THEN l.cache_creation_tokens ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 THEN CAST(l.total_cost_usd AS REAL) ELSE 0.0 END), 0.0),
+            AVG(CASE WHEN l.created_at >= ?4 AND l.latency_ms > 0 THEN l.latency_ms END),
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM({total_tokens_expr}), 0),
+            COALESCE(SUM({fresh_input_expr}), 0),
+            COALESCE(SUM(l.output_tokens), 0),
+            COALESCE(SUM(l.cache_read_tokens), 0),
+            COALESCE(SUM(l.cache_creation_tokens), 0),
+            COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0.0),
+            AVG(CASE WHEN l.latency_ms > 0 THEN l.latency_ms END)
+         FROM proxy_request_logs l
+         WHERE l.app_type = ?1 AND l.created_at >= ?2 AND l.created_at <= ?3
+           AND {effective_filter}"
+    );
+    let read_slice =
+        |row: &rusqlite::Row<'_>, offset: usize| -> rusqlite::Result<UsageSummarySnapshot> {
+            Ok(UsageSummarySnapshot {
+                total_requests: non_negative_u64(row.get::<_, i64>(offset)?),
+                success_count: non_negative_u64(row.get::<_, i64>(offset + 1)?),
+                total_tokens: non_negative_u64(row.get::<_, i64>(offset + 2)?),
+                input_tokens: non_negative_u64(row.get::<_, i64>(offset + 3)?),
+                output_tokens: non_negative_u64(row.get::<_, i64>(offset + 4)?),
+                cache_read_tokens: non_negative_u64(row.get::<_, i64>(offset + 5)?),
+                cache_creation_tokens: non_negative_u64(row.get::<_, i64>(offset + 6)?),
+                total_cost_usd: row.get::<_, f64>(offset + 7)?,
+                avg_latency_ms: optional_average_u64(row.get::<_, Option<f64>>(offset + 8)?),
+            })
+        };
+    conn.query_row(
+        &sql,
+        params![app_key, thirty_start, now, seven_start, today_start],
+        |row| {
+            Ok((
+                read_slice(row, 0)?,
+                read_slice(row, 9)?,
+                read_slice(row, 18)?,
+            ))
+        },
+    )
+    .map_err(AppError::from)
+}
+
+fn derive_seven_day_trends(trends_30d: &[UsageTrendBucket]) -> Vec<UsageTrendBucket> {
+    let start = trends_30d.len().saturating_sub(7);
+    trends_30d[start..].to_vec()
+}
+
+#[cfg(test)]
 fn load_usage_trend(
     conn: &rusqlite::Connection,
     app_key: &str,
     range: UsageRangePreset,
     start: i64,
     end: i64,
+) -> Result<Vec<UsageTrendBucket>, AppError> {
+    let effective_filter = crate::services::usage_stats::effective_usage_log_filter_for_scope(
+        conn,
+        "l",
+        Some(app_key),
+        Some((start, end)),
+    );
+    load_usage_trend_with_filter(conn, app_key, range, start, end, &effective_filter)
+}
+
+fn load_usage_trend_with_filter(
+    conn: &rusqlite::Connection,
+    app_key: &str,
+    range: UsageRangePreset,
+    start: i64,
+    end: i64,
+    effective_filter: &str,
 ) -> Result<Vec<UsageTrendBucket>, AppError> {
     let mut buckets = empty_usage_trend(range);
     let positions = buckets
@@ -2554,7 +2808,6 @@ fn load_usage_trend(
         UsageRangePreset::Custom(_) => "date(l.created_at, 'unixepoch', 'localtime')",
     };
     let total_tokens_expr = usage_stats_total_tokens_sql(Some("l"));
-    let effective_filter = crate::services::usage_stats::effective_usage_log_filter("l");
     let sql = format!(
         "SELECT
             {bucket_expr} AS bucket,
@@ -2688,15 +2941,31 @@ type DailyModelQueryRow = (String, String, bool, i64, f64, i64, i64, i64, i64);
 /// residual cell per day. Model text is bounded before grouping so arbitrary
 /// upstream identifiers cannot make this automatic home-page query materialize
 /// an unbounded number of large strings in the TUI process.
+#[cfg(test)]
 fn load_usage_daily_models(
     conn: &rusqlite::Connection,
     app_key: &str,
     start: i64,
     end: i64,
 ) -> Result<Vec<UsageDailyModelBucket>, AppError> {
+    let effective_filter = crate::services::usage_stats::effective_usage_log_filter_for_scope(
+        conn,
+        "l",
+        Some(app_key),
+        Some((start, end)),
+    );
+    load_usage_daily_models_with_filter(conn, app_key, start, end, &effective_filter)
+}
+
+fn load_usage_daily_models_with_filter(
+    conn: &rusqlite::Connection,
+    app_key: &str,
+    start: i64,
+    end: i64,
+    effective_filter: &str,
+) -> Result<Vec<UsageDailyModelBucket>, AppError> {
     let total_tokens_expr = usage_stats_total_tokens_sql(Some("l"));
     let fresh_input_expr = crate::services::sql_helpers::fresh_input_sql("l");
-    let effective_filter = crate::services::usage_stats::effective_usage_log_filter("l");
     let model_expr = usage_model_group_sql("l.");
     let sql = format!(
         "WITH raw AS (
@@ -3003,14 +3272,134 @@ pub fn build_usage_daily_chart_series(
     }
 }
 
+fn sort_and_truncate_top_providers(
+    mut rows: Vec<UsageProviderStatsRow>,
+) -> Vec<UsageProviderStatsRow> {
+    rows.sort_by(|a, b| {
+        b.total_cost_usd
+            .total_cmp(&a.total_cost_usd)
+            .then_with(|| b.request_count.cmp(&a.request_count))
+    });
+    rows.truncate(8);
+    rows
+}
+
+fn load_usage_fixed_top_providers(
+    conn: &rusqlite::Connection,
+    app_key: &str,
+    today_start: i64,
+    seven_start: i64,
+    thirty_start: i64,
+    now: i64,
+    effective_filter: &str,
+) -> Result<
+    (
+        Vec<UsageProviderStatsRow>,
+        Vec<UsageProviderStatsRow>,
+        Vec<UsageProviderStatsRow>,
+    ),
+    AppError,
+> {
+    let total_tokens_expr = usage_stats_total_tokens_sql(Some("l"));
+    let provider_name_expr = usage_provider_name_sql("l", "p");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT
+            CASE WHEN substr(CAST(l.provider_id AS TEXT), {text_probe}, 1) <> ''
+                THEN substr(CAST(l.provider_id AS TEXT), 1, {marked_limit}) || '…'
+                ELSE substr(CAST(l.provider_id AS TEXT), 1, {text_limit}) END,
+            CASE WHEN substr(CAST({provider_name_expr} AS TEXT), {text_probe}, 1) <> ''
+                THEN substr(CAST({provider_name_expr} AS TEXT), 1, {marked_limit}) || '…'
+                ELSE substr(CAST({provider_name_expr} AS TEXT), 1, {text_limit}) END,
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 AND l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 THEN {total_tokens_expr} ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 THEN CAST(l.total_cost_usd AS REAL) ELSE 0.0 END), 0.0),
+            AVG(CASE WHEN l.created_at >= ?5 AND l.latency_ms > 0 THEN l.latency_ms END),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 AND l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 THEN {total_tokens_expr} ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 THEN CAST(l.total_cost_usd AS REAL) ELSE 0.0 END), 0.0),
+            AVG(CASE WHEN l.created_at >= ?4 AND l.latency_ms > 0 THEN l.latency_ms END),
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM({total_tokens_expr}), 0),
+            COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0.0),
+            AVG(CASE WHEN l.latency_ms > 0 THEN l.latency_ms END)
+         FROM proxy_request_logs l
+         LEFT JOIN providers p ON p.id = l.provider_id AND p.app_type = l.app_type
+         WHERE l.app_type = ?1 AND l.created_at >= ?2 AND l.created_at <= ?3
+           AND {effective_filter}
+         GROUP BY l.provider_id, p.name",
+        text_limit = USAGE_TEXT_MAX_CHARS,
+        text_probe = USAGE_TEXT_MAX_CHARS.saturating_add(1),
+        marked_limit = USAGE_TEXT_MAX_CHARS.saturating_sub(1),
+    ))?;
+
+    let mut today_rows = Vec::new();
+    let mut seven_rows = Vec::new();
+    let mut thirty_rows = Vec::new();
+    let mapped = stmt.query_map(
+        params![app_key, thirty_start, now, seven_start, today_start],
+        |row| {
+            let provider_id: String = row.get(0)?;
+            let provider_name = normalize_optional_string(row.get::<_, Option<String>>(1)?);
+            let read_slice = |offset: usize| -> rusqlite::Result<UsageProviderStatsRow> {
+                Ok(UsageProviderStatsRow {
+                    provider_id: provider_id.clone(),
+                    provider_name: provider_name.clone(),
+                    request_count: non_negative_u64(row.get::<_, i64>(offset)?),
+                    success_count: non_negative_u64(row.get::<_, i64>(offset + 1)?),
+                    total_tokens: non_negative_u64(row.get::<_, i64>(offset + 2)?),
+                    total_cost_usd: row.get::<_, f64>(offset + 3)?.max(0.0),
+                    avg_latency_ms: optional_average_u64(row.get::<_, Option<f64>>(offset + 4)?),
+                })
+            };
+            Ok((read_slice(2)?, read_slice(7)?, read_slice(12)?))
+        },
+    )?;
+    for row in mapped {
+        let (r_today, r_7d, r_30d) = row?;
+        if r_today.request_count > 0 {
+            today_rows.push(r_today);
+        }
+        if r_7d.request_count > 0 {
+            seven_rows.push(r_7d);
+        }
+        if r_30d.request_count > 0 {
+            thirty_rows.push(r_30d);
+        }
+    }
+    Ok((
+        sort_and_truncate_top_providers(today_rows),
+        sort_and_truncate_top_providers(seven_rows),
+        sort_and_truncate_top_providers(thirty_rows),
+    ))
+}
+
+#[cfg(test)]
 fn load_usage_top_providers(
     conn: &rusqlite::Connection,
     app_key: &str,
     start: i64,
     end: i64,
 ) -> Result<Vec<UsageProviderStatsRow>, AppError> {
+    let effective_filter = crate::services::usage_stats::effective_usage_log_filter_for_scope(
+        conn,
+        "l",
+        Some(app_key),
+        Some((start, end)),
+    );
+    load_usage_top_providers_with_filter(conn, app_key, start, end, &effective_filter)
+}
+
+fn load_usage_top_providers_with_filter(
+    conn: &rusqlite::Connection,
+    app_key: &str,
+    start: i64,
+    end: i64,
+    effective_filter: &str,
+) -> Result<Vec<UsageProviderStatsRow>, AppError> {
     let total_tokens_expr = usage_stats_total_tokens_sql(Some("l"));
-    let effective_filter = crate::services::usage_stats::effective_usage_log_filter("l");
     let provider_name_expr = usage_provider_name_sql("l", "p");
     let mut stmt = conn.prepare(&format!(
         "SELECT
@@ -3052,14 +3441,127 @@ fn load_usage_top_providers(
     rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
 }
 
+fn sort_and_truncate_top_models(mut rows: Vec<UsageModelStatsRow>) -> Vec<UsageModelStatsRow> {
+    rows.sort_by(|a, b| {
+        b.total_cost_usd
+            .total_cmp(&a.total_cost_usd)
+            .then_with(|| b.request_count.cmp(&a.request_count))
+    });
+    rows.truncate(8);
+    rows
+}
+
+fn load_usage_fixed_top_models(
+    conn: &rusqlite::Connection,
+    app_key: &str,
+    today_start: i64,
+    seven_start: i64,
+    thirty_start: i64,
+    now: i64,
+    effective_filter: &str,
+) -> Result<
+    (
+        Vec<UsageModelStatsRow>,
+        Vec<UsageModelStatsRow>,
+        Vec<UsageModelStatsRow>,
+    ),
+    AppError,
+> {
+    let total_tokens_expr = usage_stats_total_tokens_sql(Some("l"));
+    let mut stmt = conn.prepare(&format!(
+        "SELECT
+            CASE
+                WHEN substr(CAST(COALESCE(NULLIF(TRIM(l.model), ''), 'unknown') AS TEXT), {text_probe}, 1) <> ''
+                THEN substr(CAST(COALESCE(NULLIF(TRIM(l.model), ''), 'unknown') AS TEXT), 1, {marked_limit}) || '…'
+                ELSE substr(CAST(COALESCE(NULLIF(TRIM(l.model), ''), 'unknown') AS TEXT), 1, {text_limit})
+            END AS model_name,
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 AND l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 THEN {total_tokens_expr} ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?5 THEN CAST(l.total_cost_usd AS REAL) ELSE 0.0 END), 0.0),
+            AVG(CASE WHEN l.created_at >= ?5 AND l.latency_ms > 0 THEN l.latency_ms END),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 AND l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 THEN {total_tokens_expr} ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN l.created_at >= ?4 THEN CAST(l.total_cost_usd AS REAL) ELSE 0.0 END), 0.0),
+            AVG(CASE WHEN l.created_at >= ?4 AND l.latency_ms > 0 THEN l.latency_ms END),
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM({total_tokens_expr}), 0),
+            COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0.0),
+            AVG(CASE WHEN l.latency_ms > 0 THEN l.latency_ms END)
+         FROM proxy_request_logs l
+         WHERE l.app_type = ?1 AND l.created_at >= ?2 AND l.created_at <= ?3
+           AND {effective_filter}
+         GROUP BY COALESCE(NULLIF(TRIM(l.model), ''), 'unknown')",
+        text_limit = USAGE_TEXT_MAX_CHARS,
+        text_probe = USAGE_TEXT_MAX_CHARS.saturating_add(1),
+        marked_limit = USAGE_TEXT_MAX_CHARS.saturating_sub(1),
+    ))?;
+
+    let mut today_rows = Vec::new();
+    let mut seven_rows = Vec::new();
+    let mut thirty_rows = Vec::new();
+    let mapped = stmt.query_map(
+        params![app_key, thirty_start, now, seven_start, today_start],
+        |row| {
+            let model: String = row.get(0)?;
+            let read_slice = |offset: usize| -> rusqlite::Result<UsageModelStatsRow> {
+                Ok(UsageModelStatsRow {
+                    model: model.clone(),
+                    request_count: non_negative_u64(row.get::<_, i64>(offset)?),
+                    success_count: non_negative_u64(row.get::<_, i64>(offset + 1)?),
+                    total_tokens: non_negative_u64(row.get::<_, i64>(offset + 2)?),
+                    total_cost_usd: row.get::<_, f64>(offset + 3)?.max(0.0),
+                    avg_latency_ms: optional_average_u64(row.get::<_, Option<f64>>(offset + 4)?),
+                })
+            };
+            Ok((read_slice(1)?, read_slice(6)?, read_slice(11)?))
+        },
+    )?;
+    for row in mapped {
+        let (r_today, r_7d, r_30d) = row?;
+        if r_today.request_count > 0 {
+            today_rows.push(r_today);
+        }
+        if r_7d.request_count > 0 {
+            seven_rows.push(r_7d);
+        }
+        if r_30d.request_count > 0 {
+            thirty_rows.push(r_30d);
+        }
+    }
+    Ok((
+        sort_and_truncate_top_models(today_rows),
+        sort_and_truncate_top_models(seven_rows),
+        sort_and_truncate_top_models(thirty_rows),
+    ))
+}
+
+#[cfg(test)]
 fn load_usage_top_models(
     conn: &rusqlite::Connection,
     app_key: &str,
     start: i64,
     end: i64,
 ) -> Result<Vec<UsageModelStatsRow>, AppError> {
+    let effective_filter = crate::services::usage_stats::effective_usage_log_filter_for_scope(
+        conn,
+        "l",
+        Some(app_key),
+        Some((start, end)),
+    );
+    load_usage_top_models_with_filter(conn, app_key, start, end, &effective_filter)
+}
+
+fn load_usage_top_models_with_filter(
+    conn: &rusqlite::Connection,
+    app_key: &str,
+    start: i64,
+    end: i64,
+    effective_filter: &str,
+) -> Result<Vec<UsageModelStatsRow>, AppError> {
     let total_tokens_expr = usage_stats_total_tokens_sql(Some("l"));
-    let effective_filter = crate::services::usage_stats::effective_usage_log_filter("l");
     let mut stmt = conn.prepare(&format!(
         "SELECT
             CASE
@@ -3097,19 +3599,37 @@ fn load_usage_top_models(
     rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
 }
 
+#[cfg(test)]
 fn load_usage_recent_logs(
     conn: &rusqlite::Connection,
     app_key: &str,
     range: Option<(i64, i64)>,
     limit: u16,
 ) -> Result<Vec<UsageLogRow>, AppError> {
-    Ok(load_usage_log_page(
+    let effective_filter = crate::services::usage_stats::effective_usage_log_filter_for_scope(
+        conn,
+        "l",
+        Some(app_key),
+        range,
+    );
+    load_usage_recent_logs_with_filter(conn, app_key, range, limit, &effective_filter)
+}
+
+fn load_usage_recent_logs_with_filter(
+    conn: &rusqlite::Connection,
+    app_key: &str,
+    range: Option<(i64, i64)>,
+    limit: u16,
+    effective_filter: &str,
+) -> Result<Vec<UsageLogRow>, AppError> {
+    Ok(load_usage_log_page_with_filter(
         conn,
         app_key,
         range,
         None,
         UsageLogPageDirection::Older,
         usize::from(limit),
+        effective_filter,
     )?
     .rows)
 }
@@ -3122,42 +3642,71 @@ fn load_usage_log_page(
     direction: UsageLogPageDirection,
     limit: usize,
 ) -> Result<UsageLogPage, AppError> {
+    let effective_filter = crate::services::usage_stats::effective_usage_log_filter_for_scope(
+        conn,
+        "l",
+        Some(app_key),
+        range,
+    );
+    load_usage_log_page_with_filter(
+        conn,
+        app_key,
+        range,
+        cursor,
+        direction,
+        limit,
+        &effective_filter,
+    )
+}
+
+fn load_usage_log_page_with_filter(
+    conn: &rusqlite::Connection,
+    app_key: &str,
+    range: Option<(i64, i64)>,
+    cursor: Option<&UsageLogCursor>,
+    direction: UsageLogPageDirection,
+    limit: usize,
+    effective_filter: &str,
+) -> Result<UsageLogPage, AppError> {
     let limit = limit.min(USAGE_LOG_PAGE_SIZE);
     let query_limit = limit.saturating_add(1);
     let mut rows = Vec::with_capacity(query_limit);
     match cursor {
         Some(cursor) => {
-            let same_timestamp = build_usage_log_page_query(
+            let same_timestamp = build_usage_log_page_query_with_filter(
                 app_key,
                 range,
                 Some(cursor),
                 direction,
                 UsageLogSeekPart::SameTimestamp,
                 query_limit,
+                effective_filter,
             );
             append_usage_log_query_rows(conn, same_timestamp, &mut rows)?;
 
             let remaining = query_limit.saturating_sub(rows.len());
             if remaining > 0 {
-                let cross_timestamp = build_usage_log_page_query(
+                let cross_timestamp = build_usage_log_page_query_with_filter(
                     app_key,
                     range,
                     Some(cursor),
                     direction,
                     UsageLogSeekPart::CrossTimestamp,
                     remaining,
+                    effective_filter,
                 );
                 append_usage_log_query_rows(conn, cross_timestamp, &mut rows)?;
             }
         }
         None => {
-            let head = build_usage_log_page_query(
+            let head = build_usage_log_page_query_with_filter(
                 app_key,
                 range,
                 None,
                 direction,
                 UsageLogSeekPart::Head,
                 query_limit,
+                effective_filter,
             );
             append_usage_log_query_rows(conn, head, &mut rows)?;
         }
@@ -3203,6 +3752,7 @@ fn append_usage_log_query_rows(
     Ok(())
 }
 
+#[cfg(test)]
 fn build_usage_log_page_query(
     app_key: &str,
     range: Option<(i64, i64)>,
@@ -3212,6 +3762,26 @@ fn build_usage_log_page_query(
     limit: usize,
 ) -> UsageLogSqlQuery {
     let effective_filter = crate::services::usage_stats::effective_usage_log_filter("l");
+    build_usage_log_page_query_with_filter(
+        app_key,
+        range,
+        cursor,
+        direction,
+        part,
+        limit,
+        &effective_filter,
+    )
+}
+
+fn build_usage_log_page_query_with_filter(
+    app_key: &str,
+    range: Option<(i64, i64)>,
+    cursor: Option<&UsageLogCursor>,
+    direction: UsageLogPageDirection,
+    part: UsageLogSeekPart,
+    limit: usize,
+    effective_filter: &str,
+) -> UsageLogSqlQuery {
     let provider_name_expr = usage_provider_name_sql("l", "p");
     let mut filters = vec!["l.app_type = ?".to_string()];
     let mut values = vec![rusqlite::types::Value::Text(app_key.to_string())];
@@ -3242,7 +3812,7 @@ fn build_usage_log_page_query(
         }
         _ => unreachable!("usage log seek part must match cursor presence"),
     }
-    filters.push(effective_filter);
+    filters.push(effective_filter.to_string());
     let query_limit = limit.min(USAGE_LOG_PAGE_SIZE.saturating_add(1)) as i64;
     values.push(rusqlite::types::Value::Integer(query_limit));
 
@@ -3308,7 +3878,12 @@ fn load_usage_log_detail(
     range: Option<(i64, i64)>,
     rowid: i64,
 ) -> Result<Option<UsageLogRow>, AppError> {
-    let effective_filter = crate::services::usage_stats::effective_usage_log_filter("l");
+    let effective_filter = crate::services::usage_stats::effective_usage_log_filter_for_scope(
+        conn,
+        "l",
+        Some(app_key),
+        range,
+    );
     let provider_name_expr = usage_provider_name_sql("l", "p");
     let mut filters = vec!["l.rowid = ?".to_string(), "l.app_type = ?".to_string()];
     let mut values = vec![
@@ -3320,7 +3895,7 @@ fn load_usage_log_detail(
         values.push(rusqlite::types::Value::Integer(start));
         values.push(rusqlite::types::Value::Integer(end));
     }
-    filters.push(effective_filter);
+    filters.push(effective_filter.to_string());
 
     let sql = format!(
         "SELECT
@@ -3427,12 +4002,27 @@ fn usage_log_text_truncation_mask_sql(provider_name_expr: &str) -> String {
     .join(" | ")
 }
 
+#[cfg(test)]
 fn load_usage_logs_total(
     conn: &rusqlite::Connection,
     app_key: &str,
     range: Option<(i64, i64)>,
 ) -> Result<u64, AppError> {
-    let effective_filter = crate::services::usage_stats::effective_usage_log_filter("l");
+    let effective_filter = crate::services::usage_stats::effective_usage_log_filter_for_scope(
+        conn,
+        "l",
+        Some(app_key),
+        range,
+    );
+    load_usage_logs_total_with_filter(conn, app_key, range, &effective_filter)
+}
+
+fn load_usage_logs_total_with_filter(
+    conn: &rusqlite::Connection,
+    app_key: &str,
+    range: Option<(i64, i64)>,
+    effective_filter: &str,
+) -> Result<u64, AppError> {
     let count = match range {
         Some((start, end)) => conn.query_row(
             &format!(
@@ -3513,6 +4103,8 @@ fn usage_provider_name_sql(log_alias: &str, provider_alias: &str) -> String {
          WHEN '_codex_session' THEN 'Codex (Session)' \
          WHEN '_gemini_session' THEN 'Gemini (Session)' \
          WHEN '_opencode_session' THEN 'OpenCode (Session)' \
+         WHEN '_pi_session' THEN 'Pi (Session)' \
+         WHEN '_agy_session' THEN 'Antigravity (Session)' \
          ELSE {log_alias}.provider_id END)"
     )
 }
@@ -3559,43 +4151,61 @@ fn load_proxy_snapshot_from_state(
     runtime.block_on(load_proxy_snapshot_from_state_async(state, app_type))
 }
 
+fn load_proxy_snapshot_db_only_from_state(
+    state: &AppState,
+    app_type: &AppType,
+) -> Result<ProxySnapshot, AppError> {
+    build_proxy_snapshot_from_db_and_status(
+        state,
+        app_type,
+        crate::proxy::types::ProxyStatus::default(),
+    )
+}
+
 pub(crate) async fn load_proxy_snapshot_from_state_async(
     state: &AppState,
     app_type: &AppType,
 ) -> Result<ProxySnapshot, AppError> {
-    let current_app = app_type.as_str().to_string();
-    let config = state.db.get_global_proxy_config_or_default().await?;
-    let app_proxy_config = state
-        .db
-        .get_proxy_config_for_app_or_default(app_type.as_str())
-        .await?;
-    let configured_listen_port = state.db.get_app_proxy_preferred_port(app_type.as_str())?;
     let runtime_status = state
         .proxy_service
         .get_status_snapshot_for_app(app_type)
         .await;
+    build_proxy_snapshot_from_db_and_status(state, app_type, runtime_status)
+}
+
+fn build_proxy_snapshot_from_db_and_status(
+    state: &AppState,
+    app_type: &AppType,
+    runtime_status: crate::proxy::types::ProxyStatus,
+) -> Result<ProxySnapshot, AppError> {
+    let current_app = app_type.as_str().to_string();
+    let config = state.db.get_global_proxy_config_or_default_sync()?;
+    let app_proxy_config = state
+        .db
+        .get_proxy_config_for_app_or_default_sync(app_type.as_str())?;
+    let configured_listen_port = state.db.get_app_proxy_preferred_port(app_type.as_str())?;
     let claude_takeover = state
         .db
-        .get_proxy_config_for_app_or_default("claude")
-        .await?
+        .get_proxy_config_for_app_or_default_sync("claude")?
         .enabled;
     let codex_takeover = state
         .db
-        .get_proxy_config_for_app_or_default("codex")
-        .await?
+        .get_proxy_config_for_app_or_default_sync("codex")?
         .enabled;
     let gemini_takeover = state
         .db
-        .get_proxy_config_for_app_or_default("gemini")
-        .await?
+        .get_proxy_config_for_app_or_default_sync("gemini")?
+        .enabled;
+    let agy_takeover = state
+        .db
+        .get_proxy_config_for_app_or_default_sync("agy")?
         .enabled;
 
     let current_app_target = proxy_target_snapshot_for_app(&runtime_status, &current_app);
     let provider_health = Arc::new(
         state
             .db
-            .list_provider_health_for_app(app_type.as_str())
-            .await?
+            .list_provider_health_for_app_sync(app_type.as_str())?
             .into_iter()
             .map(|health| {
                 (
@@ -3628,8 +4238,7 @@ pub(crate) async fn load_proxy_snapshot_from_state_async(
         .unwrap_or(configured_listen_port);
     let default_cost_multiplier = state
         .db
-        .get_default_cost_multiplier_or_default(app_type.as_str())
-        .await
+        .get_default_cost_multiplier_or_default_sync(app_type.as_str())
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
@@ -3644,6 +4253,7 @@ pub(crate) async fn load_proxy_snapshot_from_state_async(
         claude_takeover,
         codex_takeover,
         gemini_takeover,
+        agy_takeover,
         default_cost_multiplier,
         configured_listen_address: config.listen_address.clone(),
         configured_listen_port,
@@ -3680,7 +4290,7 @@ pub(crate) async fn load_provider_runtime_snapshot_from_state_async(
     // takeover setup. Refresh its in-memory provider projection only after the
     // daemon call has completed.
     state.reload_config_snapshot_from_db()?;
-    let providers = load_providers_with_mode(state, app_type, ProviderLoadMode::SyncLive)?;
+    let providers = load_providers_with_mode(state, app_type, ProviderLoadMode::SyncLive, None)?;
     let proxy = load_proxy_snapshot_from_state_async(state, app_type).await?;
     Ok(ProviderRuntimeSnapshot { providers, proxy })
 }
@@ -3699,9 +4309,11 @@ fn proxy_target_snapshot_for_app(
         })
 }
 
-fn load_skills_snapshot() -> Result<SkillsSnapshot, AppError> {
+fn load_skills_snapshot_after_migration_from_state(
+    state: &AppState,
+) -> Result<SkillsSnapshot, AppError> {
     Ok(skills_snapshot_from_index(
-        SkillService::load_index_after_migration()?,
+        SkillService::load_index_after_migration_with_db(&state.db)?,
     ))
 }
 
@@ -5986,12 +6598,14 @@ base_url = "https://current.example.com/v1"
             claude_takeover: true,
             codex_takeover: false,
             gemini_takeover: true,
+            agy_takeover: true,
             ..ProxySnapshot::default()
         };
 
         assert_eq!(snapshot.takeover_enabled_for(&AppType::Claude), Some(true));
         assert_eq!(snapshot.takeover_enabled_for(&AppType::Codex), Some(false));
         assert_eq!(snapshot.takeover_enabled_for(&AppType::Gemini), Some(true));
+        assert_eq!(snapshot.takeover_enabled_for(&AppType::Agy), Some(true));
         assert_eq!(snapshot.takeover_enabled_for(&AppType::OpenCode), None);
     }
 
@@ -6146,7 +6760,8 @@ base_url = "https://current.example.com/v1"
         std::fs::write(openclaw_dir.join("openclaw.json"), source).expect("write openclaw config");
 
         let state = load_state().expect("load state");
-        let snapshot = load_config_snapshot(&state, &AppType::OpenClaw).expect("load snapshot");
+        let snapshot =
+            load_config_snapshot(&state, &AppType::OpenClaw, None).expect("load snapshot");
 
         assert_eq!(snapshot.openclaw_config_dir.as_ref(), Some(&openclaw_dir));
         assert_eq!(
@@ -6204,7 +6819,8 @@ base_url = "https://current.example.com/v1"
         std::fs::write(openclaw_dir.join("openclaw.json"), source).expect("write openclaw config");
 
         let state = load_state().expect("load state");
-        let snapshot = load_config_snapshot(&state, &AppType::OpenClaw).expect("load snapshot");
+        let snapshot =
+            load_config_snapshot(&state, &AppType::OpenClaw, None).expect("load snapshot");
 
         assert!(snapshot
             .openclaw_warnings
@@ -6224,7 +6840,7 @@ base_url = "https://current.example.com/v1"
         let _home = HomeGuard::set(temp.path());
 
         let state = load_state().expect("load state");
-        let snapshot = load_config_snapshot(&state, &AppType::Claude).expect("load snapshot");
+        let snapshot = load_config_snapshot(&state, &AppType::Claude, None).expect("load snapshot");
 
         assert!(snapshot.openclaw_config_path.is_none());
         assert!(snapshot.openclaw_config_dir.is_none());
@@ -7089,5 +7705,277 @@ base_url = "https://current.example.com/v1"
             provider_display_name(&AppType::Claude, &row),
             "Saved Snapshot Name"
         );
+    }
+
+    #[test]
+    fn consolidated_usage_fixed_snapshot_matches_single_range_queries() -> Result<(), AppError> {
+        let db = crate::Database::memory()?;
+        let today = chrono::Local::now().date_naive();
+        let noon_ts = |days_ago: u64| -> i64 {
+            let date = today
+                .checked_sub_days(chrono::Days::new(days_ago))
+                .expect("valid date");
+            let naive = date.and_hms_opt(12, 0, 0).expect("noon");
+            chrono::Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .or_else(|| chrono::Local.from_local_datetime(&naive).latest())
+                .expect("local datetime")
+                .timestamp()
+        };
+        let ts_today = noon_ts(0);
+        let ts_3d = noon_ts(3);
+        let ts_12d = noon_ts(12);
+        let ts_45d = noon_ts(45);
+
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO providers (id, app_type, name, settings_config, meta)
+                 VALUES ('p1', 'claude', 'Alpha', '{}', '{}'),
+                        ('p2', 'claude', 'Beta', '{}', '{}')",
+                [],
+            )
+            .expect("insert providers");
+
+            let insert_row = |id: &str,
+                              pid: &str,
+                              model: &str,
+                              in_tok: i64,
+                              out_tok: i64,
+                              cost: &str,
+                              lat: i64,
+                              ts: i64,
+                              src: &str| {
+                conn.execute(
+                    "INSERT INTO proxy_request_logs (
+                        request_id, provider_id, app_type, model, request_model,
+                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                        input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd,
+                        total_cost_usd, latency_ms, status_code, created_at, data_source
+                    ) VALUES (?1, ?2, 'claude', ?3, ?3, ?4, ?5, 10, 0, '0.1', '0.1', '0', '0', ?6, ?7, 200, ?8, ?9)",
+                    rusqlite::params![id, pid, model, in_tok, out_tok, cost, lat, ts, src],
+                )
+                .expect("insert log");
+            };
+
+            insert_row(
+                "today-proxy",
+                "p1",
+                "claude-sonnet-4-5",
+                100,
+                50,
+                "2.50",
+                120,
+                ts_today,
+                "proxy",
+            );
+            // Covered duplicate session row within ±600s -> must be deduped.
+            insert_row(
+                "today-sess-dup",
+                "_claude_session",
+                "claude-sonnet-4-5",
+                100,
+                50,
+                "2.50",
+                0,
+                ts_today + 5,
+                "session_log",
+            );
+            insert_row(
+                "three-days-sess",
+                "p2",
+                "claude-haiku-4-5",
+                200,
+                80,
+                "1.25",
+                0,
+                ts_3d,
+                "session_log",
+            );
+            insert_row(
+                "twelve-days-proxy",
+                "p1",
+                "claude-opus-4-6",
+                300,
+                90,
+                "4.00",
+                240,
+                ts_12d,
+                "proxy",
+            );
+            insert_row(
+                "old-outside-30d",
+                "p2",
+                "claude-opus-4-6",
+                500,
+                100,
+                "9.00",
+                300,
+                ts_45d,
+                "proxy",
+            );
+        }
+
+        let conn = lock_conn!(db.conn);
+        let now = chrono::Local::now().timestamp().max(ts_today + 60);
+        let today_start = usage_range_start(UsageRangePreset::Today);
+        let seven_start = usage_range_start(UsageRangePreset::SevenDays);
+        let thirty_start = usage_range_start(UsageRangePreset::ThirtyDays);
+        let filter_30d = crate::services::usage_stats::effective_usage_log_filter_for_scope(
+            &conn,
+            "l",
+            Some("claude"),
+            Some((thirty_start, now)),
+        );
+        let snap =
+            load_usage_fixed_snapshot_from_conn(&conn, "claude", thirty_start, now, &filter_30d)
+                .expect("consolidated snapshot");
+
+        let ref_today = load_usage_summary(&conn, "claude", today_start, now).expect("ref today");
+        let ref_7d = load_usage_summary(&conn, "claude", seven_start, now).expect("ref 7d");
+        let ref_30d = load_usage_summary(&conn, "claude", thirty_start, now).expect("ref 30d");
+        assert_eq!(snap.summary_today.total_requests, ref_today.total_requests);
+        assert_eq!(snap.summary_today.total_tokens, ref_today.total_tokens);
+        assert_eq!(snap.summary_today.avg_latency_ms, ref_today.avg_latency_ms);
+        assert_eq!(snap.summary_7d.total_requests, ref_7d.total_requests);
+        assert_eq!(snap.summary_7d.total_tokens, ref_7d.total_tokens);
+        assert_eq!(snap.summary_7d.avg_latency_ms, ref_7d.avg_latency_ms);
+        assert_eq!(snap.summary_30d.total_requests, ref_30d.total_requests);
+        assert_eq!(snap.summary_30d.total_tokens, ref_30d.total_tokens);
+        assert_eq!(snap.summary_30d.avg_latency_ms, ref_30d.avg_latency_ms);
+
+        let ref_trend_7d = load_usage_trend_with_filter(
+            &conn,
+            "claude",
+            UsageRangePreset::SevenDays,
+            seven_start,
+            now,
+            &filter_30d,
+        )
+        .expect("ref trend 7d");
+        assert_eq!(snap.trends_7d.len(), ref_trend_7d.len());
+        for (got, expected) in snap.trends_7d.iter().zip(ref_trend_7d.iter()) {
+            assert_eq!(got.key, expected.key);
+            assert_eq!(got.request_count, expected.request_count);
+            assert_eq!(got.total_tokens, expected.total_tokens);
+            assert!((got.total_cost_usd - expected.total_cost_usd).abs() < 1e-9);
+        }
+
+        let ref_top_p_7d =
+            load_usage_top_providers_with_filter(&conn, "claude", seven_start, now, &filter_30d)
+                .expect("ref prov 7d");
+        let ref_top_m_30d =
+            load_usage_top_models_with_filter(&conn, "claude", thirty_start, now, &filter_30d)
+                .expect("ref mod 30d");
+        assert_eq!(snap.top_providers_7d.len(), ref_top_p_7d.len());
+        assert_eq!(
+            snap.top_providers_7d[0].provider_id,
+            ref_top_p_7d[0].provider_id
+        );
+        assert_eq!(snap.top_models_30d.len(), ref_top_m_30d.len());
+        assert_eq!(snap.top_models_30d[0].model, ref_top_m_30d[0].model);
+        assert_eq!(snap.logs_total, 4);
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn load_proxy_snapshot_db_only_reads_db_fields_without_tokio_runtime() {
+        let _guard = lock_test_home_and_settings();
+        let temp = tempdir().expect("create tempdir");
+        let _home = HomeGuard::set(temp.path());
+
+        let state = load_state().expect("initialize state");
+        state
+            .db
+            .set_app_proxy_preferred_port("claude", 24567)
+            .expect("set preferred port");
+        let snapshot = load_proxy_snapshot_db_only_from_state(&state, &AppType::Claude)
+            .expect("load db-only proxy snapshot");
+
+        assert_eq!(snapshot.configured_listen_port, 24567);
+        assert_eq!(snapshot.listen_port, 24567);
+        assert!(!snapshot.running);
+        assert!(snapshot.current_app_target.is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn reload_preserving_usage_pricing_keeps_usage_and_pricing_and_bumps_reload_token() {
+        let _guard = lock_test_home_and_settings();
+        let temp = tempdir().expect("create tempdir");
+        let _home = HomeGuard::set(temp.path());
+
+        let mut data = UiData::load(&AppType::Claude).expect("initial load");
+        data.usage.summary_today.total_requests = 42;
+        data.pricing.recent_unknown_models = 7;
+        let previous_token = data.reload_token;
+
+        let refreshed = data
+            .reload_preserving_usage_pricing(&AppType::Claude)
+            .expect("reload preserving usage pricing");
+
+        assert_eq!(refreshed.usage.summary_today.total_requests, 42);
+        assert_eq!(refreshed.pricing.recent_unknown_models, 7);
+        assert_ne!(refreshed.reload_token, previous_token);
+    }
+
+    #[test]
+    #[serial]
+    fn load_openclaw_config_snapshot_handles_missing_valid_and_corrupt_via_single_read() {
+        let _guard = lock_test_home_and_settings();
+        let temp = tempdir().expect("tempdir");
+        let _home = HomeGuard::set(temp.path());
+        let openclaw_dir = temp.path().join(".openclaw");
+        std::fs::create_dir_all(&openclaw_dir).expect("create openclaw dir");
+        let _settings = SettingsGuard::with_openclaw_dir(&openclaw_dir);
+
+        let missing_loaded =
+            crate::openclaw_config::load_openclaw_config_once().expect("load missing");
+        let state = load_state().expect("load state");
+        let missing_snap = load_config_snapshot(&state, &AppType::OpenClaw, Some(&missing_loaded))
+            .expect("load missing snapshot")
+            .openclaw_warnings
+            .expect("warnings vec");
+        assert!(missing_snap.is_empty());
+
+        std::fs::write(
+            openclaw_dir.join("openclaw.json"),
+            r#"{ env: { vars: { A: "1" } }, tools: { profile: "coding" } }"#,
+        )
+        .expect("write valid openclaw json5");
+        let valid_loaded = crate::openclaw_config::load_openclaw_config_once().expect("load valid");
+        let valid_snap = load_config_snapshot(&state, &AppType::OpenClaw, Some(&valid_loaded))
+            .expect("load valid snapshot");
+        assert!(valid_snap
+            .openclaw_warnings
+            .as_ref()
+            .is_some_and(|warnings| warnings.is_empty()));
+        assert_eq!(
+            valid_snap
+                .openclaw_tools
+                .as_ref()
+                .and_then(|t| t.profile.as_deref()),
+            Some("coding")
+        );
+
+        std::fs::write(openclaw_dir.join("openclaw.json"), "{ invalid json5")
+            .expect("write corrupt openclaw json5");
+        let corrupt_loaded =
+            crate::openclaw_config::load_openclaw_config_once().expect("load corrupt");
+        let corrupt_err = load_providers_with_mode(
+            &state,
+            &AppType::OpenClaw,
+            ProviderLoadMode::SyncLive,
+            Some(&corrupt_loaded),
+        )
+        .expect_err("corrupt root should report parse error");
+        assert!(corrupt_err
+            .to_string()
+            .contains("Failed to parse OpenClaw config as JSON5"));
+        let corrupt_warnings = crate::openclaw_config::scan_health_from_loaded(&corrupt_loaded);
+        assert_eq!(corrupt_warnings.len(), 1);
+        assert_eq!(corrupt_warnings[0].code, "config_parse_failed");
     }
 }

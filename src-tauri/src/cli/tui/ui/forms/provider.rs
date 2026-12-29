@@ -246,7 +246,8 @@ fn common_json_preview_value(app_type: &AppType, common_snippet: &str) -> Option
         | AppType::OpenCode
         | AppType::Hermes
         | AppType::OpenClaw
-        | AppType::Pi => None,
+        | AppType::Pi
+        | AppType::Agy => None,
     }
     .filter(Value::is_object)
 }
@@ -1998,6 +1999,9 @@ pub(crate) fn provider_field_label_and_value(
         ProviderAddField::GeminiApiKey => texts::tui_label_api_key().to_string(),
         ProviderAddField::GeminiBaseUrl => texts::tui_label_base_url().to_string(),
         ProviderAddField::GeminiModel => texts::model_label().to_string(),
+        ProviderAddField::AgyWireProtocol => "Wire protocol".to_string(),
+        ProviderAddField::AgyModels => "Models".to_string(),
+        ProviderAddField::AgyCaCertPath => "CA cert path".to_string(),
         ProviderAddField::OpenClawApiProtocol => texts::tui_label_openclaw_api().to_string(),
         ProviderAddField::OpenClawUserAgent => texts::tui_label_openclaw_user_agent().to_string(),
         ProviderAddField::OpenClawModels => texts::tui_label_openclaw_models().to_string(),
@@ -2155,10 +2159,20 @@ pub(crate) fn provider_field_label_and_value(
                 "[ ]".to_string()
             }
         }
-        ProviderAddField::GeminiAuthType => match provider.gemini_auth_type {
-            GeminiAuthType::OAuth => "oauth".to_string(),
-            GeminiAuthType::ApiKey => "api_key".to_string(),
-        },
+        ProviderAddField::GeminiAuthType => {
+            if provider.app_type == AppType::Agy {
+                match provider.gemini_auth_type {
+                    GeminiAuthType::OAuth => "official".to_string(),
+                    GeminiAuthType::ApiKey => "gateway".to_string(),
+                }
+            } else {
+                match provider.gemini_auth_type {
+                    GeminiAuthType::OAuth => "oauth".to_string(),
+                    GeminiAuthType::ApiKey => "api_key".to_string(),
+                }
+            }
+        }
+        ProviderAddField::AgyWireProtocol => provider.agy_wire_protocol.as_str().to_string(),
         ProviderAddField::OpenClawApiProtocol => {
             bounded_trimmed_text_for_display(&provider.opencode_npm_package.value)
         }

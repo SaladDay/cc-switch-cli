@@ -67,31 +67,62 @@ pub enum ConfigCommand {
     S3(config_s3::S3Command),
 }
 
+impl ConfigCommand {
+    /// Returns whether running this subcommand requires eager `AppState` / DB startup.
+    pub fn requires_startup_state(&self) -> bool {
+        match self {
+            ConfigCommand::Path => false,
+            ConfigCommand::Common(config_common::CommonConfigCommand::Format { .. }) => false,
+            ConfigCommand::OpenClaw(cmd) => matches!(
+                cmd,
+                config_openclaw::OpenClawCommand::Dir(
+                    config_openclaw::OpenClawDirCommand::Set { .. }
+                        | config_openclaw::OpenClawDirCommand::Clear
+                )
+            ),
+            _ => true,
+        }
+    }
+}
+
 pub fn execute(cmd: ConfigCommand, app: Option<AppType>) -> Result<(), AppError> {
+    execute_with_state(cmd, app, None)
+}
+
+pub fn execute_with_state(
+    cmd: ConfigCommand,
+    app: Option<AppType>,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     match cmd {
-        ConfigCommand::Show => show_config(),
+        ConfigCommand::Show => show_config(initial_state),
         ConfigCommand::Path => show_path(),
         ConfigCommand::Export { file } => export_config(&file),
-        ConfigCommand::Import { file } => import_config(&file),
+        ConfigCommand::Import { file } => import_config(&file, initial_state),
         ConfigCommand::Backup { name } => backup_config(name.as_deref()),
         ConfigCommand::Restore { backup, file } => {
-            restore_config(backup.as_deref(), file.as_deref())
+            restore_config(backup.as_deref(), file.as_deref(), initial_state)
         }
-        ConfigCommand::Validate => validate_config(),
+        ConfigCommand::Validate => validate_config(initial_state),
         ConfigCommand::Reset => reset_config(),
-        ConfigCommand::Common(cmd) => config_common::execute(cmd, app.unwrap_or(AppType::Claude)),
+        ConfigCommand::Common(cmd) => {
+            config_common::execute_with_state(cmd, app.unwrap_or(AppType::Claude), initial_state)
+        }
         ConfigCommand::OpenClaw(cmd) => config_openclaw::execute(cmd),
         ConfigCommand::WebDav(cmd) => config_webdav::execute(cmd),
         ConfigCommand::S3(cmd) => config_s3::execute(cmd),
     }
 }
 
-fn get_state() -> Result<AppState, AppError> {
-    AppState::try_new()
+fn resolve_state(initial_state: Option<AppState>) -> Result<AppState, AppError> {
+    match initial_state {
+        Some(state) => Ok(state),
+        None => AppState::try_new(),
+    }
 }
 
-fn show_config() -> Result<(), AppError> {
-    let state = get_state()?;
+fn show_config(initial_state: Option<AppState>) -> Result<(), AppError> {
+    let state = resolve_state(initial_state)?;
     let config = state.config.read()?;
 
     println!("{}", highlight("Current Configuration"));
@@ -180,7 +211,7 @@ fn export_config(file: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-fn import_config(file: &Path) -> Result<(), AppError> {
+fn import_config(file: &Path, initial_state: Option<AppState>) -> Result<(), AppError> {
     println!(
         "{}",
         info(&format!(
@@ -215,7 +246,7 @@ fn import_config(file: &Path) -> Result<(), AppError> {
     }
 
     // Perform import
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let (backup_id, post_sync_warning) =
         ConfigService::import_config_from_path_with_warning(file, &state)?;
     print_post_restore_warning(post_sync_warning.as_deref());
@@ -263,7 +294,11 @@ fn backup_config(custom_name: Option<&str>) -> Result<(), AppError> {
     Ok(())
 }
 
-fn restore_config(backup_id: Option<&str>, file_path: Option<&Path>) -> Result<(), AppError> {
+fn restore_config(
+    backup_id: Option<&str>,
+    file_path: Option<&Path>,
+    initial_state: Option<AppState>,
+) -> Result<(), AppError> {
     let config_path = crate::config::get_app_config_path();
 
     // 情况1：指定了备份 ID
@@ -281,7 +316,7 @@ fn restore_config(backup_id: Option<&str>, file_path: Option<&Path>) -> Result<(
             return Ok(());
         }
 
-        let state = get_state()?;
+        let state = resolve_state(initial_state)?;
         let (pre_restore_backup, post_sync_warning) =
             ConfigService::restore_from_backup_id_with_warning(id, &state)?;
         print_post_restore_warning(post_sync_warning.as_deref());
@@ -338,7 +373,7 @@ fn restore_config(backup_id: Option<&str>, file_path: Option<&Path>) -> Result<(
             return Ok(());
         }
 
-        let state = get_state()?;
+        let state = resolve_state(initial_state)?;
         let (pre_restore_backup, post_sync_warning) =
             ConfigService::import_config_from_path_with_warning(file, &state)?;
         print_post_restore_warning(post_sync_warning.as_deref());
@@ -409,7 +444,7 @@ fn restore_config(backup_id: Option<&str>, file_path: Option<&Path>) -> Result<(
         return Ok(());
     }
 
-    let state = get_state()?;
+    let state = resolve_state(initial_state)?;
     let (pre_restore_backup, post_sync_warning) =
         ConfigService::restore_from_backup_id_with_warning(&selected_backup.id, &state)?;
     print_post_restore_warning(post_sync_warning.as_deref());
@@ -443,7 +478,7 @@ fn print_post_restore_warning(error: Option<&str>) {
     println!("{}", warning(crate::t!(&en, &zh)));
 }
 
-fn validate_config() -> Result<(), AppError> {
+fn validate_config(initial_state: Option<AppState>) -> Result<(), AppError> {
     let config_dir = crate::config::get_app_config_dir();
     let db_path = config_dir.join("cc-switch.db");
 
@@ -459,7 +494,14 @@ fn validate_config() -> Result<(), AppError> {
     println!("{} Database file exists", success("✓"));
     println!("Path: {}", db_path.display());
 
-    let db = crate::Database::init()?;
+    let owned_db;
+    let db = match initial_state.as_ref() {
+        Some(state) => state.db.as_ref(),
+        None => {
+            owned_db = crate::Database::init()?;
+            &owned_db
+        }
+    };
     println!("{} Database schema is readable", success("✓"));
 
     // Show some stats

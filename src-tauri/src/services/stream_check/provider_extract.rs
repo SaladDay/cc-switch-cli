@@ -22,6 +22,21 @@ impl StreamCheckService {
             AppType::Hermes => Self::extract_hermes_base_url(provider),
             AppType::OpenClaw => Self::extract_openclaw_base_url(provider),
             AppType::Pi => crate::pi_config::provider_base_url(&provider.settings_config),
+            AppType::Agy => provider
+                .settings_config
+                .pointer("/env/GOOGLE_GEMINI_BASE_URL")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(crate::live::project::agy::gateway_url)
+                .or_else(|| {
+                    provider
+                        .configured_api_key(&AppType::Agy)
+                        .map(|_| crate::live::project::agy::GOOGLE_GEMINI_API_URL.to_string())
+                })
+                .ok_or_else(|| {
+                    AppError::Message("Failed to extract base_url for Antigravity provider".into())
+                }),
             AppType::Claude | AppType::Codex | AppType::Gemini => get_adapter(app_type)
                 .expect("proxy-capable app must have an adapter")
                 .extract_base_url(provider)

@@ -91,18 +91,6 @@ fn oauth_identity(auth: &Value) -> Option<String> {
     codex_auth_has_credential_login_material(auth).then(|| identity(auth))
 }
 
-/// 官方卡要 `auth.json` 里是谁：行里 OAuth 登录的身份，或 API Key 的摘要；行里没存登录
-/// （跟随 Codex 当前的登录）时为空。算进代理契约：两张官方卡要的账号不同，契约就不同，
-/// 代理模式下换路由才会像直连一样换登录。
-pub(crate) fn official_login_requirement(row_auth: &Value) -> Option<String> {
-    if is_api_key_credential(row_auth) {
-        return extract_codex_auth_api_key(row_auth)
-            .and_then(|key| crate::live::engine::digest(Some(key.as_bytes())))
-            .map(|key| format!("api-key:{key}"));
-    }
-    oauth_identity(row_auth)
-}
-
 /// 官方卡的行里存的是 API Key（直连 OpenAI API）：静态凭据，不会过期，照写。
 fn is_api_key_credential(auth: &Value) -> bool {
     extract_codex_auth_api_key(auth).is_some() && !codex_auth_has_credential_login_material(auth)
@@ -166,7 +154,7 @@ pub(crate) fn plan(input: AuthInput<'_>) -> AuthPlan {
         .filter(|auth| !managed && !residue && codex_auth_has_login_material(auth));
 
     if let Some(row_auth) = input.leaving_official {
-        if native.is_none() && !managed {
+        if native.is_none() && !managed && !residue {
             match oauth_identity(row_auth) {
                 Some(id) => {
                     stash.take(&id);
@@ -485,5 +473,36 @@ mod tests {
         let plan = plan(input(Some(&alice), AuthTarget::ProxyThirdParty, ready()));
         assert_eq!(plan.auth, None);
         assert!(plan.login_on_disk);
+    }
+
+    #[test]
+    fn third_party_residue_does_not_invalidate_stashed_oauth_when_leaving_official() {
+        let alice = login("alice");
+        let relay_key = "sk-relay";
+        let residue = json!({ "OPENAI_API_KEY": relay_key });
+        let official_row_auth = residue.clone();
+        let third_party_keys = vec![relay_key.to_string()];
+
+        let mut stash = ready();
+        stash.put(&alice);
+        let stash_before = stash.clone();
+        let alice_id = oauth_identity(&alice).expect("alice identity");
+
+        let away = plan(AuthInput {
+            third_party_keys: &third_party_keys,
+            leaving_official: Some(&official_row_auth),
+            ..input(
+                Some(&residue),
+                AuthTarget::ThirdParty { preserve: true },
+                stash,
+            )
+        });
+
+        assert_eq!(away.auth, Some(None));
+        assert!(!away.login_on_disk);
+
+        let resulting_stash = away.stash.as_ref().unwrap_or(&stash_before);
+        assert_eq!(resulting_stash.logins.get(&alice_id), Some(&alice));
+        assert_eq!(resulting_stash.last.as_deref(), Some(alice_id.as_str()));
     }
 }

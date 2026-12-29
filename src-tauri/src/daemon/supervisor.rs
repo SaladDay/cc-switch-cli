@@ -410,7 +410,8 @@ impl Supervisor {
         }
 
         let takeovers = self.read_takeover_flags().await;
-        let has_active_takeover = takeovers.claude || takeovers.codex || takeovers.gemini;
+        let has_active_takeover =
+            takeovers.claude || takeovers.codex || takeovers.gemini || takeovers.agy;
         if !has_active_takeover {
             if let Err(err) = self.proxy.set_global_enabled(false).await {
                 log::warn!(
@@ -527,9 +528,12 @@ impl Supervisor {
         if teardown_in_progress {
             inner.teardown_in_progress = true;
         }
-        inner
-            .cancelled_apps
-            .extend([AppType::Claude, AppType::Codex, AppType::Gemini]);
+        inner.cancelled_apps.extend([
+            AppType::Claude,
+            AppType::Codex,
+            AppType::Gemini,
+            AppType::Agy,
+        ]);
 
         let workers = inner
             .workers
@@ -621,7 +625,8 @@ impl Supervisor {
             return Response::Error { message: err };
         }
         let takeovers = self.read_takeover_flags().await;
-        let has_active_takeover = takeovers.claude || takeovers.codex || takeovers.gemini;
+        let has_active_takeover =
+            takeovers.claude || takeovers.codex || takeovers.gemini || takeovers.agy;
         let mut global_disable_error = None;
         if !has_active_takeover {
             if let Err(err) = self.proxy.set_global_enabled(false).await {
@@ -728,7 +733,12 @@ impl Supervisor {
         // the inner lock so we don't hold it while running per-app restores
         // (which acquire the file-level state mutation guard).
         let mut active = Vec::new();
-        for app in [AppType::Claude, AppType::Codex, AppType::Gemini] {
+        for app in [
+            AppType::Claude,
+            AppType::Codex,
+            AppType::Gemini,
+            AppType::Agy,
+        ] {
             match self.db.get_proxy_config_for_app(app.as_str()).await {
                 Ok(config) if config.enabled => active.push(app),
                 Ok(_) => {}
@@ -921,6 +931,7 @@ impl Supervisor {
             claude: status.claude,
             codex: status.codex,
             gemini: status.gemini,
+            agy: status.agy,
         }
     }
 
@@ -1174,6 +1185,7 @@ fn parse_app_type(s: &str) -> Option<AppType> {
         "claude" => Some(AppType::Claude),
         "codex" => Some(AppType::Codex),
         "gemini" => Some(AppType::Gemini),
+        "agy" | "antigravity" => Some(AppType::Agy),
         _ => None,
     }
 }

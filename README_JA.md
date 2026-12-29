@@ -6,7 +6,7 @@
 
 **対話型 TUI またはスクリプトで利用できる CLI から、Claude Code、Codex、Gemini、OpenCode、Hermes、OpenClaw、Pi を一元管理できます。**
 
-[![バージョン](https://img.shields.io/badge/version-5.11.4-blue.svg)](https://github.com/saladday/cc-switch-cli/releases)
+[![バージョン](https://img.shields.io/badge/version-5.13.1-blue.svg)](https://github.com/saladday/cc-switch-cli/releases)
 [![対応プラットフォーム](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/saladday/cc-switch-cli/releases)
 [![Rust 製](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
 [![ライセンス](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -34,26 +34,22 @@
 <table>
   <tr>
     <td width="180">
-      <a href="https://88api.ai/sign-up?aff=TeNl">
-        <img src="assets/partners/logos/88api-banner-en.jpg" alt="88API" width="150">
-      </a>
-    </td>
-    <td>
-      本プロジェクトをご支援いただいているトークン集約プラットフォーム 88API に感謝します！88API は、香港の企業が運営する、開発者、クリエイター、AI アプリのユーザーを主な対象としたワンストップのマルチモデル API プラットフォームです。統一されたインターフェースからテキスト、画像、音声、動画のモデルを利用でき、AI コーディング、機械翻訳、コンテンツ制作、ナレーション、画像生成、動画生成などの幅広いワークフローに対応しています。CC-Switch CLI から直接プロバイダーとして追加し、切り替えることができます。国際的な主要決済方法、請求書発行に対応し、企業向けの安定したサービスを提供しています。<a href="https://88api.ai/sign-up?aff=TeNl">こちらのリンク</a>から登録すると、限定のボーナスクレジットを受け取れます！
-    </td>
-  </tr>
-  <tr>
-<td width="180"><a href="https://go.apimart.ai/gh-cc-switch-cli"><img src="assets/partners/logos/apimart.png" alt="APIMart" width="150"></a></td>
-<td>本プロジェクトをご支援いただいている APIMart に感謝します！APIMart は AI 画像・動画生成に特化した低価格 API プラットフォームです。GPT-Image-2 は 1 枚 $0.006 から、1 ドルで 160 枚以上を生成できます。画像と動画を共通の非同期 API で扱い、タスクを送信して ID を取得し、ポーリングまたはコールバックで結果を受け取れます。数万枚の一括生成でもタイムアウトせず、コードを変更せずにモデルを切り替えられます。月額料金なしの従量課金です。<a href="https://go.apimart.ai/gh-cc-switch-cli">こちらから登録</a>してご利用ください。</td>
-</tr>
-  <tr>
-    <td width="180">
       <a href="https://cubence.com/signup?code=SC3M1CAH&source=ccscli">
         <img src="assets/partners/logos/cubence.png" alt="Cubence" width="150">
       </a>
     </td>
     <td>
       本プロジェクトをご支援いただいている <b>Cubence</b> に感謝します！Cubence は、安定性と効率性を重視した API 中継サービスです。2025 年 9 月から運営されており、Claude Code、Codex、Gemini などに対応しています。<a href="https://cubence.com/signup?code=SC3M1CAH&source=ccscli">こちらのリンク</a>から登録し、チャージ時にクーポンコード <code>CCSCLI</code> を入力すると、10% オフになります。
+    </td>
+  </tr>
+  <tr>
+    <td width="180">
+      <a href="https://nekoapi.ai/">
+        <img src="assets/partners/logos/nekocode.jpg" alt="NekoCode" width="150">
+      </a>
+    </td>
+    <td>
+      <b>NekoCode</b> は、Claude、Codex などの AI モデルを利用できる、安定性と効率性に優れた API 中継サービスです。料金は明確で、使った分だけ支払う従量課金制です。CCSCLI ユーザーは、<a href="https://nekoapi.ai/">こちらのリンク</a>から登録し、チャージ時にクーポンコード <code>CCSCLI</code> を入力すると、チャージ料金が 10% オフになります。
     </td>
   </tr>
   <tr>
@@ -75,6 +71,10 @@
     <td>
       1 つの API で、主要モデルをまとめて利用！<a href="https://www.openmodel.ai/?ref=JGDNqZl8"><b>OpenModel</b></a> は、本番運用向けの高可用性 AI API ゲートウェイです。自動フェイルオーバー、最適なチャネルへのインテリジェントなルーティング、本番運用向け SLA により、アプリケーションの速度と安定性を支えます。単一プロバイダーを大きく上回る SLA で、安定性を競争力に変えます。Claude Code、Codex、Gemini CLI にそのまま接続できます。<a href="https://www.openmodel.ai/?ref=JGDNqZl8">こちらのリンク</a>から登録してご利用ください。
     </td>
+  </tr>
+  <tr>
+    <td width="180"><a href="https://www.swiftproxy.net/?ref=ccswitchcli"><img src="assets/partners/logos/swiftproxy.png" alt="Swiftproxy" width="150"></a></td>
+    <td>Swiftproxy は世界 220 以上の拠点で 9,000 万以上のクリーンな住宅用 IP を提供しています。動的・静的な住宅用プロキシを、AI ワークフローや地域をまたぐウェブアクセス、特定地域からの接続が必要なタスクに利用できます。HTTP(S) と SOCKS5 に対応し、接続地域も指定できます。<a href="https://www.swiftproxy.net/?ref=ccswitchcli">Swiftproxy</a> で無料で試せます。クーポンコード <code>PROXY90</code> で 10% 割引になります。</td>
   </tr>
   <tr>
     <td width="180">
