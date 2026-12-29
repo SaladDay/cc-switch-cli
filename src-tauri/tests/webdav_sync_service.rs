@@ -14,9 +14,9 @@ use axum::{
     Router,
 };
 use cc_switch_lib::{
-    get_app_config_dir, set_s3_sync_settings, set_webdav_sync_settings, AppError,
-    AppState as CcAppState, Database, Provider, S3SyncService, S3SyncSettings, WebDavSyncService,
-    WebDavSyncSettings, WebDavSyncStatus,
+    set_s3_sync_settings, set_webdav_sync_settings, AppError, AppState as CcAppState, Database,
+    Provider, S3SyncService, S3SyncSettings, WebDavSyncService, WebDavSyncSettings,
+    WebDavSyncStatus,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
